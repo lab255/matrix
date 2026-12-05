@@ -109,7 +109,7 @@ the life of the connection.
 | `control` | `tid`, `holder`?, `you` | Who holds control now. Sent to every client that can see the target. |
 | `paste.result` | `tid`, `typed`, `unmappable`, `dryRun`, `cancelled` | Outcome of a paste. |
 | `leds` | `tid`, `leds` | Target keyboard LEDs: 1 Num Lock, 2 Caps Lock, 4 Scroll Lock. |
-| `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. |
+| `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. Sent only to a client that held control of the target continuously from the text's first byte to its end; otherwise (nobody in control, or any change of controller during the text, including release and retake) the whole text is discarded and never sent later. |
 | `pong` | `id`, `ts` (echo), `st` | `st` is the server clock in microseconds, the clock used by video timestamps. |
 | `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
 

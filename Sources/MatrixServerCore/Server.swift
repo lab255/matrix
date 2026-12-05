@@ -58,6 +58,7 @@ final class TargetRuntime {
     var hid: HIDController?
     var hidLink: HIDLink?
     var controller: Int?                    // session number holding control
+    var controlGeneration: UInt64 = 0       // bumped on every change of controller, so a hand-over in the middle of something can be noticed
     var startedAt: UInt64 = 0, lastFrameAt: UInt64 = 0
     /// Source-thread state, guarded by `encodersLock`: when the source last delivered a frame, and
     /// how many consecutive frames have been identical to their predecessor.
@@ -488,7 +489,7 @@ public final class MatrixServer {
     // MARK: control and paste
 
     private func setController(_ t: TargetRuntime, _ number: Int?) {
-        if t.controller != number { t.hid?.releaseAll() }       // never leave the previous holder's keys down
+        if t.controller != number { t.hid?.releaseAll(); t.controlGeneration &+= 1 }       // never leave the previous holder's keys down
         t.controller = number
         broadcast(t) { s in .control(ControlState(tid: t.tid, holder: number.map { "c\($0)" }, you: s.number == number)) }
     }
@@ -557,6 +558,7 @@ public final class MatrixServer {
     }
 
     private var clipboardBuffers = [Int: Data]()
+    private var clipboardStarts = [Int: UInt64]()      // control generation when the text being buffered began
     private func clipboardChunk(_ t: TargetRuntime, _ data: Data) {
         if !t.daemonSeen { t.daemonSeen = true; broadcast(t) { _ in .target(self.info(t)) } }
         var buf = clipboardBuffers[t.tid] ?? Data()
@@ -564,10 +566,15 @@ public final class MatrixServer {
             if byte == 0x18 { buf.removeAll(); continue }      // the daemon reconnected: what came before is incomplete
             if byte == 0 {
                 if let text = String(data: buf, encoding: .utf8), !text.isEmpty {
-                    broadcast(t) { _ in .clipboard(ClipboardText(tid: t.tid, text: text)) }
+                    // Only a client that held control from the first byte to the last gets it: it lands on that machine's clipboard.
+                    // Otherwise (nobody in control, or a hand-over mid-text, even release and retake) the whole text is dropped, not kept for later.
+                    if let n = t.controller, clipboardStarts[t.tid] == t.controlGeneration { sessions[n]?.link.send(.clipboard(ClipboardText(tid: t.tid, text: text))) }
                 }
                 buf.removeAll()
-            } else if buf.count < 1 << 20 { buf.append(byte) }
+            } else {
+                if buf.isEmpty { clipboardStarts[t.tid] = t.controlGeneration }
+                if buf.count < 1 << 20 { buf.append(byte) }
+            }
         }
         clipboardBuffers[t.tid] = buf
     }

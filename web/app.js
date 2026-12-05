@@ -13,7 +13,7 @@ const CODECS = {
 };
 
 let session = null, target = null, targets = [], stream = null, decoder = null, paired = false, buttonsDown = 0;
-let controlling = false, needKeyframe = true, clockOffset = null, bestRtt = Infinity;
+let controlling = false, controlEpoch = 0 /* counts every change of control, reconnect and target switch */, needKeyframe = true, clockOffset = null, bestRtt = Infinity;
 let framesShown = 0, latencySum = 0, latencyCount = 0, pendingPaste = null, noVideo = false, noSignal = false, lastCodecs = [];
 const held = new Set();
 
@@ -84,7 +84,7 @@ function connect(server, token, identity, codecs) {
   session.onAudio = onAudio;
   session.onClose = (reason) => {
     setStatus(`Disconnected: ${reason}`);
-    controlling = false; updateButtons();
+    controlling = false; controlEpoch++; updateButtons();
     if (audioCtx) { try { audioDecoder?.close(); } catch { /* closed */ } audioCtx.close(); audioCtx = null; audioDecoder = null; audioStream = null; $('audio').classList.remove('active'); }
     if (/unauthorized|pinned/.test(reason)) {
       sessionStorage.removeItem('matrix.pending');
@@ -121,7 +121,7 @@ function select(t, codecs) {
   pendingPaste = null;
   // Its last picture goes too: showing one machine while typing into another would be dangerous.
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-  target = t; controlling = false; stream = null; noSignal = !t.video;
+  target = t; controlling = false; controlEpoch++; stream = null; noSignal = !t.video;
   for (const id of ['control', 'paste', 'keys', 'lock', 'fullscreen']) $(id).hidden = false;
   $('clip').hidden = !t.daemon;                     // exact clipboard transfer only works with the daemon on the target
   $('audio').hidden = !t.audio; showPower(t.power);
@@ -145,7 +145,7 @@ function onControl(m) {
       newDecoder();
       break;
     case 'control':
-      if (target && m.tid === target.tid) { controlling = m.you; updateButtons(); }
+      if (target && m.tid === target.tid) { if (controlling !== m.you) controlEpoch++; controlling = m.you; updateButtons(); }
       break;
     case 'target': {
       const i = targets.findIndex((t) => t.tid === m.tid);
@@ -165,10 +165,15 @@ function onControl(m) {
       break;
     case 'paste.result':
       onPasteResult(m); break;
-    case 'clipboard':
+    case 'clipboard': {
+      if (!controlling || !target || m.tid !== target.tid) break;   // never overwrite the local clipboard from a target we are only watching
+      const epoch = controlEpoch;
       navigator.clipboard?.writeText(m.text).then(() => toast('Copied from the target'),
-        () => toast('The target copied some text', 'Copy', () => navigator.clipboard.writeText(m.text)));
+        () => toast('The target copied some text', 'Copy', () => {      // clicked later: control may have moved on since
+          if (controlling && epoch === controlEpoch) navigator.clipboard.writeText(m.text); else setTimeout(() => toast('Not copied: control of that target was lost'));   // after the click hides this toast
+        }));
       break;
+    }
     case 'audio':
       audioStream = m.stream; break;
     case 'error':

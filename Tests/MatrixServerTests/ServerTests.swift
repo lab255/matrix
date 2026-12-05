@@ -270,16 +270,130 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(sim.typedText() == text)
     }
 
-    @Test func clipboardFromTargetDaemonReachesClients() async throws {
+    /// Ping and wait for the pong: everything the server sent this client before it has arrived.
+    func roundTrip(_ c: MatrixClient, _ seen: Seen, id: Int) async -> Bool {
+        c.send(.ping(Ping(id: id, ts: 1)))
+        return await waitUntil { seen.control.contains { if case .pong(let p) = $0 { return p.id == id }; return false } }
+    }
+
+    @Test func clipboardFromTargetDaemonReachesTheController() async throws {
         let h = try Harness(); defer { h.tearDown() }
         let sim = try #require(h.server.simulatedBridge(target: "t1"))
         let (client, seen) = h.client("c", token: h.server.createPairingToken())
         defer { client.close() }
         #expect(await waitUntil { seen.first(welcome) != nil })
+        client.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        #expect(await waitUntil { seen.last(controlState)?.you == true })
         var payload = Data("copied on the target ✓".utf8); payload.append(0)
         sim.vendorInput(payload.prefix(10)); sim.vendorInput(payload.dropFirst(10))      // split across frames
         #expect(await waitUntil { seen.first(clipboard) != nil })
         #expect(seen.first(clipboard) == ClipboardText(tid: 1, text: "copied on the target ✓"))
+    }
+
+    @Test func clipboardFromTargetGoesOnlyToTheController() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (a, seenA) = h.client("a", token: h.server.createPairingToken())
+        let (b, seenB) = h.client("b", token: h.server.createPairingToken())
+        defer { a.close(); b.close() }
+        #expect(await waitUntil { seenA.first(welcome) != nil && seenB.first(welcome) != nil })
+        a.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        #expect(await waitUntil { seenA.last(controlState)?.you == true && seenB.last(controlState)?.you == false })
+        var payload = Data("only for the controller".utf8); payload.append(0)
+        sim.vendorInput(payload)
+        #expect(await waitUntil { seenA.first(clipboard) != nil })
+        #expect(seenA.first(clipboard) == ClipboardText(tid: 1, text: "only for the controller"))
+        #expect(await roundTrip(b, seenB, id: 1))                                // anything sent to B before its pong has arrived
+        #expect(seenB.control.contains { if case .target(let t) = $0 { return t.daemon }; return false })   // the daemon flag still reaches every viewer
+        #expect(seenB.first(clipboard) == nil)
+    }
+
+    @Test func clipboardFromTargetWithNobodyInControlIsDropped() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        defer { c.close() }
+        #expect(await waitUntil { seen.first(welcome)?.targets.first?.hid == true })
+        var payload = Data("stale".utf8); payload.append(0)
+        sim.vendorInput(payload)
+        #expect(await waitUntil { seen.control.contains { if case .target(let t) = $0 { return t.daemon }; return false } })   // the text was processed
+        #expect(await roundTrip(c, seen, id: 1))
+        #expect(seen.first(clipboard) == nil)
+        c.send(.controlRequest(ControlRequest(tid: 1, force: false)))            // taking control later does not deliver the stale text
+        #expect(await waitUntil { seen.last(controlState)?.you == true })
+        #expect(await roundTrip(c, seen, id: 2))
+        #expect(seen.first(clipboard) == nil)
+        payload = Data("fresh".utf8); payload.append(0)
+        sim.vendorInput(payload)
+        #expect(await waitUntil { seen.first(clipboard) != nil })
+        #expect(seen.control.compactMap(clipboard) == [ClipboardText(tid: 1, text: "fresh")])
+    }
+
+    /// The first chunk of a fresh target's first text also announces the daemon: once a client sees that, the server has buffered the chunk.
+    func daemonAnnounced(_ seen: Seen) -> Bool { seen.control.contains { if case .target(let t) = $0 { return t.daemon }; return false } }
+
+    @Test func clipboardTextStartedWithNobodyInControlIsDroppedWhole() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        defer { c.close() }
+        #expect(await waitUntil { seen.first(welcome)?.targets.first?.hid == true })
+        sim.vendorInput(Data("begun with nobody ".utf8))
+        #expect(await waitUntil { daemonAnnounced(seen) })
+        c.send(.controlRequest(ControlRequest(tid: 1, force: false)))            // takes control mid-text
+        #expect(await waitUntil { seen.last(controlState)?.you == true })
+        sim.vendorInput(Data("in control".utf8) + Data([0]))
+        #expect(await roundTrip(c, seen, id: 1))
+        #expect(seen.first(clipboard) == nil)
+        sim.vendorInput(Data("next".utf8) + Data([0]))                            // a whole text while in control arrives, and only after the dropped one
+        #expect(await waitUntil { seen.first(clipboard) != nil })
+        #expect(seen.control.compactMap(clipboard) == [ClipboardText(tid: 1, text: "next")])
+    }
+
+    @Test func clipboardTextIsDroppedWhenControlChangesHandsMidText() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (a, seenA) = h.client("a", token: h.server.createPairingToken())
+        let (b, seenB) = h.client("b", token: h.server.createPairingToken())
+        defer { a.close(); b.close() }
+        #expect(await waitUntil { seenA.first(welcome)?.targets.first?.hid == true && seenB.first(welcome) != nil })
+        a.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        #expect(await waitUntil { seenA.last(controlState)?.you == true && seenB.last(controlState)?.you == false })
+        sim.vendorInput(Data("A's sec".utf8))
+        #expect(await waitUntil { daemonAnnounced(seenA) && daemonAnnounced(seenB) })
+        b.send(.controlRequest(ControlRequest(tid: 1, force: true)))             // takeover mid-text
+        #expect(await waitUntil { seenB.last(controlState)?.you == true && seenA.last(controlState)?.you == false })
+        sim.vendorInput(Data("ret".utf8) + Data([0]))
+        #expect(await roundTrip(a, seenA, id: 1))
+        #expect(await roundTrip(b, seenB, id: 1))
+        #expect(seenA.first(clipboard) == nil && seenB.first(clipboard) == nil)
+        sim.vendorInput(Data("B's own".utf8) + Data([0]))
+        #expect(await waitUntil { seenB.first(clipboard) != nil })
+        #expect(seenB.control.compactMap(clipboard) == [ClipboardText(tid: 1, text: "B's own")])
+        #expect(await roundTrip(a, seenA, id: 2))
+        #expect(seenA.first(clipboard) == nil)
+    }
+
+    @Test func clipboardTextIsDroppedWhenTheControllerReleasesAndRetakesMidText() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        defer { c.close() }
+        #expect(await waitUntil { seen.first(welcome)?.targets.first?.hid == true })
+        c.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        #expect(await waitUntil { seen.last(controlState)?.you == true })
+        sim.vendorInput(Data("half".utf8))
+        #expect(await waitUntil { daemonAnnounced(seen) })
+        c.send(.controlRelease(TargetRef(tid: 1)))
+        #expect(await waitUntil { seen.last(controlState)?.you == false })
+        c.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        #expect(await waitUntil { seen.last(controlState)?.you == true })
+        sim.vendorInput(Data(" and half".utf8) + Data([0]))
+        #expect(await roundTrip(c, seen, id: 1))
+        #expect(seen.first(clipboard) == nil)                                    // control was not continuous
+        sim.vendorInput(Data("whole".utf8) + Data([0]))                           // arrives after the dropped one on the same link, so it proves that one was processed
+        #expect(await waitUntil { seen.first(clipboard) != nil })
+        #expect(seen.control.compactMap(clipboard) == [ClipboardText(tid: 1, text: "whole")])
     }
 
     @Test func clipboardCanBeSetThroughTheDaemonOnceItHasAnnouncedItself() async throws {

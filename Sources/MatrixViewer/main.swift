@@ -553,6 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .pasteResult(let r):
             pasteResult(r)
         case .clipboard(let c):
+            guard haveControl, c.tid == target?.tid else { return }      // never overwrite the Mac's clipboard from a target we are only watching
             NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c.text, forType: .string)
         case .error(let e):
             print("server error: \(e.code): \(e.message)")
