@@ -1,0 +1,53 @@
+{
+  "name": "rack-a",
+  "port": 7341,
+  "bitrate": 20000000,
+  "typingInterval": 0.008,
+  "tls": {
+    "p12": "~/.matrix/tls.p12",
+    "password": "matrix"
+  },
+  "relay": {
+    "url": "wss://matrix-relay.example.workers.dev",
+    "secret": "change-me"
+  },
+  "targets": [
+    {
+      "id": "build-server",
+      "name": "Build server",
+      "source": {
+        "kind": "uvc",
+        "device": "HD60",
+        "format": "yuvs"
+      },
+      "serial": "/dev/cu.usbserial-0001",
+      "layout": "us",
+      "audio": {
+        "kind": "capture",
+        "device": "HD60"
+      },
+      "power": true
+    },
+    {
+      "id": "kiosk",
+      "name": "Kiosk (German layout)",
+      "source": {
+        "kind": "uvc",
+        "device": "USB3 Video"
+      },
+      "serial": "/dev/cu.usbserial-0002",
+      "layout": "de"
+    },
+    {
+      "id": "lab",
+      "name": "Lab machine (another tenant, view only)",
+      "tenant": "lab",
+      "source": {
+        "kind": "uvc",
+        "device": "0x1400000fd9006a"
+      },
+      "serial": null,
+      "layout": "uk"
+    }
+  ]
+}

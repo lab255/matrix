@@ -1,0 +1,53 @@
+#!/bin/zsh
+# End-to-end check of the relay path with the local relay: the server listens on no reachable port
+# for these clients; everything goes server -> relay <- client.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$("$root/scripts/spm" build -c release --show-bin-path 2>/dev/null | tail -1)"
+[[ -d "$root/relay/node_modules/ws" ]] || { echo "run: (cd relay && npm install)"; exit 2; }
+state="$(mktemp -d)"; fail=0
+# `scripts/relaycheck worker` runs the real Worker (relay/worker.js) in Cloudflare's local runtime instead.
+if [[ "$1" == worker ]]; then
+  rport=$((8700 + RANDOM % 200))
+  print 'HOST_SECRET=s3cret' > "$root/relay/.dev.vars"
+  (cd "$root/relay" && CI=1 WRANGLER_SEND_METRICS=false XDG_CONFIG_HOME="$state/xdg" exec node_modules/.bin/wrangler dev --ip 127.0.0.1 --port $rport > "$state/relay.log" 2>&1) &
+  rpid=$!
+  trap 'kill $rpid $spid 2>/dev/null; pkill -P $rpid 2>/dev/null; rm -rf "$state" "$root/relay/.dev.vars"' EXIT
+  for i in {1..300}; do grep -q "Ready on" "$state/relay.log" && break; sleep 0.1; done
+  grep -q "Ready on" "$state/relay.log" || { echo "FAIL wrangler dev did not start"; tail -20 "$state/relay.log"; exit 1; }
+else
+  node "$root/relay/local-relay.mjs" 0 --secret s3cret --web "$root/web" > "$state/relay.log" 2>&1 &
+  rpid=$!
+  trap 'kill $rpid $spid 2>/dev/null; rm -rf "$state"' EXIT
+  for i in {1..50}; do grep -q 'listening' "$state/relay.log" && break; sleep 0.1; done
+  rport="$(awk '/listening/{print $NF}' "$state/relay.log")"
+fi
+"$bin/matrix-server" --state-dir "$state/server" --port 0 --http-port 0 --host 127.0.0.1 \
+  --relay "ws://127.0.0.1:$rport" --relay-secret s3cret > "$state/server.log" 2>&1 &
+spid=$!
+for i in {1..50}; do grep -q '^relay pair:' "$state/server.log" && break; sleep 0.1; done
+link="$(grep '^relay pair:' "$state/server.log" | awk '{print $3}')"
+[[ -n "$link" ]] || { echo "FAIL no relay link"; cat "$state/server.log"; exit 1; }
+sleep 0.5
+
+"$bin/matrix-probe" --link "$link" --identity "$state/probe.key" --seconds 3 --paste "via relay" 2>&1 | sed 's/^/native via relay: /' | head -4
+[[ ${pipestatus[1]} == 0 ]] || { echo "FAIL native probe via relay"; fail=1; }
+
+# Two more clients at once, to show the server keeps parking fresh connections. (Already paired, so no token needed.)
+"$bin/matrix-probe" --link "$link" --identity "$state/probe.key" --seconds 2 --codec h264 > "$state/p1" 2>&1 & a=$!
+"$bin/matrix-probe" --link "$link" --identity "$state/probe.key" --seconds 2 --codec hevc > "$state/p2" 2>&1 & b=$!
+wait $a && wait $b && echo "ok - two simultaneous clients via relay: $(head -1 "$state/p1" | cut -d: -f1), $(head -1 "$state/p2" | cut -d: -f1)" || { echo "FAIL simultaneous clients"; cat "$state/p1" "$state/p2"; fail=1; }
+
+kill -USR1 $spid; sleep 0.3
+link2="$(grep '^relay pair:' "$state/server.log" | tail -1 | awk '{print $3}')"
+node --no-warnings "$root/web/test/interop.mjs" "$link2" 2>&1 | tail -1 | sed 's/^/js via relay: /'
+[[ ${pipestatus[1]} == 0 ]] || { echo "FAIL js via relay"; fail=1; }
+
+# A host without the secret must be refused, and a client for an unknown room must be turned away.
+node --no-warnings -e "
+const bad = new WebSocket('ws://127.0.0.1:$rport/v1/host/' + '0'.repeat(32));
+bad.onerror = () => { console.log('ok - host without the secret is refused'); const c = new WebSocket('ws://127.0.0.1:$rport/v1/client/' + 'f'.repeat(32));
+  c.onerror = () => { console.log('ok - client for an unknown room is turned away'); process.exit(0); }; c.onopen = () => { console.log('FAIL unknown room accepted'); process.exit(1); }; };
+bad.onopen = () => { console.log('FAIL host accepted without secret'); process.exit(1); };" || fail=1
+[[ "$1" == worker ]] || echo "relay saw: $(curl -s "http://127.0.0.1:$rport/stats")"
+curl -s "http://127.0.0.1:$rport/" | grep -q '<title>Matrix</title>' && echo "ok - relay serves the browser client" || { echo "FAIL relay web"; fail=1; }
+exit $fail

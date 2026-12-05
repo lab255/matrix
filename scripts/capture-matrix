@@ -1,0 +1,27 @@
+#!/bin/zsh
+# Phase 0 measurements on the real capture card, through spikes/MatrixSpike.app (which holds, or
+# asks for, camera access). Results go to spikes/out/results.txt.
+# Usage: scripts/capture-matrix [device name substring, default HD60]
+root="$(cd "$(dirname "$0")/.." && pwd)"
+app="$root/spikes/MatrixSpike.app"; out="$root/spikes/out"; mkdir -p "$out" "$root/spikes/corpus"
+device="${1:-HD60}"
+[[ -d "$app" ]] || { echo "spikes/MatrixSpike.app is missing"; exit 1; }
+: > "$out/results.txt"
+run() {   # run <label> <loopback arguments...>
+  local label="$1"; shift
+  print "\n##### $label: $*" | tee -a "$out/results.txt"
+  : > "$out/run.txt"
+  open -W -n --stdout "$out/run.txt" --stderr "$out/run.txt" "$app" --args --device "$device" "$@"
+  cat "$out/run.txt" | tee -a "$out/results.txt"
+  grep -q "granted=false" "$out/run.txt" && { echo "camera access was refused; allow MatrixSpike under System Settings > Privacy & Security > Camera"; exit 1; }
+}
+date | tee -a "$out/results.txt"
+run "HEVC 4:2:0"                      --fmt 420v --profile main
+run "HEVC 4:2:2 from 4:2:2 capture"    --fmt yuvs --profile main422
+run "HEVC 4:2:0 from 4:2:2 capture"    --fmt yuvs --profile main
+run "H.264"                            --fmt 420v --codec h264
+run "screen-to-capture delay (a square flashes on the captured display for 10 s)" --fmt yuvs --profile main422 --flash --seconds 10
+run "record 4:2:2 corpus"              --fmt yuvs --profile main422 --seconds 4 --record "$root/spikes/corpus/desktop-yuvs.mxrw" --recordframes 90
+run "record 4:2:0 corpus"              --fmt 420v --profile main --seconds 4 --record "$root/spikes/corpus/desktop-420v.mxrw" --recordframes 90
+rm -f "$out/run.txt"
+print "\nresults: $out/results.txt"

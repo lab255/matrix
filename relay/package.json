@@ -1,0 +1,12 @@
+{
+  "name": "matrix-relay",
+  "private": true,
+  "type": "module",
+  "description": "Relay for Matrix: a Cloudflare Worker (worker.js) and a local equivalent for testing (local-relay.mjs)",
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.163.0"
+  }
+}

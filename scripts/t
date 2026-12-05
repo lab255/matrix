@@ -1,0 +1,3 @@
+#!/bin/zsh
+# Run tests and print a compact summary: failures, compile errors, and the final result line.
+"$(dirname "$0")/spm" test "$@" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -E "error:|✘|recorded an issue|Test run with|Build failed|Fatal|crash" | grep -v "nonzero exit code" | cut -c1-260 | awk '!seen[$0]++' | head -${LINES_MAX:-25}

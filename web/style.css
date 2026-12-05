@@ -1,0 +1,32 @@
+:root { color-scheme: dark; --bg: #111418; --bar: #1b2027; --fg: #e6e9ee; --dim: #9aa3af; --accent: #4c9aff; --line: #2c333d; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+body { display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: var(--bar); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header .spacer { flex: 1; }
+#status { color: var(--dim); font-variant-numeric: tabular-nums; }
+button, select, summary { font: inherit; color: var(--fg); background: #262d37; border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+button:hover, summary:hover { border-color: var(--accent); }
+button.active { background: var(--accent); border-color: var(--accent); color: #06121f; }
+details { position: relative; }
+summary { list-style: none; }
+summary::-webkit-details-marker { display: none; }
+details menu { position: absolute; right: 0; top: 34px; margin: 0; padding: 6px; list-style: none; background: var(--bar); border: 1px solid var(--line); border-radius: 8px; z-index: 10; min-width: 230px; }
+details menu button { width: 100%; text-align: left; border: 0; background: none; }
+details menu button:hover { background: #262d37; }
+main { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+/* The canvas fills the space and the picture is fitted inside it, whatever size the stream is sent at:
+   a stream switching to half size must not shrink on screen. */
+canvas { width: 100%; height: 100%; object-fit: contain; background: #000; outline: none; cursor: crosshair; }
+canvas.controlling { cursor: none; }
+#message { max-width: 560px; padding: 24px; color: var(--dim); }
+#message h1 { color: var(--fg); font-size: 20px; margin: 0 0 8px; }
+#message code { background: #262d37; padding: 1px 5px; border-radius: 4px; color: var(--fg); }
+dialog { background: var(--bar); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; width: min(560px, 92vw); }
+dialog::backdrop { background: rgba(0, 0, 0, .55); }
+dialog h2 { margin: 0 0 6px; font-size: 16px; }
+dialog textarea { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font: 13px ui-monospace, monospace; }
+dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+#pasteNote { color: var(--dim); margin: 0 0 8px; }
+#toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--bar); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; display: flex; gap: 10px; align-items: center; }
+[hidden] { display: none !important; }

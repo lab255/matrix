@@ -1,0 +1,12 @@
+#!/bin/zsh
+# Start a throwaway matrix-server and run the JavaScript interoperability test against it.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$("$root/scripts/spm" build -c release --show-bin-path 2>/dev/null | tail -1)"
+[[ -x "$bin/matrix-server" ]] || { echo "build first: scripts/spm build -c release"; exit 2; }
+state="$(mktemp -d)"
+"$bin/matrix-server" --state-dir "$state/server" --port 0 --host 127.0.0.1 > "$state/server.log" 2>&1 &
+pid=$!
+trap 'kill $pid 2>/dev/null; rm -rf "$state"' EXIT
+for i in {1..50}; do grep -q '^pair:' "$state/server.log" && break; sleep 0.1; done
+link="$(grep '^pair:' "$state/server.log" | cut -d' ' -f2)"
+node "$root/web/test/interop.mjs" "$link"

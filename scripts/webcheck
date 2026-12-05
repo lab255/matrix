@@ -1,0 +1,38 @@
+#!/bin/zsh
+# Check the built-in web server and the JavaScript client over TLS against a throwaway server.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$("$root/scripts/spm" build -c release --show-bin-path 2>/dev/null | tail -1)"
+state="$(mktemp -d)"; fail=0
+"$root/scripts/make-cert" "$state/tls.p12" localhost 127.0.0.1 > /dev/null 2>&1 || { echo "FAIL make-cert"; exit 1; }
+"$bin/matrix-server" --state-dir "$state/server" --port 0 --http-port 0 --host 127.0.0.1 --web-dir "$root/web" \
+  --tls-p12 "$state/tls.p12" --tls-password matrix > "$state/server.log" 2>&1 &
+pid=$!
+trap 'kill $pid 2>/dev/null; rm -rf "$state"' EXIT
+for i in {1..50}; do grep -q '^web:' "$state/server.log" && break; sleep 0.1; done
+link="$(grep '^pair:' "$state/server.log" | cut -d' ' -f2)"
+web="$(grep '^web:' "$state/server.log" | awk '{print $2}')"
+base="${web%%/#*}"
+[[ -n "$web" ]] || { echo "FAIL server did not start:"; cat "$state/server.log"; exit 1; }
+check() {   # check <description> <expected http status> <path> [expected content type]
+  local got="$(curl -sk -o "$state/body" -w '%{http_code} %{content_type}' --path-as-is "$base$3")"
+  if [[ "$got" == "$2"* && ( -z "$4" || "$got" == *"$4"* ) ]]; then echo "ok - $1"; else echo "FAIL $1: got '$got'"; fail=1; fi
+}
+check "serves the page over https" 200 "/" "text/html"
+check "serves the client library as JavaScript" 200 "/matrix.js" "text/javascript"
+check "serves the stylesheet" 200 "/style.css" "text/css"
+check "query strings are ignored" 200 "/index.html?x=1" "text/html"
+check "missing files are 404" 404 "/nope.js"
+check "path traversal is refused" 404 "/../Package.swift"
+check "encoded traversal is refused" 404 "/%2e%2e/Package.swift"
+check "hidden and test-only paths outside the root are refused" 404 "/.git/config"
+check "unknown file types are not served" 404 "/test/interop.mjs.bak"
+[[ "$(curl -sk -o /dev/null -w '%{http_code}' -X POST "$base/")" == 405 ]] && echo "ok - POST is rejected" || { echo "FAIL POST"; fail=1; }
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "http://${base#https://}/")" == 000 ]] && echo "ok - plain http is refused when TLS is on" || { echo "FAIL plain http accepted"; fail=1; }
+NODE_TLS_REJECT_UNAUTHORIZED=0 node --no-warnings "$root/web/test/interop.mjs" "$link" 2>&1 | tail -3 | sed 's/^/js over wss: /'
+[[ ${pipestatus[1]} == 0 ]] || fail=1
+# Pairing tokens work once, and the JavaScript test used the first one; the web link carries a second.
+webtoken="${web##*token=}"; webtoken="${webtoken%%&*}"
+link="${link%%&token=*}&token=$webtoken&tls=1"
+"$bin/matrix-probe" --link "$link" --identity "$state/probe.key" --seconds 2 2>&1 | head -1 | sed 's/^/native over wss: /'
+[[ ${pipestatus[1]} == 0 ]] || fail=1
+exit $fail

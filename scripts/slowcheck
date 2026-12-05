@@ -1,0 +1,17 @@
+#!/bin/zsh
+# Show adaptive bitrate working: a client reaches the server through the local relay throttled to a
+# few Mbit/s, while the server is configured for 20. Usage: scripts/slowcheck [mbps=5] [seconds=12] [--calm]
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$("$root/scripts/spm" build -c release --show-bin-path 2>/dev/null | tail -1)"
+mbps="${1:-5}"; secs="${2:-12}"; extra="$3"       # third argument: --calm for a desktop-like picture
+state="$(mktemp -d)"
+node "$root/relay/local-relay.mjs" 0 --throttle-mbps "$mbps" > "$state/relay.log" 2>&1 & rpid=$!
+trap 'kill $rpid $spid 2>/dev/null; rm -rf "$state"' EXIT
+for i in {1..50}; do grep -q 'listening' "$state/relay.log" && break; sleep 0.1; done
+rport="$(awk '/listening/{print $NF}' "$state/relay.log")"
+"$bin/matrix-server" --state-dir "$state/server" --port 0 --http-port 0 --host 127.0.0.1 --relay "ws://127.0.0.1:$rport" $extra > "$state/server.log" 2>&1 & spid=$!
+for i in {1..50}; do grep -q '^relay pair:' "$state/server.log" && break; sleep 0.1; done
+link="$(grep '^relay pair:' "$state/server.log" | awk '{print $3}')"; sleep 0.5
+echo "path limited to $mbps Mbit/s, server configured for 20 Mbit/s, ${secs}s run:"
+"$bin/matrix-probe" --link "$link" --identity "$state/probe.key" --seconds "$secs" --codec hevc 2>&1 | head -3
+echo "server's bitrate decisions:"; grep -E "bitrate limit now|encoding every|half-size|full-size" "$state/server.log" | sed 's/^\[server\] /  /' | head -14

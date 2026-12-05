@@ -1,0 +1,136 @@
+import Foundation
+import Network
+import MatrixProtocol
+import MatrixCrypto
+import MatrixTransport
+
+/// Client side of a Matrix session, shared by the native viewer, the probe and tests.
+/// Callbacks run on `queue`.
+public final class MatrixClient {
+    public struct Options {
+        public var host: String
+        public var port: UInt16
+        public var name: String
+        public var kind: String
+        public var identity: NoiseKeyPair
+        /// Server static key to require. Nil accepts any server (only sensible for a first pairing on a trusted network).
+        public var pinnedServerKey: Data?
+        public var pairToken: String?
+        /// Connect with `wss://`. The certificate is not checked; the pinned Noise key authenticates the server.
+        public var tls: Bool
+        /// WebSocket path. "/" for a direct connection; a relay uses `/v1/client/<room>`.
+        public var path: String
+        /// Check the TLS certificate against the system trust store. Set for relays, which are public
+        /// servers; a direct connection relies on the pinned Noise key alone.
+        public var verifyCertificate: Bool
+        public init(host: String, port: UInt16, name: String, kind: String, identity: NoiseKeyPair, pinnedServerKey: Data? = nil, pairToken: String? = nil,
+                    tls: Bool = false, path: String = "/", verifyCertificate: Bool = false) {
+            self.host = host; self.port = port; self.name = name; self.kind = kind; self.identity = identity
+            self.pinnedServerKey = pinnedServerKey; self.pairToken = pairToken; self.tls = tls
+            self.path = path.isEmpty ? "/" : path; self.verifyCertificate = verifyCertificate
+        }
+
+        /// Parse a pairing link: `matrix://host:port?pk=<key>&token=<token>[&tls=1]`.
+        public init?(link: String, name: String, kind: String, identity: NoiseKeyPair) {
+            guard let c = URLComponents(string: link), let host = c.host, let port = c.port, UInt16(exactly: port) != nil else { return nil }
+            let q = Dictionary((c.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { a, _ in a })
+            guard let pk = q["pk"].flatMap({ Data(hex: $0) }), pk.count == 32 else { return nil }
+            let relayed = c.path.hasPrefix("/v1/client/")
+            self.init(host: host, port: UInt16(port), name: name, kind: kind, identity: identity, pinnedServerKey: pk, pairToken: q["token"],
+                      tls: q["tls"] == "1", path: c.path, verifyCertificate: relayed)
+        }
+    }
+
+    public let queue: DispatchQueue
+    private let options: Options
+    private var link: PeerLink?
+    private var attempts = 0
+    private var closing = false
+    public private(set) var welcome: Welcome?
+    public private(set) var serverKey: Data?
+
+    /// Acknowledge each video frame on receipt. Tests turn this off to imitate a client on a bad path.
+    public var acknowledgesFrames = true
+    public var onWelcome: ((Welcome) -> Void)?
+    public var onControl: ((ControlMessage) -> Void)?
+    public var onVideo: ((VideoFrame) -> Void)?
+    public var onAudio: ((AudioPacket) -> Void)?
+    public var onClose: ((String) -> Void)?
+
+    public init(options: Options, queue: DispatchQueue = DispatchQueue(label: "matrix.client", qos: .userInteractive)) {
+        self.options = options; self.queue = queue
+    }
+
+    public func connect() {
+        queue.async { [self] in
+            let host = options.host.contains(":") ? "[\(options.host)]" : options.host
+            guard let url = URL(string: "\(options.tls ? "wss" : "ws")://\(host):\(options.port)\(options.path)") else { onClose?("bad address"); return }
+            let tls = !options.tls ? nil : options.verifyCertificate ? NWProtocolTLS.Options() : TransportTLS.clientOptionsTrustingNoise()
+            let params = Transport.parameters(tls: tls)
+            let link = PeerLink(connection: NWConnection(to: .url(url), using: params), role: .initiator, staticKey: options.identity, queue: queue)
+            if let pinned = options.pinnedServerKey { link.verifyRemoteStatic = { $0 == pinned } }
+            link.onReady = { [weak self, weak link] in
+                guard let self, let link else { return }
+                self.serverKey = link.remoteStatic
+                self.attempts = 0
+                link.send(.hello(Hello(name: self.options.name, kind: self.options.kind, pairToken: self.options.pairToken)))
+            }
+            link.onMessage = { [weak self] channel, message in self?.handle(channel, message) }
+            link.onClose = { [weak self, weak link] reason in
+                guard let self else { return }
+                self.link = nil
+                // A relay may briefly have no parked server connection; try again a few times before giving up.
+                if self.options.path != "/", link?.isReady != true, self.attempts < 5, !self.closing, !reason.contains("pinned") {
+                    self.attempts += 1
+                    self.queue.asyncAfter(deadline: .now() + 0.25 * Double(self.attempts)) { if !self.closing { self.connect() } }
+                    return
+                }
+                self.onClose?(reason)
+            }
+            self.link = link
+            link.start()
+        }
+    }
+
+    public func close() { queue.async { self.closing = true; self.link?.close("client closed") } }
+
+    /// Send a control message. Safe from any thread.
+    public func send(_ message: ControlMessage) { queue.async { self.link?.send(message) } }
+
+    /// Send an input event for a target. Safe from any thread.
+    public func send(_ event: InputEvent, tid: Int) {
+        guard let t = UInt16(exactly: tid) else { return }
+        queue.async { self.link?.send(.input, event.encode(tid: t)) }
+    }
+
+    private func handle(_ channel: Channel, _ message: Data) {
+        switch channel {
+        case .video:
+            if let frame = try? VideoFrame.decode(message) {
+                // Acknowledge on receipt: the server measures how far behind this client is from these.
+                if acknowledgesFrames { link?.send(.videoAck(VideoAck(stream: Int(frame.stream), seq: Int(frame.seq)))) }
+                onVideo?(frame)
+            }
+        case .audio:
+            if let packet = try? AudioPacket.decode(message) { onAudio?(packet) }
+        case .control:
+            guard let msg = try? ControlMessage.decodeJSON(message) else { return }
+            if case .welcome(let w) = msg { welcome = w; onWelcome?(w) }
+            onControl?(msg)
+        default: break
+        }
+    }
+}
+
+/// Loads or creates a client identity key file (raw 32-byte private key, mode 0600).
+public enum ClientIdentity {
+    public static func load(path: String) throws -> NoiseKeyPair {
+        let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        if let raw = try? Data(contentsOf: url), raw.count == 32 { return try NoiseKeyPair(privateKey: raw) }
+        let key = NoiseKeyPair.generate()
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try key.privateKey.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return key
+    }
+}

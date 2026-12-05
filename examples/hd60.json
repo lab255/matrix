@@ -1,0 +1,37 @@
+{
+  "name": "matrix",
+  "port": 7341,
+  "bitrate": 20000000,
+  "targets": [
+    {
+      "id": "desk",
+      "name": "Desk PC",
+      "source": {
+        "kind": "uvc",
+        "device": "HD60",
+        "format": "yuvs"
+      },
+      "serial": null,
+      "layout": "us",
+      "audio": {
+        "kind": "capture",
+        "device": "HD60"
+      }
+    },
+    {
+      "id": "pattern",
+      "name": "Test pattern",
+      "source": {
+        "kind": "test",
+        "width": 1920,
+        "height": 1080,
+        "fps": 60
+      },
+      "serial": "sim",
+      "layout": "us",
+      "audio": {
+        "kind": "tone"
+      }
+    }
+  ]
+}

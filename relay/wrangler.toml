@@ -1,0 +1,19 @@
+name = "matrix-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Serves the browser client from the same origin as the relay, so the page is on https.
+[assets]
+directory = "../web"
+binding = "ASSETS"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
+
+# Optional: require servers to present a shared secret before they can park in a room.
+#   npx wrangler secret put HOST_SECRET

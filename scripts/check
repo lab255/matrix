@@ -1,0 +1,31 @@
+#!/bin/zsh
+# Run every automated check in the repository and print one line per check.
+# Usage: scripts/check          (add "quick" to skip the slower end-to-end scripts)
+root="$(cd "$(dirname "$0")/.." && pwd)"; cd "$root"
+fail=0
+run() {   # run <name> <command...>
+  local name="$1"; shift
+  local out; out="$("$@" 2>&1)"; local rc=$?
+  if [[ $rc -eq 0 && "$out" != *FAIL* && "$out" != *"✘"* ]]; then print "ok    $name"; else print "FAIL  $name"; print -r -- "$out" | tail -15 | sed 's/^/        /'; fail=1; fi
+}
+swift_tests() { scripts/spm test 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -E "✘|error:|Test run with"; [[ ${pipestatus[1]} -eq 0 ]]; }
+release_build() { scripts/spm build -c release 2>&1 | grep -E "error|Build complete"; [[ ${pipestatus[1]} -eq 0 ]]; }
+syntax() { [[ -d firmware/third_party/lufa ]] || { echo "skipped: LUFA and avr-libc are not in firmware/third_party"; return 0; }; ! firmware/avr/syntax-check.sh 2>&1 | grep " error"; }
+
+run "Swift unit and end-to-end tests" swift_tests
+run "release build" release_build
+run "firmware core against shared vectors" make -C firmware test
+run "firmware HID report descriptors" python3 firmware/avr/check_descriptors.py
+run "AVR shell parses against LUFA" syntax
+layouts() { [[ -d firmware/third_party/xkb ]] || { echo "skipped: xkb symbols are not in firmware/third_party/xkb"; return 0; }
+  scripts/spm run matrix-vectors --layouts "$root/.build/layouts.json" > /dev/null 2>&1 && python3 scripts/check-layouts.py .build/layouts.json firmware/third_party/xkb; }
+run "keyboard layouts against the X keyboard database" layouts
+run "clipboard daemon tests" zsh -c "cd daemon && cargo test -q"
+if [[ "$1" != quick ]]; then
+  run "JavaScript client against the Swift server" scripts/interop
+  run "web server and TLS" scripts/webcheck
+  run "relay (local)" scripts/relaycheck
+  [[ -x relay/node_modules/.bin/wrangler ]] && run "relay (Cloudflare Worker, local runtime)" scripts/relaycheck worker
+  [[ -d web/test/node_modules/playwright-core ]] && run "web page in headless Chromium" scripts/browsercheck
+fi
+exit $fail

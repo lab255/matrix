@@ -1,0 +1,4 @@
+#!/bin/zsh
+# Regenerate the HID serial conformance vectors from the Swift reference and replay them against the C core.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+"$root/scripts/spm" run matrix-vectors "$root/firmware/vectors/uart.txt" 2>&1 | tail -1 && make -C "$root/firmware" test 2>&1 | tail -8

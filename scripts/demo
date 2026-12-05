@@ -1,0 +1,23 @@
+#!/bin/zsh
+# Start the bundled server with a configuration and open the native viewer on it.
+# Usage: scripts/demo [config.json]        (default: examples/hd60.json; "none" for the built-in test pattern)
+# The server keeps running afterwards; its log is ~/.matrix/server.log. Stop it with: pkill -f "Matrix Server.app"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+config="${1:-$root/examples/hd60.json}"
+[[ -d "$root/dist/Matrix Server.app" && -d "$root/dist/Matrix Viewer.app" ]] || "$root/scripts/bundle" || exit 1
+log="$HOME/.matrix/server.log"; mkdir -p "$HOME/.matrix"
+pkill -f "Matrix Server.app/Contents/MacOS/matrix-server" 2>/dev/null && sleep 0.5
+: > "$log"
+if [[ "$config" == none ]]; then
+  open -n "$root/dist/Matrix Server.app" --args --log "$log" --host 127.0.0.1
+else
+  open -n "$root/dist/Matrix Server.app" --args --config "$config" --log "$log" --host 127.0.0.1
+fi
+for i in {1..100}; do grep -q '^pair:' "$log" && break; sleep 0.1; done
+link="$(grep '^pair:' "$log" | tail -1 | awk '{print $2}')"
+[[ -n "$link" ]] || { echo "the server did not start; see $log"; tail -5 "$log"; exit 1; }
+grep -q "waiting for camera access" "$log" && echo "If macOS asks, allow camera access for Matrix Server (needed for the capture card)."
+echo "server log: $log"
+grep '^web:' "$log" | tail -1 | sed 's/^web:  /browser client: /'
+# The viewer remembers a server it has paired with; the link is only needed the first time.
+open -n "$root/dist/Matrix Viewer.app" --args --link "$link"

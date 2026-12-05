@@ -1,0 +1,771 @@
+import Testing
+import Foundation
+import MatrixProtocol
+import MatrixCrypto
+import MatrixTransport
+import MatrixMedia
+import MatrixHID
+@testable import MatrixServerCore
+import MatrixClient
+import CoreVideo
+import AVFoundation
+
+/// Thread-safe record of what a test client saw.
+final class Seen: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _control = [ControlMessage](), _frames = [VideoFrame](), _closed: String?, _audio = [AudioPacket]()
+    func add(_ p: AudioPacket) { lock.lock(); _audio.append(p); lock.unlock() }
+    var audio: [AudioPacket] { lock.lock(); defer { lock.unlock() }; return _audio }
+    func add(_ m: ControlMessage) { lock.lock(); _control.append(m); lock.unlock() }
+    func add(_ f: VideoFrame) { lock.lock(); _frames.append(f); lock.unlock() }
+    func close(_ r: String) { lock.lock(); _closed = r; lock.unlock() }
+    var control: [ControlMessage] { lock.lock(); defer { lock.unlock() }; return _control }
+    var frames: [VideoFrame] { lock.lock(); defer { lock.unlock() }; return _frames }
+    var closed: String? { lock.lock(); defer { lock.unlock() }; return _closed }
+    func first<T>(_ pick: (ControlMessage) -> T?) -> T? { control.compactMap(pick).first }
+    func last<T>(_ pick: (ControlMessage) -> T?) -> T? { control.compactMap(pick).last }
+}
+
+func waitUntil(_ timeout: Double = 5, _ cond: () -> Bool) async -> Bool {
+    let end = Date().addingTimeInterval(timeout)
+    while Date() < end { if cond() { return true }; try? await Task.sleep(nanoseconds: 5_000_000) }
+    return cond()
+}
+
+/// A test pattern that can be paused, to imitate a pulled HDMI cable.
+final class PausableSource: FrameSource {
+    let inner: TestPatternSource
+    private let lock = NSLock(); private var _paused = false
+    var paused: Bool { get { lock.lock(); defer { lock.unlock() }; return _paused } set { lock.lock(); _paused = newValue; lock.unlock() } }
+    init(_ inner: TestPatternSource) { self.inner = inner }
+    var width: Int { inner.width }; var height: Int { inner.height }; var fps: Double { inner.fps }
+    /// While frozen, the same picture is delivered over and over, like an idle screen.
+    private var _frozen = false, still: CVPixelBuffer?
+    var frozen: Bool { get { lock.lock(); defer { lock.unlock() }; return _frozen } set { lock.lock(); _frozen = newValue; lock.unlock() } }
+    /// Set by the harness: starts fail while this returns true (a capture card still waiting for permission).
+    var refusesToStart: () -> Bool = { false }
+    func start(_ handler: @escaping (CVPixelBuffer, UInt64) -> Void) throws {
+        if refusesToStart() { throw MediaError.source("camera access has not been granted to this app") }
+        try inner.start { [weak self] pb, pts in
+            guard let self, !self.paused else { return }
+            if self.still == nil { self.still = pb }
+            handler(self.frozen ? self.still! : pb, pts)
+        }
+    }
+    func stop() { inner.stop() }
+}
+
+final class SourceList: @unchecked Sendable {
+    private let lock = NSLock(); private var items = [MutableTone]()
+    func add(_ t: MutableTone) { lock.lock(); items.append(t); lock.unlock() }
+    var all: [MutableTone] { lock.lock(); defer { lock.unlock() }; return items }
+}
+
+/// A tone that can be silenced, to imitate a capture card's audio device going away.
+final class MutableTone: AudioSource {
+    let inner = ToneSource(frequency: 600)
+    private let lock = NSLock(); private var _dead = false
+    var dead: Bool { get { lock.lock(); defer { lock.unlock() }; return _dead } set { lock.lock(); _dead = newValue; lock.unlock() } }
+    func start(_ handler: @escaping (AVAudioPCMBuffer, UInt64) -> Void) throws {
+        try inner.start { [weak self] b, pts in if self?.dead == false { handler(b, pts) } }
+    }
+    func stop() { inner.stop() }
+}
+
+/// Holds the sources the server created, so tests can reach them.
+final class SourceBox: @unchecked Sendable {
+    var sources = [String: PausableSource]()
+    /// Size of the next source built, to imitate a target that changed resolution.
+    var nextSize: (Int, Int)?
+    private let lock = NSLock(); private var _blocked = false
+    /// While true, no source can be started.
+    var blocked: Bool { get { lock.lock(); defer { lock.unlock() }; return _blocked } set { lock.lock(); _blocked = newValue; lock.unlock() } }
+}
+
+struct Harness {
+    let sources = SourceBox()
+    let server: MatrixServer
+    let port: UInt16
+    let dir: URL
+
+    init(targets: [TargetConfig]? = nil) throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("matrix-test-\(UUID().uuidString)")
+        let store = try ServerStore(directory: dir)
+        let targets = targets ?? [TargetConfig(id: "t1", name: "Test", source: SourceConfig(kind: "test", width: 640, height: 360, fps: 60), serial: "sim",
+                                               audio: AudioConfig(kind: "tone", frequency: 880), power: true)]
+        let config = ServerConfig(port: 0, bitrate: 3_000_000, typingInterval: 0.001, targets: targets)
+        server = MatrixServer(config: config, store: store,
+                              sourceFactory: { [sources] t in
+                                  let size = sources.nextSize ?? (t.source.width ?? 640, t.source.height ?? 360)
+                                  let s = PausableSource(TestPatternSource(width: size.0, height: size.1, fps: t.source.fps ?? 60, variants: 6))
+                                  s.refusesToStart = { [sources] in sources.blocked }
+                                  sources.sources[t.id] = s
+                                  return s
+                              },
+                              hidFactory: { t in t.serial == "sim" ? SimulatedBridge() : nil })
+        port = try server.start()
+    }
+
+    func client(_ name: String, identity: NoiseKeyPair = .generate(), token: String?, pin: Bool = true) -> (MatrixClient, Seen) {
+        let c = MatrixClient(options: .init(host: "127.0.0.1", port: port, name: name, kind: "probe", identity: identity,
+                                            pinnedServerKey: pin ? server.store.identity.publicKey : nil, pairToken: token))
+        let seen = Seen()
+        c.onControl = { seen.add($0) }; c.onVideo = { seen.add($0) }; c.onClose = { seen.close($0) }; c.onAudio = { seen.add($0) }
+        c.connect()
+        return (c, seen)
+    }
+
+    func tearDown() { server.stop(); try? FileManager.default.removeItem(at: dir) }
+}
+
+func welcome(_ m: ControlMessage) -> Welcome? { if case .welcome(let w) = m { return w }; return nil }
+func stream(_ m: ControlMessage) -> StreamInfo? { if case .stream(let s) = m { return s }; return nil }
+func controlState(_ m: ControlMessage) -> ControlState? { if case .control(let c) = m { return c }; return nil }
+func pasteResult(_ m: ControlMessage) -> PasteResult? { if case .pasteResult(let r) = m { return r }; return nil }
+func errorInfo(_ m: ControlMessage) -> ErrorInfo? { if case .error(let e) = m { return e }; return nil }
+func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c) = m { return c }; return nil }
+
+@Suite(.serialized) struct ServerTests {
+    @Test func pairingIsRequiredAndTokensAreSingleUse() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let (strangerClient, stranger) = h.client("stranger", token: nil)
+        #expect(await waitUntil { stranger.closed != nil })
+        #expect(stranger.first(errorInfo)?.code == "unauthorized")
+        #expect(stranger.first(welcome) == nil)
+
+        let token = h.server.createPairingToken()
+        let identity = NoiseKeyPair.generate()
+        let (c1, seen1) = h.client("laptop", identity: identity, token: token)
+        #expect(await waitUntil { seen1.first(welcome) != nil })
+        let w = try #require(seen1.first(welcome))
+        #expect(w.tenant == "default" && w.targets.map(\.id) == ["t1"])
+        #expect(w.targets[0].video == VideoInfo(width: 640, height: 360, fps: 60))
+        #expect(w.targets[0].hid)
+        c1.close()
+
+        let (thiefClient, thief) = h.client("thief", token: token)                 // token was consumed
+        #expect(await waitUntil { thief.closed != nil })
+        #expect(thief.first(welcome) == nil)
+
+        let (againClient, again) = h.client("laptop", identity: identity, token: nil)   // paired key reconnects without a token
+        #expect(await waitUntil { again.first(welcome) != nil })
+        #expect(h.server.store.allClients.map(\.name) == ["laptop"])
+        withExtendedLifetime((strangerClient, thiefClient, againClient)) {}
+    }
+
+    @Test func clientRejectsServerWithWrongKey() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let c = MatrixClient(options: .init(host: "127.0.0.1", port: h.port, name: "x", kind: "probe", identity: .generate(),
+                                            pinnedServerKey: NoiseKeyPair.generate().publicKey, pairToken: h.server.createPairingToken()))
+        let seen = Seen(); c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
+        c.connect()
+        #expect(await waitUntil { seen.closed != nil })
+        #expect(seen.closed?.contains("pinned") == true)
+        #expect(h.server.store.allClients.isEmpty)          // the token was never sent to the impostor
+    }
+
+    @Test func streamsDecodableVideoInOrder() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        for codec in [VideoCodec.hevc422, .hevc, .h264] {
+            let (c, seen) = h.client("viewer-\(codec.rawValue)", token: h.server.createPairingToken())
+            #expect(await waitUntil { seen.first(welcome) != nil })
+            c.send(.subscribe(Subscribe(tid: 1, codecs: [codec])))
+            #expect(await waitUntil { seen.frames.count >= 30 }, "only \(seen.frames.count) frames for \(codec.rawValue)")
+            let info = try #require(seen.first(stream))
+            #expect(info.codec == codec && info.width == 640 && info.height == 360)
+            let frames = seen.frames
+            #expect(frames[0].isKeyframe && frames[0].flags & VideoFrame.flagDiscontinuity != 0)
+            #expect(frames.dropFirst().allSatisfy { $0.flags & VideoFrame.flagDiscontinuity == 0 })
+            #expect(zip(frames, frames.dropFirst()).allSatisfy { $1.seq == $0.seq + 1 && $1.ptsMicros > $0.ptsMicros })
+            #expect(frames.allSatisfy { $0.stream == UInt16(info.stream) })
+            let dec = VideoDecoder(codec: codec)
+            var decoded = 0
+            dec.onFrame = { _, _ in decoded += 1 }
+            for f in frames { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
+            #expect(decoded == frames.count)
+            let age = Double(hostMicros() - frames.last!.ptsMicros) / 1000
+            #expect(age < 500, "last frame is \(age) ms old")
+            c.send(.unsubscribe(TargetRef(tid: 1)))
+            #expect(await waitUntil { seen.control.contains(.streamEnd(TargetRef(tid: 1))) })
+            let n = seen.frames.count
+            try await Task.sleep(nanoseconds: 100_000_000)
+            #expect(seen.frames.count == n)
+            c.close()
+        }
+    }
+
+    @Test func viewersShareAnEncoderAndLateJoinersStartAtAKeyframe() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let (a, seenA) = h.client("a", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenA.first(welcome) != nil })
+        a.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seenA.frames.count >= 20 })
+        let (b, seenB) = h.client("b", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenB.first(welcome) != nil })
+        b.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc422, .hevc])))        // hevc422 is preferred, so B gets its own stream
+        let (c, seenC) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenC.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))                  // joins A's stream
+        #expect(await waitUntil { seenB.frames.count >= 10 && seenC.frames.count >= 10 })
+        let sA = try #require(seenA.first(stream)), sB = try #require(seenB.first(stream)), sC = try #require(seenC.first(stream))
+        #expect(sA.stream == sC.stream && sB.stream != sA.stream && sB.codec == .hevc422)
+        #expect(seenC.frames[0].isKeyframe)
+        // A keeps an unbroken sequence through the keyframe forced for C.
+        let fa = seenA.frames
+        #expect(zip(fa, fa.dropFirst()).allSatisfy { $1.seq == $0.seq + 1 })
+        #expect(fa.filter(\.isKeyframe).count >= 2)
+        #expect(seenC.frames[0].seq == fa.first { $0.isKeyframe && $0.seq > fa[0].seq }?.seq)
+    }
+
+    @Test func inputNeedsControlAndTakeoverReleasesKeys() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (a, seenA) = h.client("a", token: h.server.createPairingToken())
+        let (b, seenB) = h.client("b", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenA.first(welcome) != nil && seenB.first(welcome) != nil })
+        let idA = try #require(seenA.first(welcome)).clientId
+
+        a.send(.keyDown(usage: 0x04), tid: 1)                 // no control yet: ignored
+        a.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        #expect(await waitUntil { seenA.last(controlState)?.you == true && seenB.last(controlState)?.holder == idA })
+        a.send(.keyDown(usage: 0x05), tid: 1)
+        b.send(.keyDown(usage: 0x06), tid: 1)                 // B is not the controller: ignored
+        b.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        #expect(await waitUntil { seenB.control.compactMap(controlState).count >= 2 })
+        #expect(seenB.last(controlState)?.you == false)
+        #expect(await waitUntil { sim.deliveredSnapshot().contains { $0.payload.hex == "00050000000000" } })
+
+        b.send(.controlRequest(ControlRequest(tid: 1, force: true)))            // takeover
+        #expect(await waitUntil { seenB.last(controlState)?.you == true && seenA.last(controlState)?.you == false })
+        b.send(.mouseAbs(x: 1000, y: 2000), tid: 1)
+        #expect(await waitUntil { sim.deliveredSnapshot().last?.type == .mouseAbs })
+        let got = sim.deliveredSnapshot().map { "\($0.type):\($0.payload.hex)" }
+        // Every change of controller starts from a clean slate (all keys and buttons released).
+        // A's key went down, the takeover released it, then B's pointer move arrived. Keys 0x04 and 0x06 never appear.
+        let release = ["keyboard:00000000000000", "mouseRel:0000000000"]
+        #expect(got == release + ["keyboard:00050000000000"] + release + ["mouseAbs:00e803d0070000"])
+
+        b.close()                                              // controller disconnects: control is freed
+        #expect(await waitUntil { seenA.last(controlState)?.holder == nil })
+    }
+
+    @Test func pasteTypesTextAndReportsWhatItCannotType() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome)?.targets.first?.hid == true })
+        let text = "ssh root@10.0.0.1 && echo \"Done!\" | tee ~/log.txt\n"
+
+        c.send(.paste(Paste(tid: 1, text: text + "😀", dryRun: true)))
+        #expect(await waitUntil { seen.first(pasteResult) != nil })
+        #expect(seen.first(pasteResult) == PasteResult(tid: 1, typed: text.count, unmappable: ["😀"], dryRun: true, cancelled: false))
+        #expect(sim.deliveredSnapshot().isEmpty)
+
+        c.send(.paste(Paste(tid: 1, text: text, dryRun: false)))                // without control
+        #expect(await waitUntil { seen.first(errorInfo)?.code == "no_control" })
+        c.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        c.send(.paste(Paste(tid: 1, text: text, dryRun: false)))
+        #expect(await waitUntil(10) { seen.control.compactMap(pasteResult).count == 2 })
+        #expect(seen.last(pasteResult) == PasteResult(tid: 1, typed: text.count, unmappable: [], dryRun: false, cancelled: false))
+        #expect(sim.typedText() == text)
+    }
+
+    @Test func clipboardFromTargetDaemonReachesClients() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (client, seen) = h.client("c", token: h.server.createPairingToken())
+        defer { client.close() }
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        var payload = Data("copied on the target ✓".utf8); payload.append(0)
+        sim.vendorInput(payload.prefix(10)); sim.vendorInput(payload.dropFirst(10))      // split across frames
+        #expect(await waitUntil { seen.first(clipboard) != nil })
+        #expect(seen.first(clipboard) == ClipboardText(tid: 1, text: "copied on the target ✓"))
+    }
+
+    @Test func clipboardCanBeSetThroughTheDaemonOnceItHasAnnouncedItself() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome)?.targets.first?.hid == true })
+        #expect(seen.first(welcome)?.targets.first?.daemon == false)
+        c.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        c.send(.clipboardSet(ClipboardText(tid: 1, text: "x")))
+        #expect(await waitUntil { seen.first(errorInfo)?.code == "no_daemon" })
+
+        sim.vendorInput(Data([0x18]))                                   // the daemon starts and announces itself
+        #expect(await waitUntil { seen.control.contains { if case .target(let t) = $0 { return t.daemon }; return false } })
+        let text = String(repeating: "Ünïcödé 😀 ", count: 20)          // more than one 60-byte frame, nothing a keyboard layout could type
+        c.send(.clipboardSet(ClipboardText(tid: 1, text: text)))
+        var expected = Data([0x18]); expected.append(Data(text.utf8)); expected.append(0)      // reset marker, text, terminator
+        func received() -> Data { sim.deliveredSnapshot().filter { $0.type == .vendorOut }.reduce(Data()) { $0 + $1.payload } }
+        #expect(await waitUntil { received().count >= expected.count })
+        #expect(received() == expected)
+        #expect(sim.deliveredSnapshot().filter { $0.type == .vendorOut }.allSatisfy { $0.payload.count <= 60 })
+    }
+
+    @Test func tenantsOnlySeeTheirOwnTargets() async throws {
+        let src = SourceConfig(kind: "test", width: 320, height: 180, fps: 30)
+        let h = try Harness(targets: [TargetConfig(id: "a1", name: "A", tenant: "acme", source: src, serial: "sim"),
+                                      TargetConfig(id: "d1", name: "D", source: src, serial: "sim")])
+        defer { h.tearDown() }
+        let (c, seen) = h.client("acme-user", token: h.server.createPairingToken(tenant: "acme"))
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        let w = try #require(seen.first(welcome))
+        #expect(w.tenant == "acme" && w.targets.map(\.id) == ["a1"] && w.targets[0].tid == 1)
+        c.send(.subscribe(Subscribe(tid: 2, codecs: [.hevc])))                  // the other tenant's target
+        c.send(.controlRequest(ControlRequest(tid: 2, force: true)))
+        #expect(await waitUntil { seen.control.compactMap(errorInfo).count == 2 })
+        #expect(seen.control.compactMap(errorInfo).allSatisfy { $0.code == "no_target" })
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(seen.frames.isEmpty && seen.first(controlState) == nil)
+    }
+
+    @Test func slowViewerDropsFramesThenResumesAtAKeyframe() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.configure { $0.backlogLimit = -1 }                              // every frame counts as "backlogged"
+        let (c, seen) = h.client("slow", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { h.server.currentStats().framesDropped >= 10 })
+        #expect(seen.frames.isEmpty)
+        h.server.configure { $0.backlogLimit = 750_000 }                         // the viewer "catches up"
+        #expect(await waitUntil { seen.frames.count >= 10 })
+        let frames = seen.frames
+        #expect(frames[0].isKeyframe && frames[0].flags & VideoFrame.flagDiscontinuity != 0)
+        #expect(frames[0].seq > 10)
+        let dec = VideoDecoder(codec: .hevc)
+        for f in frames { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
+    }
+
+    /// Clients joining, switching codecs and vanishing at random must never wedge or crash the server.
+    @Test func survivesConnectionChurn() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let steady = h.client("steady", token: h.server.createPairingToken())
+        #expect(await waitUntil { steady.1.first(welcome) != nil })
+        steady.0.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        var rng = SystemRandomNumberGenerator()
+        var live = [(MatrixClient, Seen)]()
+        for round in 0..<40 {
+            let c = h.client("churn\(round)", token: h.server.createPairingToken())
+            live.append(c)
+            let codecs: [VideoCodec] = [[.hevc422], [.hevc], [.h264], [.h264, .hevc]].randomElement(using: &rng)!
+            c.0.send(.subscribe(Subscribe(tid: 1, codecs: codecs)))            // queued until the session is up
+            c.0.send(.controlRequest(ControlRequest(tid: 1, force: true)))
+            c.0.send(.keyDown(usage: 0x04), tid: 1)
+            if round % 3 == 0 { c.0.send(.paste(Paste(tid: 1, text: "churn", dryRun: false))) }
+            try await Task.sleep(nanoseconds: UInt64.random(in: 5_000_000...60_000_000, using: &rng))
+            if live.count > 3 {
+                let victim = live.remove(at: Int.random(in: 0..<live.count, using: &rng))
+                if Bool.random(using: &rng) { victim.0.send(.unsubscribe(TargetRef(tid: 1))) }
+                victim.0.close()
+            }
+        }
+        for c in live { c.0.close() }
+        // The steady viewer kept an unbroken, decodable stream throughout.
+        let frames = steady.1.frames
+        #expect(frames.count > 60, "steady viewer got \(frames.count) frames")
+        #expect(zip(frames, frames.dropFirst()).allSatisfy { $1.seq == $0.seq + 1 })
+        let dec = VideoDecoder(codec: .hevc)
+        for f in frames { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
+        #expect(await waitUntil { h.server.currentStats().sessions == 1 }, "sessions left: \(h.server.currentStats().sessions)")
+        // And the server still works for a newcomer.
+        let late = h.client("late", token: h.server.createPairingToken())
+        #expect(await waitUntil { late.1.first(welcome) != nil })
+        late.0.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc422])))
+        #expect(await waitUntil { late.1.frames.count >= 5 })
+        #expect(steady.1.closed == nil)
+    }
+
+    @Test func reportsSignalLossAndRecovery() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.configure { $0.signalTimeout = 300_000 }
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seen.frames.count >= 10 })
+        func targets() -> [TargetInfo] { seen.control.compactMap { if case .target(let t) = $0 { return t }; return nil } }
+        #expect(targets().isEmpty)                             // no updates while video flows
+
+        let source = try #require(h.sources.sources["t1"])
+        source.paused = true                                   // cable pulled
+        #expect(await waitUntil { targets().count == 1 && targets()[0].video == nil }, "expected a target update without video")
+        let stalledAt = seen.frames.count
+        source.paused = false                                  // cable back
+        #expect(await waitUntil { targets().count == 2 && targets()[1].video != nil && seen.frames.count > stalledAt + 5 })
+        let dec = VideoDecoder(codec: .hevc)                   // the stream is still decodable across the gap
+        for f in seen.frames { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
+    }
+
+    @Test func anUnchangingScreenSendsNothingAndResumesWithoutAKeyframe() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.configure { $0.signalTimeout = 400_000 }
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seen.frames.count >= 20 })
+        let source = try #require(h.sources.sources["t1"])
+
+        source.frozen = true                                   // the screen stops changing
+        try await Task.sleep(nanoseconds: 1_200_000_000)       // well past the settle period
+        let idleCount = seen.frames.count
+        try await Task.sleep(nanoseconds: 800_000_000)
+        #expect(seen.frames.count == idleCount, "frames kept arriving for a still picture")
+        // A still picture is not a lost signal.
+        #expect(!seen.control.contains { if case .target(let t) = $0 { return t.video == nil }; return false })
+
+        // A viewer joining while it is idle still gets a picture straight away.
+        let (late, seenLate) = h.client("late", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenLate.first(welcome) != nil })
+        late.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seenLate.frames.count >= 1 })
+        #expect(seenLate.frames[0].isKeyframe)
+
+        let before = seen.frames.count
+        source.frozen = false                                  // something moves again
+        #expect(await waitUntil { seen.frames.count >= before + 10 })
+        let frames = seen.frames
+        #expect(zip(frames, frames.dropFirst()).allSatisfy { $1.seq == $0.seq + 1 })       // nothing skipped for this viewer
+        #expect(frames.filter(\.isKeyframe).count == 2)        // its own first frame, and the one made for the late joiner
+        let dec = VideoDecoder(codec: .hevc)
+        for f in frames { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
+    }
+
+    @Test func aViewerMuchSlowerThanTheRestGetsItsOwnStream() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        var logLines = [String](); let logLock = NSLock()
+        h.server.configure { $0.log = { line in logLock.lock(); logLines.append(line); logLock.unlock() } }
+        let (fast, seenFast) = h.client("fast", token: h.server.createPairingToken())
+        let (slow, seenSlow) = h.client("slow", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenFast.first(welcome) != nil && seenSlow.first(welcome) != nil })
+        fast.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        slow.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seenFast.frames.count >= 30 && seenSlow.frames.count >= 30 })
+        let shared = try #require(seenSlow.first(stream)).stream
+        #expect(seenFast.first(stream)?.stream == shared)
+
+        slow.acknowledgesFrames = false                        // its path degrades: frames stop being acknowledged in time
+        #expect(await waitUntil(8) { seenSlow.control.compactMap(stream).count >= 2 }, "the slow viewer was never moved")
+        let own = try #require(seenSlow.control.compactMap(stream).last)
+        #expect(own.stream != shared && own.codec == .hevc)
+        logLock.lock(); let lines = logLines; logLock.unlock()
+        #expect(lines.contains { $0.contains("its own hevc stream") })
+
+        // The fast viewer never noticed: same stream, no gaps, no discontinuity after its first frame.
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let ff = seenFast.frames
+        #expect(seenFast.control.compactMap(stream).count == 1)
+        #expect(zip(ff, ff.dropFirst()).allSatisfy { $1.seq == $0.seq + 1 })
+        #expect(ff.dropFirst().allSatisfy { $0.flags & VideoFrame.flagDiscontinuity == 0 })
+
+        // Once the slow viewer acknowledges again it receives its private stream, starting at a keyframe.
+        slow.acknowledgesFrames = true
+        #expect(await waitUntil(8) { seenSlow.frames.contains { $0.stream == UInt16(own.stream) } })
+        let first = try #require(seenSlow.frames.first { $0.stream == UInt16(own.stream) })
+        #expect(first.isKeyframe)
+        // When it leaves, its encoder goes with it.
+        slow.close()
+        #expect(await waitUntil { h.server.currentStats().sessions == 1 })
+    }
+
+    @Test func aSourceThatDiesIsRebuiltAndAResolutionChangeReachesViewers() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.configure { $0.signalTimeout = 300_000; $0.restartInterval = 400_000 }
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seen.frames.count >= 10 })
+        let first = try #require(seen.first(stream))
+        #expect(first.width == 640)
+
+        h.sources.nextSize = (320, 180)                        // what the capture card will offer when it comes back
+        try #require(h.sources.sources["t1"]).paused = true    // the old source goes dead
+        #expect(await waitUntil(8) { seen.control.compactMap(stream).count >= 2 }, "no new stream after the source was rebuilt")
+        let second = try #require(seen.control.compactMap(stream).last)
+        #expect(second.width == 320 && second.height == 180 && second.stream != first.stream)
+        #expect(await waitUntil { seen.frames.filter { $0.stream == UInt16(second.stream) }.count >= 10 })
+        let fresh = seen.frames.filter { $0.stream == UInt16(second.stream) }
+        #expect(fresh[0].isKeyframe)
+        var sizes = Set<Int>()
+        let dec = VideoDecoder(codec: .hevc)
+        dec.onFrame = { pb, _ in sizes.insert(CVPixelBufferGetWidth(pb)) }
+        for f in fresh { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
+        #expect(sizes == [320])
+        // Viewers were told the signal went away and came back.
+        let updates = seen.control.compactMap { m -> Bool? in if case .target(let t) = m { return t.video != nil }; return nil }
+        #expect(updates.first == false && updates.last == true)
+    }
+
+    @Test func audioStreamsAsOpusAndStopsWhenNobodyListens() async throws {
+        let src = SourceConfig(kind: "test", width: 320, height: 180, fps: 30)
+        let h = try Harness(targets: [TargetConfig(id: "loud", name: "Loud", source: src, audio: AudioConfig(kind: "tone", frequency: 880)),
+                                      TargetConfig(id: "mute", name: "Mute", source: src)])
+        defer { h.tearDown() }
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        #expect(seen.first(welcome)?.targets.map(\.audio) == [true, false])
+        c.send(.audioSubscribe(TargetRef(tid: 2)))
+        #expect(await waitUntil { seen.first(errorInfo)?.code == "no_audio" })
+
+        c.send(.audioSubscribe(TargetRef(tid: 1)))             // audio does not need a video subscription
+        #expect(await waitUntil { seen.audio.count >= 60 })
+        let info = try #require(seen.control.compactMap { m -> AudioInfo? in if case .audio(let a) = m { return a }; return nil }.first)
+        #expect(info.codec == "opus" && info.sampleRate == 48_000 && info.channels == 2)
+        let packets = seen.audio
+        #expect(packets.allSatisfy { $0.stream == UInt16(info.stream) })
+        #expect(zip(packets, packets.dropFirst()).allSatisfy { $1.seq == $0.seq + 1 && $1.ptsMicros >= $0.ptsMicros })
+        let span = Double(packets.last!.ptsMicros - packets.first!.ptsMicros) / 1e6
+        #expect(abs(Double(packets.count - 1) / span - 50) < 5, "about fifty packets a second, got \(Double(packets.count - 1) / span)")
+        let dec = try OpusDecoder()
+        var samples = [Float]()
+        for p in packets {
+            let b = try dec.decode(p.payload)
+            samples.append(contentsOf: UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength)))
+        }
+        let steady = Array(samples.dropFirst(9600))
+        var crossings = 0
+        for i in 0..<(steady.count - 1) where steady[i] <= 0 && steady[i + 1] > 0 { crossings += 1 }
+        #expect(abs(Double(crossings) / (Double(steady.count) / 48_000) - 880) < 20)
+
+        c.send(.audioUnsubscribe(TargetRef(tid: 1)))
+        #expect(await waitUntil { seen.control.contains(.audioEnd(TargetRef(tid: 1))) })
+        let n = seen.audio.count
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(seen.audio.count == n)
+    }
+
+    @Test func aKeyframeRequestOnAStillPictureIsStillAnswered() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let (a, seenA) = h.client("a", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenA.first(welcome) != nil })
+        a.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seenA.frames.count >= 10 })
+        try #require(h.sources.sources["t1"]).frozen = true
+        try await Task.sleep(nanoseconds: 1_000_000_000)       // idle: nothing is being encoded
+        // Two viewers join in quick succession: the second request falls inside the keyframe rate limit.
+        let (b, seenB) = h.client("b", token: h.server.createPairingToken())
+        let (c, seenC) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenB.first(welcome) != nil && seenC.first(welcome) != nil })
+        b.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil(4) { seenB.frames.count >= 1 && seenC.frames.count >= 1 }, "b got \(seenB.frames.count) frames, c got \(seenC.frames.count)")
+        #expect(seenB.frames.first?.isKeyframe == true && seenC.frames.first?.isKeyframe == true)
+        // And an explicit request (a client recovering from a decode error) is honoured while idle too.
+        let before = seenA.frames.filter(\.isKeyframe).count
+        try await Task.sleep(nanoseconds: 400_000_000)
+        a.send(.keyframe(TargetRef(tid: 1)))
+        #expect(await waitUntil(3) { seenA.frames.filter(\.isKeyframe).count > before })
+    }
+
+    @Test func powerButtonsNeedControlAndWiring() async throws {
+        let src = SourceConfig(kind: "test", width: 320, height: 180, fps: 30)
+        let h = try Harness(targets: [TargetConfig(id: "wired", name: "Wired", source: src, serial: "sim", power: true),
+                                      TargetConfig(id: "bare", name: "Bare", source: src, serial: "sim")])
+        defer { h.tearDown() }
+        let wired = try #require(h.server.simulatedBridge(target: "wired")), bare = try #require(h.server.simulatedBridge(target: "bare"))
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        let (other, seenOther) = h.client("other", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome)?.targets.first?.hid == true && seenOther.first(welcome) != nil })
+        #expect(seen.first(welcome)?.targets.map(\.power) == [true, false])
+        func codes(_ s: Seen) -> [String] { s.control.compactMap(errorInfo).map(\.code) }
+
+        c.send(.power(PowerAction(tid: 1, action: "press")))                     // no control yet
+        #expect(await waitUntil { codes(seen) == ["no_control"] })
+        c.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        c.send(.controlRequest(ControlRequest(tid: 2, force: false)))
+        other.send(.power(PowerAction(tid: 1, action: "hold")))                  // somebody who is not the controller
+        #expect(await waitUntil { codes(seenOther) == ["no_control"] })
+        c.send(.power(PowerAction(tid: 1, action: "press")))
+        c.send(.power(PowerAction(tid: 1, action: "reset")))
+        c.send(.power(PowerAction(tid: 1, action: "hold")))
+        c.send(.power(PowerAction(tid: 1, action: "explode")))
+        c.send(.power(PowerAction(tid: 2, action: "press")))                     // that target is not wired
+        #expect(await waitUntil { codes(seen) == ["no_control", "bad_message", "no_power"] })
+        #expect(await waitUntil { wired.pulsesSnapshot().count == 3 })
+        #expect(wired.pulsesSnapshot().map { "\($0.line):\($0.milliseconds)" } == ["0:250", "1:250", "0:6000"])
+        #expect(bare.pulsesSnapshot().isEmpty)
+    }
+
+    @Test func audioThatDiesIsRebuiltForItsListeners() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let made = SourceList()
+        h.server.configure { $0.audioFactory = { _ in let t = MutableTone(); made.add(t); return t } }
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.audioSubscribe(TargetRef(tid: 1)))
+        #expect(await waitUntil { seen.audio.count >= 20 })
+        func infos() -> [AudioInfo] { seen.control.compactMap { m in if case .audio(let a) = m { return a }; return nil } }
+        #expect(infos().count == 1)
+
+        made.all[0].dead = true                                 // the device stops delivering
+        #expect(await waitUntil(12) { infos().count == 2 }, "the audio source was never rebuilt")
+        let second = infos()[1]
+        #expect(second.stream != infos()[0].stream)
+        #expect(await waitUntil { seen.audio.filter { $0.stream == UInt16(second.stream) }.count >= 20 })
+        #expect(made.all.count == 2)
+        // A second listener joining now is told about the stream that is actually running.
+        let (d, seenD) = h.client("d", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenD.first(welcome) != nil })
+        d.send(.audioSubscribe(TargetRef(tid: 1)))
+        #expect(await waitUntil { seenD.audio.count >= 5 })
+        #expect(seenD.audio.allSatisfy { $0.stream == UInt16(second.stream) })
+    }
+
+    @Test func aVerySlowPathGetsAHalfSizePictureAndTheFullSizeBackLater() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.configure { $0.downscaleBelow = 1_000_000_000 }                // any bitrate counts as "very slow" once the path has shown congestion
+        h.server.configure { $0.downscaleAfter = 300_000; $0.fullSizeProbeAfter = 1_000_000 }
+        h.server.configure { $0.isolateAfter = 60_000_000_000 }
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seen.frames.count >= 30 })
+        #expect(seen.control.compactMap(stream).count == 1)    // a healthy path keeps the full size
+        let full = try #require(seen.first(stream))
+        #expect(full.width == 640 && full.height == 360)
+
+        c.acknowledgesFrames = false                           // the path chokes
+        #expect(await waitUntil(10) { seen.control.compactMap(stream).count >= 2 }, "never switched to a smaller picture")
+        let half = try #require(seen.control.compactMap(stream).last)
+        #expect(half.width == 320 && half.height == 180 && half.stream != full.stream)
+        c.acknowledgesFrames = true                            // and recovers
+        #expect(await waitUntil(10) { seen.frames.contains { $0.stream == UInt16(half.stream) } })
+        let firstHalf = try #require(seen.frames.first { $0.stream == UInt16(half.stream) })
+        #expect(firstHalf.isKeyframe)
+        var widths = Set<Int>()
+        let dec = VideoDecoder(codec: .hevc)
+        dec.onFrame = { pb, _ in widths.insert(CVPixelBufferGetWidth(pb)) }
+        for f in seen.frames.filter({ $0.stream == UInt16(half.stream) }).prefix(20) { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
+        #expect(widths == [320])
+
+        // With the path clear again, the full size is tried after the probe interval.
+        #expect(await waitUntil(15) { seen.control.compactMap(stream).last?.width == 640 }, "never went back to the full size")
+        let back = try #require(seen.control.compactMap(stream).last)
+        #expect(await waitUntil { seen.frames.filter { $0.stream == UInt16(back.stream) }.count >= 5 })
+    }
+
+    @Test func aSourceThatCannotStartYetIsRetriedUntilItCan() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.configure { $0.restartInterval = 300_000 }
+        h.sources.blocked = true                               // like a capture card before camera access is granted
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        func updates() -> [Bool] { seen.control.compactMap { m in if case .target(let t) = m { return t.video != nil }; return nil } }
+        #expect(await waitUntil { updates().first == false }, "the viewer was not told there is no picture")
+        try await Task.sleep(nanoseconds: 1_000_000_000)        // several failed attempts
+        #expect(seen.frames.isEmpty && seen.closed == nil)
+        // Other things keep working meanwhile: the server is not stuck.
+        c.send(.ping(Ping(id: 9, ts: 1)))
+        #expect(await waitUntil { seen.control.contains { if case .pong(let p) = $0 { return p.id == 9 }; return false } })
+
+        h.sources.blocked = false                              // access granted
+        #expect(await waitUntil(8) { seen.frames.count >= 10 }, "video never started after the source became available")
+        // The signal is declared back at the server's next periodic check, which can come after the first frames.
+        #expect(await waitUntil { updates().last == true }, "the viewer was not told the picture is back")
+        let info = try #require(seen.control.compactMap(stream).last)
+        let frames = seen.frames.filter { $0.stream == UInt16(info.stream) }
+        #expect(frames.first?.isKeyframe == true)
+        let dec = VideoDecoder(codec: .hevc)
+        for f in frames { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
+    }
+}
+
+@Suite struct BitrateControllerTests {
+    final class Clock { var now: UInt64 = 1_000_000 }
+
+    @Test func rampsUpQuicklyOnAClearPath() {
+        var c = BitrateController(maximum: 20_000_000)
+        #expect(c.current == 6_000_000 && c.ramping)
+        var changes = [Int]()
+        for i in 0..<12 { if let r = c.update(delay: 0.005, nowMicros: UInt64(i) * 200_000) { changes.append(r) } }
+        #expect(changes == [9_600_000, 15_360_000, 20_000_000])     // at the maximum within about 1.2 s
+        #expect(BitrateController(maximum: 3_000_000).current == 3_000_000)   // a low ceiling is simply used
+    }
+
+    @Test func cutsToJustUnderTheDeliveryRateThenProbesSlowly() {
+        var c = BitrateController(maximum: 20_000_000, minimum: 1_000_000, start: 20_000_000)
+        let clock = Clock()
+        func step(_ delay: Double, rate: Double? = nil, dropped: Bool = false, _ dt: UInt64 = 200_000) -> Int? {
+            clock.now += dt; return c.update(delay: delay, deliveryRate: rate, dropped: dropped, nowMicros: clock.now)
+        }
+        #expect(step(0.3, rate: 5_000_000) == nil)                 // congested, but only just
+        #expect(step(0.3, rate: 5_000_000) == nil)
+        #expect(step(0.3, rate: 5_000_000) == 4_000_000)           // persisted: 80% of what is getting through
+        #expect(!c.ramping)
+        #expect(step(0.25, rate: 5_000_000) == nil && step(0.2, rate: 5_000_000) == nil)   // the queue is draining: leave it
+        #expect(step(0.2, rate: 5_000_000) == nil && step(0.2, rate: 5_000_000) == 3_600_000)   // stuck: ease down again
+        #expect(step(0) == nil)
+        #expect(step(0, 3_000_000) == nil)                         // clear, but not for long enough
+        #expect(step(0, 1_500_000) == 4_140_000)                   // one small probe upwards, no fast ramp any more
+        #expect(step(0.08, 5_000_000) == nil && step(0, 4_000_000) == nil)   // a blip in between restarts the wait
+        for _ in 0..<80 { _ = step(0, 5_000_000) }
+        #expect(c.current == 20_000_000)                           // never above the maximum
+        for _ in 0..<200 { _ = step(1, rate: 100_000, 500_000) }
+        #expect(c.current == 1_000_000)                            // never below the minimum
+    }
+
+    @Test func aPausedViewerCutsImmediately() {
+        var c = BitrateController(maximum: 20_000_000, start: 20_000_000)
+        #expect(c.update(delay: 0, dropped: true, nowMicros: 1_000_000) == 10_000_000)
+        #expect(c.update(delay: 0, dropped: true, nowMicros: 1_100_000) == nil)        // not twice within the spacing
+        #expect(c.update(delay: 0.5, nowMicros: 1_400_000) == 7_000_000)              // no rate known: 70%
+    }
+
+    @Test func aPauseRightAfterACutIsNotPunishedAgain() {
+        var c = BitrateController(maximum: 20_000_000, start: 20_000_000)
+        for t in stride(from: UInt64(0), through: 600_000, by: 200_000) { _ = c.update(delay: 0.3, deliveryRate: 5_000_000, nowMicros: t) }
+        #expect(c.current == 4_000_000)                                               // cut to what the path carries
+        // The viewer is then paused to drain the queue the overload left behind: no further cut for that.
+        #expect(c.update(delay: 0, dropped: true, loaded: false, nowMicros: 1_000_000) == nil)
+        #expect(c.update(delay: 0, dropped: true, loaded: false, nowMicros: 2_000_000) == nil)
+        #expect(c.current == 4_000_000)
+        // Much later, a pause is news again.
+        #expect(c.update(delay: 0, dropped: true, loaded: false, nowMicros: 9_000_000) == 2_000_000)
+    }
+
+    @Test func moderateDelayHoldsSteady() {
+        var c = BitrateController(maximum: 10_000_000, start: 10_000_000)
+        var changes = 0
+        for i in 0..<200 { if c.update(delay: 0.08, nowMicros: UInt64(i) * 200_000) != nil { changes += 1 } }
+        #expect(changes == 0 && c.current == 10_000_000)
+    }
+}
+
+@Suite struct FlightTrackerTests {
+    @Test func tracksDelayAndDeliveryRate() {
+        var f = FlightTracker()
+        #expect(!f.active && f.delay(now: 5) == 0 && f.deliveryRate(now: 5) == nil)
+        for i in 0..<60 { f.recordSent(stream: 1, seq: UInt32(i), bytes: 10_000, now: UInt64(i) * 16_667) }
+        #expect(abs(f.delay(now: 1_000_000) - 1.0) < 0.001)                    // nothing acknowledged yet
+        // The client acknowledges frames at half the rate they were sent.
+        for i in 0..<30 { f.acknowledge(stream: 1, seq: UInt32(i), now: 1_000_000 + UInt64(i) * 33_333) }
+        #expect(f.active)
+        let now: UInt64 = 1_000_000 + 29 * 33_333
+        #expect(abs(f.delay(now: now) - Double(now - 30 * 16_667) / 1e6) < 0.001)   // oldest unacknowledged is frame 30
+        let rate = try! #require(f.deliveryRate(now: now))
+        #expect(abs(rate - 10_000 * 8 * 30) < 10_000 * 8 * 30 * 0.05)          // 30 frames of 10 kB per second
+        f.acknowledge(stream: 1, seq: 59, now: now + 1000)
+        #expect(f.delay(now: now + 2000) == 0)
+        f.acknowledge(stream: 1, seq: 59, now: now + 3000)                      // duplicate acknowledgements are harmless
+        f.recordSent(stream: 2, seq: 0, bytes: 1, now: now); f.drop(stream: 2)
+        #expect(f.delay(now: now + 5000) == 0)
+        #expect(f.deliveryRate(now: now + 5_000_000) == nil)                    // stale: no recent acknowledgements
+    }
+
+    @Test func aLongRoundTripIsNotMistakenForAQueue() {
+        var f = FlightTracker()
+        // A 300 ms path with no queueing: every frame is acknowledged 300 ms after it was sent.
+        var now: UInt64 = 0
+        for i in 0..<120 {
+            now = UInt64(i) * 16_667
+            f.recordSent(stream: 1, seq: UInt32(i), bytes: 5_000, now: now)
+            if i >= 18 { f.acknowledge(stream: 1, seq: UInt32(i - 18), now: now) }
+        }
+        #expect(abs(f.baseline - 0.3) < 0.01)
+        #expect(f.delay(now: now) > 0.28)                    // raw in-flight age is the round trip
+        #expect(f.queueDelay(now: now) < 0.03)               // but nothing is queued
+        // The path then stalls for half a second: that shows up as queueing.
+        #expect(f.queueDelay(now: now + 500_000) > 0.45)
+    }
+}

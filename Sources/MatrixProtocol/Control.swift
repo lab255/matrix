@@ -1,0 +1,299 @@
+import Foundation
+
+// Control messages are JSON objects with a "t" discriminator and the payload fields alongside it.
+
+public struct Hello: Codable, Equatable, Sendable {
+    public var v: Int
+    public var name: String
+    /// "native", "web" or "probe".
+    public var kind: String
+    /// One-time pairing token; only present the first time a client connects.
+    public var pairToken: String?
+    public init(v: Int = MatrixVersion.proto, name: String, kind: String, pairToken: String? = nil) {
+        self.v = v; self.name = name; self.kind = kind; self.pairToken = pairToken
+    }
+}
+
+public struct VideoInfo: Codable, Equatable, Sendable {
+    public var width: Int, height: Int, fps: Double
+    public init(width: Int, height: Int, fps: Double) { self.width = width; self.height = height; self.fps = fps }
+}
+
+public struct TargetInfo: Codable, Equatable, Sendable {
+    /// Numeric handle used in binary messages; stable for the life of the connection.
+    public var tid: Int
+    /// Stable configured identifier.
+    public var id: String
+    public var name: String
+    /// Nil when the target has no video signal.
+    public var video: VideoInfo?
+    /// Whether a HID bridge is configured, and whether it is currently responding.
+    public var hid: Bool
+    public var hidReady: Bool
+    /// Client ID currently holding control, if any.
+    public var controller: String?
+    /// Keyboard layout assumed for paste-by-typing.
+    public var layout: String
+    /// The target-side clipboard daemon has been heard from, so `clipboard.set` will work.
+    public var daemon: Bool
+    /// The target has an audio source, so `audio.subscribe` will work.
+    public var audio: Bool
+    /// The bridge is wired to the target's power and reset buttons, so `power` will work.
+    public var power: Bool
+    public init(tid: Int, id: String, name: String, video: VideoInfo?, hid: Bool, hidReady: Bool, controller: String?, layout: String,
+                daemon: Bool = false, audio: Bool = false, power: Bool = false) {
+        self.tid = tid; self.id = id; self.name = name; self.video = video; self.hid = hid
+        self.hidReady = hidReady; self.controller = controller; self.layout = layout; self.daemon = daemon; self.audio = audio; self.power = power
+    }
+}
+
+public struct Welcome: Codable, Equatable, Sendable {
+    public var v: Int
+    public var server: String
+    public var clientId: String
+    public var tenant: String
+    public var targets: [TargetInfo]
+    public init(v: Int = MatrixVersion.proto, server: String, clientId: String, tenant: String, targets: [TargetInfo]) {
+        self.v = v; self.server = server; self.clientId = clientId; self.tenant = tenant; self.targets = targets
+    }
+}
+
+public struct ErrorInfo: Codable, Equatable, Sendable {
+    public var code: String, message: String
+    public init(code: String, message: String) { self.code = code; self.message = message }
+}
+
+public struct Subscribe: Codable, Equatable, Sendable {
+    public var tid: Int
+    /// Codecs the client can decode, most preferred first.
+    public var codecs: [VideoCodec]
+    public init(tid: Int, codecs: [VideoCodec]) { self.tid = tid; self.codecs = codecs }
+}
+
+public struct StreamInfo: Codable, Equatable, Sendable {
+    public var tid: Int, stream: Int
+    public var codec: VideoCodec
+    public var width: Int, height: Int, fps: Double
+    public init(tid: Int, stream: Int, codec: VideoCodec, width: Int, height: Int, fps: Double) {
+        self.tid = tid; self.stream = stream; self.codec = codec; self.width = width; self.height = height; self.fps = fps
+    }
+}
+
+public struct PowerAction: Codable, Equatable, Sendable {
+    public var tid: Int
+    /// "press" (a short press of the power button), "hold" (held until the machine cuts power) or "reset".
+    public var action: String
+    public init(tid: Int, action: String) { self.tid = tid; self.action = action }
+}
+
+public struct AudioInfo: Codable, Equatable, Sendable {
+    public var tid: Int, stream: Int
+    /// Always "opus" in this protocol version.
+    public var codec: String
+    public var sampleRate: Int, channels: Int
+    public init(tid: Int, stream: Int, codec: String = "opus", sampleRate: Int = 48000, channels: Int = 2) {
+        self.tid = tid; self.stream = stream; self.codec = codec; self.sampleRate = sampleRate; self.channels = channels
+    }
+}
+
+public struct TargetRef: Codable, Equatable, Sendable {
+    public var tid: Int
+    public init(tid: Int) { self.tid = tid }
+}
+
+public struct ControlRequest: Codable, Equatable, Sendable {
+    public var tid: Int
+    /// Take control even if another client holds it.
+    public var force: Bool
+    public init(tid: Int, force: Bool) { self.tid = tid; self.force = force }
+}
+
+public struct ControlState: Codable, Equatable, Sendable {
+    public var tid: Int
+    public var holder: String?
+    public var you: Bool
+    public init(tid: Int, holder: String?, you: Bool) { self.tid = tid; self.holder = holder; self.you = you }
+}
+
+public struct Paste: Codable, Equatable, Sendable {
+    public var tid: Int
+    public var text: String
+    /// Only report what cannot be typed; send nothing to the target.
+    public var dryRun: Bool
+    public init(tid: Int, text: String, dryRun: Bool) { self.tid = tid; self.text = text; self.dryRun = dryRun }
+}
+
+public struct PasteResult: Codable, Equatable, Sendable {
+    public var tid: Int
+    /// Characters typed (or that would be typed, for a dry run).
+    public var typed: Int
+    /// Distinct characters that the target's layout cannot produce.
+    public var unmappable: [String]
+    public var dryRun: Bool
+    public var cancelled: Bool
+    public init(tid: Int, typed: Int, unmappable: [String], dryRun: Bool, cancelled: Bool) {
+        self.tid = tid; self.typed = typed; self.unmappable = unmappable; self.dryRun = dryRun; self.cancelled = cancelled
+    }
+}
+
+public struct Leds: Codable, Equatable, Sendable {
+    public var tid: Int
+    /// HID LED bits: 1 Num Lock, 2 Caps Lock, 4 Scroll Lock.
+    public var leds: Int
+    public init(tid: Int, leds: Int) { self.tid = tid; self.leds = leds }
+}
+
+public struct Ping: Codable, Equatable, Sendable {
+    public var id: Int
+    /// Sender's monotonic clock in microseconds. (Not named `t`: that key is the message type.)
+    public var ts: Double
+    public init(id: Int, ts: Double) { self.id = id; self.ts = ts }
+}
+
+public struct Pong: Codable, Equatable, Sendable {
+    public var id: Int
+    /// Echo of the ping's `ts`.
+    public var ts: Double
+    /// Responder's monotonic clock in microseconds, on the same clock as video `ptsMicros`.
+    public var st: Double
+    public init(id: Int, ts: Double, st: Double) { self.id = id; self.ts = ts; self.st = st }
+}
+
+public struct VideoAck: Codable, Equatable, Sendable {
+    public var stream: Int
+    /// Highest frame sequence number fully received.
+    public var seq: Int
+    public init(stream: Int, seq: Int) { self.stream = stream; self.seq = seq }
+}
+
+public struct ClipboardText: Codable, Equatable, Sendable {
+    public var tid: Int
+    public var text: String
+    public init(tid: Int, text: String) { self.tid = tid; self.text = text }
+}
+
+public enum ControlMessage: Equatable, Sendable {
+    // client -> server
+    case hello(Hello)
+    case subscribe(Subscribe)
+    case unsubscribe(TargetRef)
+    case keyframe(TargetRef)
+    case controlRequest(ControlRequest)
+    case controlRelease(TargetRef)
+    case paste(Paste)
+    case pasteCancel(TargetRef)
+    case videoAck(VideoAck)
+    case clipboardSet(ClipboardText)
+    case audioSubscribe(TargetRef)
+    case audioUnsubscribe(TargetRef)
+    case power(PowerAction)
+    // server -> client
+    case audio(AudioInfo)
+    case audioEnd(TargetRef)
+    case welcome(Welcome)
+    case stream(StreamInfo)
+    case streamEnd(TargetRef)
+    case control(ControlState)
+    case pasteResult(PasteResult)
+    case target(TargetInfo)
+    case leds(Leds)
+    case clipboard(ClipboardText)
+    // both
+    case error(ErrorInfo)
+    case ping(Ping)
+    case pong(Pong)
+
+    public var typeName: String {
+        switch self {
+        case .hello: return "hello"; case .subscribe: return "subscribe"; case .unsubscribe: return "unsubscribe"
+        case .keyframe: return "keyframe"; case .controlRequest: return "control.request"
+        case .controlRelease: return "control.release"; case .paste: return "paste"; case .pasteCancel: return "paste.cancel"
+        case .videoAck: return "video.ack"; case .welcome: return "welcome"; case .stream: return "stream"
+        case .streamEnd: return "stream.end"; case .control: return "control"; case .pasteResult: return "paste.result"
+        case .target: return "target"; case .leds: return "leds"; case .clipboard: return "clipboard"
+        case .clipboardSet: return "clipboard.set"
+        case .audioSubscribe: return "audio.subscribe"; case .audioUnsubscribe: return "audio.unsubscribe"
+        case .audio: return "audio"; case .audioEnd: return "audio.end"
+        case .power: return "power"
+        case .error: return "error"; case .ping: return "ping"; case .pong: return "pong"
+        }
+    }
+}
+
+extension ControlMessage: Codable {
+    private struct TypeKey: CodingKey {
+        var stringValue: String; var intValue: Int? { nil }
+        init(_ s: String) { stringValue = s }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: TypeKey.self)
+        try c.encode(typeName, forKey: TypeKey("t"))
+        switch self {
+        case .hello(let p): try p.encode(to: encoder)
+        case .subscribe(let p): try p.encode(to: encoder)
+        case .unsubscribe(let p), .keyframe(let p), .controlRelease(let p), .pasteCancel(let p), .streamEnd(let p),
+             .audioSubscribe(let p), .audioUnsubscribe(let p), .audioEnd(let p): try p.encode(to: encoder)
+        case .audio(let p): try p.encode(to: encoder)
+        case .power(let p): try p.encode(to: encoder)
+        case .controlRequest(let p): try p.encode(to: encoder)
+        case .paste(let p): try p.encode(to: encoder)
+        case .videoAck(let p): try p.encode(to: encoder)
+        case .welcome(let p): try p.encode(to: encoder)
+        case .stream(let p): try p.encode(to: encoder)
+        case .control(let p): try p.encode(to: encoder)
+        case .pasteResult(let p): try p.encode(to: encoder)
+        case .target(let p): try p.encode(to: encoder)
+        case .leds(let p): try p.encode(to: encoder)
+        case .clipboard(let p), .clipboardSet(let p): try p.encode(to: encoder)
+        case .error(let p): try p.encode(to: encoder)
+        case .ping(let p): try p.encode(to: encoder)
+        case .pong(let p): try p.encode(to: encoder)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: TypeKey.self)
+        let t = try c.decode(String.self, forKey: TypeKey("t"))
+        switch t {
+        case "hello": self = .hello(try Hello(from: decoder))
+        case "subscribe": self = .subscribe(try Subscribe(from: decoder))
+        case "unsubscribe": self = .unsubscribe(try TargetRef(from: decoder))
+        case "keyframe": self = .keyframe(try TargetRef(from: decoder))
+        case "control.request": self = .controlRequest(try ControlRequest(from: decoder))
+        case "control.release": self = .controlRelease(try TargetRef(from: decoder))
+        case "paste": self = .paste(try Paste(from: decoder))
+        case "paste.cancel": self = .pasteCancel(try TargetRef(from: decoder))
+        case "video.ack": self = .videoAck(try VideoAck(from: decoder))
+        case "welcome": self = .welcome(try Welcome(from: decoder))
+        case "stream": self = .stream(try StreamInfo(from: decoder))
+        case "stream.end": self = .streamEnd(try TargetRef(from: decoder))
+        case "control": self = .control(try ControlState(from: decoder))
+        case "paste.result": self = .pasteResult(try PasteResult(from: decoder))
+        case "target": self = .target(try TargetInfo(from: decoder))
+        case "leds": self = .leds(try Leds(from: decoder))
+        case "clipboard": self = .clipboard(try ClipboardText(from: decoder))
+        case "clipboard.set": self = .clipboardSet(try ClipboardText(from: decoder))
+        case "audio.subscribe": self = .audioSubscribe(try TargetRef(from: decoder))
+        case "audio.unsubscribe": self = .audioUnsubscribe(try TargetRef(from: decoder))
+        case "audio": self = .audio(try AudioInfo(from: decoder))
+        case "audio.end": self = .audioEnd(try TargetRef(from: decoder))
+        case "power": self = .power(try PowerAction(from: decoder))
+        case "error": self = .error(try ErrorInfo(from: decoder))
+        case "ping": self = .ping(try Ping(from: decoder))
+        case "pong": self = .pong(try Pong(from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: TypeKey("t"), in: c, debugDescription: "unknown control type \(t)")
+        }
+    }
+
+    public func encodeJSON() throws -> Data {
+        let e = JSONEncoder(); e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try e.encode(self)
+    }
+
+    public static func decodeJSON(_ data: Data) throws -> ControlMessage {
+        try JSONDecoder().decode(ControlMessage.self, from: data)
+    }
+}

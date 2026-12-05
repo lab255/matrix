@@ -1,0 +1,15 @@
+[package]
+name = "matrix-clipd"
+version = "0.1.0"
+edition = "2021"
+description = "Matrix target-side daemon: sends the target's clipboard out through the HID bridge"
+license = "MIT"
+
+[dependencies]
+arboard = { version = "3", default-features = false }
+hidapi = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

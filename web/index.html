@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Matrix</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <strong>Matrix</strong>
+  <select id="targets" title="Target" hidden></select>
+  <span id="status">Starting…</span>
+  <span class="spacer"></span>
+  <button id="control" hidden>Take control</button>
+  <button id="paste" hidden title="Type the clipboard's text on the target">Type clipboard</button>
+  <button id="clip" hidden title="Put your clipboard's text on the target's clipboard. Needs the Matrix daemon running on the target.">Send clipboard</button>
+  <details id="keys" hidden>
+    <summary>Send keys</summary>
+    <menu>
+      <li><button data-keys="ctrl,alt,del">Ctrl+Alt+Delete</button></li>
+      <li><button data-keys="alt,tab">Alt+Tab</button></li>
+      <li><button data-keys="alt,f4">Alt+F4</button></li>
+      <li><button data-keys="gui">GUI (Windows/Command) key</button></li>
+      <li><button data-keys="gui,tab">GUI+Tab</button></li>
+      <li><button data-keys="gui,space">GUI+Space</button></li>
+      <li><button data-keys="ctrl,shift,esc">Ctrl+Shift+Esc</button></li>
+      <li><button data-keys="esc">Escape</button></li>
+      <li><button data-keys="printScreen">Print Screen</button></li>
+      <li class="power" hidden><hr></li>
+      <li class="power" hidden><button data-power="press">Press power button</button></li>
+      <li class="power" hidden><button data-power="hold">Hold power button (force off)…</button></li>
+      <li class="power" hidden><button data-power="reset">Press reset button…</button></li>
+    </menu>
+  </details>
+  <button id="audio" hidden title="Play the target's sound">Sound</button>
+  <button id="lock" hidden title="Capture the pointer for relative mouse movement. Press Escape to leave.">Capture pointer</button>
+  <button id="fullscreen" hidden>Full screen</button>
+</header>
+<main>
+  <canvas id="screen" tabindex="0" width="1920" height="1080" hidden></canvas>
+  <section id="message"></section>
+</main>
+<dialog id="pasteDialog">
+  <form method="dialog">
+    <h2>Type text on the target</h2>
+    <p id="pasteNote"></p>
+    <textarea id="pasteText" rows="8" spellcheck="false"></textarea>
+    <div class="row"><button value="cancel">Cancel</button><button id="pasteGo" value="go">Type it</button></div>
+  </form>
+</dialog>
+<div id="toast" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

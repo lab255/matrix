@@ -1,0 +1,31 @@
+#!/bin/zsh
+# Smoke-test the web client in headless Chromium against a throwaway server (plain http on localhost).
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$("$root/scripts/spm" build -c release --show-bin-path 2>/dev/null | tail -1)"
+[[ -d "$root/web/test/node_modules/playwright-core" ]] || { echo "run: (cd web/test && npm install)"; exit 2; }
+state="$(mktemp -d)"
+"$bin/matrix-server" --state-dir "$state/server" --port 0 --http-port 0 --host 127.0.0.1 --web-dir "$root/web" > "$state/server.log" 2>&1 &
+pid=$!
+trap 'kill $pid 2>/dev/null; rm -rf "$state"' EXIT
+for i in {1..50}; do grep -q '^web:' "$state/server.log" && break; sleep 0.1; done
+(cd "$root/web/test" && node browser.mjs "$(grep '^web:' "$state/server.log" | awk '{print $2}')")
+rc=$?
+kill $pid 2>/dev/null
+
+# Second part: two targets, switching between them, and surviving a server restart.
+port=$((9300 + RANDOM % 300))
+cat > "$state/two.json" <<JSON
+{"port": $port, "httpPort": $((port + 1)), "webDir": "$root/web", "targets": [
+  {"id": "one", "name": "First", "source": {"kind": "test", "width": 640, "height": 360}, "serial": "sim", "audio": {"kind": "tone"}},
+  {"id": "two", "name": "Second", "source": {"kind": "test", "width": 640, "height": 360}, "serial": "sim", "audio": {"kind": "tone", "frequency": 660}}]}
+JSON
+start_server() { "$bin/matrix-server" --config "$state/two.json" --state-dir "$state/server2" --host 127.0.0.1 >> "$state/server2.log" 2>&1 & pid=$!; }
+start_server
+trap 'kill $pid 2>/dev/null; rm -rf "$state"' EXIT
+for i in {1..50}; do grep -q '^web:' "$state/server2.log" && break; sleep 0.1; done
+(cd "$root/web/test" && node reconnect.mjs "$(grep '^web:' "$state/server2.log" | awk '{print $2}')") | while IFS= read -r line; do
+  if [[ "$line" == RESTART ]]; then kill $pid; sleep 1.5; start_server; else print -r -- "$line"; fi
+done
+rc2=${pipestatus[1]}
+exit $(( rc || rc2 ))
+

@@ -1,0 +1,29 @@
+#!/bin/zsh
+# Create a self-signed TLS certificate for the server, as a PKCS#12 file.
+# Usage: scripts/make-cert <output.p12> <hostname> [ip address ...]
+# The browser will warn about it once per device. For a certificate browsers trust, use one issued
+# for a real name instead (for example `tailscale cert`), and convert it with `openssl pkcs12 -export`.
+set -e
+[[ $# -ge 2 ]] || { echo "usage: $0 <output.p12> <hostname> [ip ...]"; exit 2; }
+out="$1"; host="$2"; shift 2
+san="DNS:$host"
+for ip in "$@"; do san="$san,IP:$ip"; done
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/cnf" <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $host
+[ext]
+subjectAltName = $san
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+CNF
+openssl ecparam -name prime256v1 -genkey -noout -out "$tmp/key.pem"
+openssl req -x509 -new -key "$tmp/key.pem" -out "$tmp/cert.pem" -days 825 -config "$tmp/cnf"
+openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$out" -passout "pass:${MATRIX_P12_PASSWORD:-matrix}"
+chmod 600 "$out"
+echo "wrote $out (password: ${MATRIX_P12_PASSWORD:-matrix}), valid for $san"

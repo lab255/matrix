@@ -1,0 +1,26 @@
+// swift-tools-version: 5.10
+import PackageDescription
+
+let package = Package(
+    name: "Matrix",
+    platforms: [.macOS(.v14)],
+    targets: [
+        .target(name: "MatrixProtocol"),
+        .target(name: "MatrixCrypto", dependencies: ["MatrixProtocol"]),
+        .target(name: "MatrixHID", dependencies: ["MatrixProtocol"]),
+        .target(name: "MatrixTransport", dependencies: ["MatrixProtocol", "MatrixCrypto"]),
+        .testTarget(name: "MatrixTransportTests", dependencies: ["MatrixTransport"]),
+        .target(name: "MatrixMedia", dependencies: ["MatrixProtocol", "MatrixTransport"]),
+        .testTarget(name: "MatrixMediaTests", dependencies: ["MatrixMedia"]),
+        .target(name: "MatrixServerCore", dependencies: ["MatrixProtocol", "MatrixCrypto", "MatrixTransport", "MatrixMedia", "MatrixHID"]),
+        .target(name: "MatrixClient", dependencies: ["MatrixProtocol", "MatrixCrypto", "MatrixTransport"]),
+        .executableTarget(name: "matrix-server", dependencies: ["MatrixServerCore", "MatrixProtocol", "MatrixMedia"]),
+        .executableTarget(name: "matrix-probe", dependencies: ["MatrixClient", "MatrixMedia", "MatrixProtocol", "MatrixCrypto", "MatrixTransport"]),
+        .executableTarget(name: "MatrixViewer", dependencies: ["MatrixClient", "MatrixMedia", "MatrixHID", "MatrixProtocol", "MatrixCrypto", "MatrixTransport"]),
+        .executableTarget(name: "matrix-vectors", dependencies: ["MatrixHID", "MatrixProtocol"]),
+        .testTarget(name: "MatrixServerTests", dependencies: ["MatrixServerCore", "MatrixClient", "MatrixMedia", "MatrixHID"]),
+        .testTarget(name: "MatrixHIDTests", dependencies: ["MatrixHID", "MatrixProtocol"]),
+        .testTarget(name: "MatrixProtocolTests", dependencies: ["MatrixProtocol"]),
+        .testTarget(name: "MatrixCryptoTests", dependencies: ["MatrixCrypto", "MatrixProtocol"], resources: [.copy("Resources")]),
+    ]
+)

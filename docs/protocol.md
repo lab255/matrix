@@ -1,0 +1,201 @@
+# Matrix wire protocol, version 1
+
+This describes what travels between a Matrix server and its clients. The Swift implementation in
+`Sources/MatrixProtocol`, `Sources/MatrixCrypto` and `Sources/MatrixTransport` is the reference;
+`web/matrix.js` is a second implementation tested against it.
+
+## Layers
+
+| Layer | What it is |
+|---|---|
+| Transport | One WebSocket connection (`ws://` or `wss://`). Every message is binary. |
+| Session | Noise `XX` handshake, then encrypted records. Authenticates both ends and hides content from any relay. |
+| Channels | Records carry a channel number; messages on different channels interleave. |
+| Messages | JSON on the control channel, compact binary on the input and video channels. |
+
+Nothing above the transport depends on WebSocket. Another transport only has to deliver an ordered,
+reliable sequence of binary messages of up to 65535 bytes.
+
+## Session: Noise
+
+- Pattern `Noise_XX_25519_AESGCM_SHA256` (Noise specification revision 34). The client is the initiator.
+- Prologue: the ASCII bytes `matrix/1`.
+- Each handshake message is one WebSocket message. Handshake payloads are empty.
+- After the third handshake message, each WebSocket message is one Noise transport message:
+  AES-256-GCM, 12-byte nonce of four zero bytes followed by a 64-bit big-endian counter starting
+  at 0, empty associated data, 16-byte tag appended. Each direction has its own key and counter.
+- A message that fails to decrypt ends the session.
+
+### Identity and pairing
+
+Each side has a long-lived X25519 static key. The server's public key and a one-time pairing
+token are given to a new client out of band, as a link:
+
+```
+matrix://HOST:PORT?pk=<server public key, 64 hex digits>&token=<32 hex digits>
+```
+
+- `&tls=1` is added when the server's WebSocket listener uses TLS (`wss://`). The certificate
+  does not need to be trusted; the server is authenticated by `pk`.
+- The browser form of the link is `http(s)://HOST:PORT/#pk=…&token=…&ws=<WebSocket port>`. The
+  fragment never leaves the browser, and the page removes it from the address bar once read.
+- The client must check that the static key the server presents in the handshake equals `pk`,
+  and end the session before sending anything if it does not. This is what stops an attacker in
+  the middle from learning the token.
+- The client sends the token in `hello`. The server then records the client's static key as
+  paired, under the tenant the token was issued for. Tokens work once and expire after ten minutes.
+- On later connections the client presents the same static key and needs no token.
+- An unpaired client without a valid token gets `error` with code `unauthorized` and is disconnected.
+
+## Records and channels
+
+The plaintext of every transport message is a record:
+
+```
+channel u8 | flags u8 | payload (0..65517 bytes)
+```
+
+- `flags` bit 0 is `FIN`. A message is the concatenation of the payloads of consecutive records
+  on one channel, ending with the record that has `FIN` set.
+- A sender finishes one message on a channel before starting the next on that channel, but may
+  interleave records of other channels.
+- Receivers reject messages larger than 32 MiB.
+
+| Channel | Number | Content |
+|---|---|---|
+| control | 0 | One JSON object per message |
+| input | 1 | One binary input event per message |
+| video | 2 | One encoded frame per message |
+| clipboard | 3 | Reserved |
+| audio | 4 | One Opus packet per message |
+
+All multi-byte integers in binary messages are big-endian.
+
+## Control messages
+
+Each is a JSON object with a string field `t` naming the type; the other fields sit beside it.
+Unknown fields must be ignored. `tid` is a small integer the server assigns to each target for
+the life of the connection.
+
+### Client to server
+
+| `t` | Fields | Meaning |
+|---|---|---|
+| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`), `pairToken`? | Must be the first message. |
+| `subscribe` | `tid`, `codecs` (most preferred first) | Start video for a target. Replaces any earlier subscription to it. |
+| `unsubscribe` | `tid` | Stop video. Answered with `stream.end`. |
+| `keyframe` | `tid` | Ask for a keyframe (rate limited by the server). |
+| `control.request` | `tid`, `force` | Ask to become the controller. `force` takes control from another client. |
+| `control.release` | `tid` | Give up control. |
+| `paste` | `tid`, `text`, `dryRun` | Type text on the target. A dry run only reports what cannot be typed. |
+| `paste.cancel` | `tid` | Stop a paste in progress. |
+| `clipboard.set` | `tid`, `text` | Put text on the target's clipboard through the target-side daemon. Fails with `no_daemon` when the target object's `daemon` is false. |
+| `power` | `tid`, `action` | Press the target's power button (`press`), hold it until the machine switches off (`hold`), or press reset (`reset`). Needs control; fails with `no_power` when the target object's `power` is false. |
+| `audio.subscribe` | `tid` | Start audio for a target (independent of video). Fails with `no_audio` when the target object's `audio` is false. |
+| `audio.unsubscribe` | `tid` | Stop audio. Answered with `audio.end`. |
+| `video.ack` | `stream`, `seq` | Sent for every frame as it is received. The server measures how far behind the client is from these, and adapts bitrate and frame rate to it. |
+| `ping` | `id`, `ts` | Answered with `pong`. |
+
+### Server to client
+
+| `t` | Fields | Meaning |
+|---|---|---|
+| `welcome` | `v`, `server`, `clientId`, `tenant`, `targets` | Sent once after a valid `hello`. |
+| `target` | a target object | A target changed (signal, HID state, controller). |
+| `stream` | `tid`, `stream`, `codec`, `width`, `height`, `fps` | Video for `tid` follows on the video channel with this stream number. |
+| `stream.end` | `tid` | No more video for `tid`. |
+| `audio` | `tid`, `stream`, `codec` (`opus`), `sampleRate` (48000), `channels` (2) | Audio for `tid` follows on the audio channel with this stream number. |
+| `audio.end` | `tid` | No more audio for `tid`. |
+| `control` | `tid`, `holder`?, `you` | Who holds control now. Sent to every client that can see the target. |
+| `paste.result` | `tid`, `typed`, `unmappable`, `dryRun`, `cancelled` | Outcome of a paste. |
+| `leds` | `tid`, `leds` | Target keyboard LEDs: 1 Num Lock, 2 Caps Lock, 4 Scroll Lock. |
+| `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. |
+| `pong` | `id`, `ts` (echo), `st` | `st` is the server clock in microseconds, the clock used by video timestamps. |
+| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
+
+A target object: `tid`, `id`, `name`, `video`? (`width`, `height`, `fps`; absent without a signal),
+`hid`, `hidReady`, `controller`? (a `clientId`), `layout`, `daemon` (the clipboard daemon has been heard from), `audio` (the target has sound), `power` (its power and reset buttons can be pressed).
+
+Codecs: `hevc422` (HEVC Main 4:2:2 10), `hevc` (HEVC Main 4:2:0), `h264` (H.264 High 4:2:0).
+
+## Video frames
+
+```
+stream u16 | seq u32 | ptsMicros u64 | flags u8 | reserved u8 | Annex B access unit
+```
+
+- `flags` bit 0: keyframe. Keyframes begin with their parameter sets (VPS, SPS, PPS for HEVC; SPS,
+  PPS for H.264).
+- `flags` bit 1: discontinuity. Frames before this one were not sent to this client; it is always a keyframe.
+- `seq` counts frames produced for the stream. A gap means the server skipped frames for this
+  client, and the next frame it sends carries the discontinuity flag.
+- `ptsMicros` is the capture time on the server's monotonic clock. There is no frame reordering:
+  decode and show frames in arrival order, as soon as they arrive.
+- The first frame after `stream` is a keyframe.
+
+### Still and quiet pictures
+
+Frames identical to the one before are not sent once the picture has been still for half a
+second, so an idle screen costs no bandwidth; clients should keep showing the last frame, and
+must not treat silence on the video channel as a fault (`target` updates report a lost signal).
+While only a small part of the picture changes, the server also lowers the bitrate.
+
+### Congestion
+
+The server times each frame from sending to its `video.ack`. Delay beyond the path's usual round
+trip means frames are queueing somewhere, and the server responds in steps:
+
+1. It lowers the stream's bitrate to just under the rate the client is actually receiving at, and
+   raises it again in small steps once the delay has stayed low.
+2. If the picture cannot be compressed that far, it encodes fewer frames per second.
+3. If the path's limit stays very low (under about 2.8 Mbit/s), it sends the picture at half the
+   width and height, announced by a new `stream` message with the new size, and tries the full
+   size again after the path has been clear for a while.
+4. If the client still falls more than 0.4 s behind, it stops sending to that client until the
+   client has caught up, then resumes with a keyframe (flagged as a discontinuity).
+
+A stream starts at a moderate bitrate and climbs to the configured one within about a second on
+a path that keeps up. Clients that never acknowledge are judged by the server's own send backlog.
+Viewers of one codec share an encoder, so its bitrate follows the slowest of them. A single
+viewer that is far slower than all the others is instead moved to an encoder of its own: it
+receives a new `stream` message for the same target with a new stream number, and must switch to
+it (the first frame is a keyframe). Clients must therefore accept `stream` at any time, with a different size as well.
+
+The server accepts control messages up to 1 MiB and input messages up to 64 bytes from clients,
+and nothing on the other channels; `paste` text is limited to 256 kB.
+
+## Audio packets
+
+```
+stream u16 | seq u32 | ptsMicros u64 | reserved u16 | Opus packet
+```
+
+Each packet is 20 ms of 48 kHz stereo, with no container. Play packets as they arrive behind a
+small cushion (40 ms is enough on a good path); when more than about 120 ms is waiting, drop
+packets to stay in step with the picture. A gap in `seq` means the server skipped packets for a
+client that was behind. Audio is not acknowledged.
+
+## Input events
+
+Only the controller's input is acted on; anything else is dropped without an error.
+
+```
+type u8 | tid u16 | fields
+```
+
+| Type | Name | Fields |
+|---|---|---|
+| 1 | key down | `usage u16`: USB HID keyboard-page usage, modifiers included (0xE0 to 0xE7) |
+| 2 | key up | `usage u16` |
+| 3 | pointer, absolute | `x u16`, `y u16`: 0 to 32767 across the target's screen |
+| 4 | pointer, relative | `dx i16`, `dy i16` |
+| 5 | buttons | `mask u8`: full state; bit 0 left, 1 right, 2 middle, 3 back, 4 forward |
+| 6 | wheel | `dy i16`, `dx i16`: 1/120ths of a detent; positive is up and right |
+| 7 | consumer key | `usage u16` (consumer page), `down u8` |
+| 8 | release all | none |
+
+Keys are physical positions, so the client never needs to know the target's layout. Text entry
+that depends on the layout goes through `paste`, which the server maps using the target's
+configured layout.
+
+When control of a target changes hands, the server releases every key and button on it first.

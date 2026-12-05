@@ -1,0 +1,16 @@
+#!/bin/zsh
+# SwiftPM wrapper that keeps every cache inside the repo so it also works inside a sandbox.
+# Usage: scripts/spm build | scripts/spm test [--filter X] | scripts/spm run <product> [args]
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cache="$root/.build/caches"
+mkdir -p "$cache/clang" "$cache/spm" "$cache/config" "$cache/security"
+export CLANG_MODULE_CACHE_PATH="$cache/clang"
+export SWIFTPM_MODULECACHE_OVERRIDE="$cache/clang"
+cmd="$1"; shift
+# Command Line Tools without Xcode: point the compiler at the Swift Testing macro plugin.
+plugins=/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+extra=()
+[[ "$cmd" == test && -d "$plugins" ]] && extra=(-Xswiftc -plugin-path -Xswiftc "$plugins")
+exec swift "$cmd" --package-path "$root" --disable-sandbox \
+  --cache-path "$cache/spm" --config-path "$cache/config" --security-path "$cache/security" \
+  --manifest-cache local "${extra[@]}" "$@"

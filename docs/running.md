@@ -1,0 +1,203 @@
+# Running Matrix
+
+## Build
+
+Requires macOS 14 or later on Apple silicon and the Xcode Command Line Tools.
+
+```
+scripts/spm build -c release     # binaries in .build/out/Products/Release
+scripts/bundle                   # app bundles in dist/
+```
+
+`scripts/spm` is `swift build`/`swift test` with caches kept inside the repository.
+
+## Quickest way to see it
+
+```
+scripts/demo none                  # bundled server with the built-in test pattern, plus the viewer
+scripts/demo examples/hd60.json    # the same with the capture card (macOS will ask for camera access)
+```
+
+## Server
+
+```
+matrix-server [--config file.json] [--state-dir ~/.matrix/server] [--port 7341] [--http-port n]
+              [--host name-or-address] [--web-dir web] [--tls-p12 file --tls-password pw]
+              [--relay wss://relay.example [--relay-secret s]] [--tenant name] [--bitrate n]
+              [--log file] [--calm]
+matrix-server --list-devices | --list-clients | --unpair <key prefix or name>
+```
+
+Without `--config` it serves one synthetic target (a busy test pattern, or a desktop-like one
+with `--calm`) with a test tone and a simulated HID bridge.
+
+On start it prints two one-time links, valid for ten minutes:
+
+- `pair:` for the native viewer and the probe (`matrix://host:port?pk=…&token=…`)
+- `web:` for a browser (`http(s)://host:port/#pk=…&token=…&ws=…`)
+
+Each link pairs one client. For more links without restarting, send the server `SIGUSR1`
+(`kill -USR1 <pid>`; the pid is printed at start). `--host` only changes the name printed in the links.
+
+Paired clients are remembered in `clients.json` in the state directory, next to the server's
+identity key:
+
+```
+matrix-server --list-clients
+matrix-server --unpair <start of the key, or the client's name>
+kill -HUP <pid>          # a running server re-reads the list and disconnects the unpaired client
+```
+
+### Capture cards
+
+macOS grants camera access (which covers capture cards) to app bundles, not to bare command-line
+tools started from another app. Use the bundle:
+
+```
+scripts/bundle
+open -n "dist/Matrix Server.app" --args --config "$PWD/examples/hd60.json" --log ~/.matrix/server.log
+tail -f ~/.matrix/server.log
+```
+
+Allow camera access when macOS asks (and microphone access, if a target has capture audio).
+Until then the server runs normally and capture-card targets simply report "no signal"; they
+start by themselves once access is granted. `--list-devices` prints the capture devices and formats
+macOS sees. The bundle is signed ad hoc by default, so macOS asks again after every rebuild; set
+`SIGN_IDENTITY` when running `scripts/bundle` to use a stable signing identity.
+
+Give each capture card its own USB 3 port: uncompressed 1080p60 is about 2 Gbit/s.
+
+### Configuration file
+
+```json
+{
+  "name": "matrix",
+  "port": 7341,
+  "bitrate": 20000000,
+  "typingInterval": 0.008,
+  "tls": { "p12": "~/.matrix/tls.p12", "password": "matrix" },
+  "targets": [
+    {
+      "id": "desk",
+      "name": "Desk PC",
+      "tenant": "default",
+      "source": { "kind": "uvc", "device": "HD60", "format": "yuvs" },
+      "serial": "/dev/cu.usbserial-0001",
+      "layout": "us"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `source.kind` | `uvc` (capture card), `test` (synthetic pattern) or `file` (raw capture replay) |
+| `source.device` | For `uvc`: part of the device name, or its unique ID. Omit for the first card. |
+| `source.format` | Pixel format: `yuvs` (4:2:2, sharper coloured text) or `420v`. Omit to prefer 4:2:2. |
+| `source.width`, `height`, `fps` | Optional constraints for `uvc`; size of the pattern for `test` |
+| `source.path` | For `file`: a recording made by `spikes/loopback --record` |
+| `serial` | Serial device of the HID bridge, `"sim"` for the built-in simulator, or `null` for view-only |
+| `layout` | Keyboard layout the target is set to, used by paste-by-typing: `us`, `uk` or `de` |
+| `audio` | Sound to offer with the target: `{ "kind": "capture", "device": "HD60" }` for a capture card's HDMI audio (macOS asks for microphone access), or `{ "kind": "tone" }` for a test tone. Omit for none. |
+| `power` | `true` when the bridge's power and reset lines are wired to the target's front-panel header (see below). Enables the power buttons in the clients. |
+| `tenant` | Targets are only visible to clients paired for the same tenant. Default `default`. |
+| `typingInterval` | Seconds between keyboard reports during a paste. Raise it if a target drops characters. |
+
+`examples/full.json` shows several targets, tenants, TLS and a relay together. The links a
+server prints pair clients into the `default` tenant; start it with `--tenant <name>` to issue
+links for another one.
+
+### Browsers and TLS
+
+Browsers only provide WebCrypto and WebCodecs on `https://` pages or on `localhost`, so for
+browsers on other machines the server needs a certificate:
+
+```
+scripts/make-cert ~/.matrix/tls.p12 my-mac.local 192.168.1.20
+matrix-server --tls-p12 ~/.matrix/tls.p12 --tls-password matrix --host my-mac.local
+```
+
+A self-signed certificate makes each browser show a warning once. For none, use a certificate
+issued for a real name, for example one from `tailscale cert`, converted with
+`openssl pkcs12 -export -inkey key.pem -in cert.pem -out tls.p12`.
+
+TLS here only satisfies the browser. Authentication and encryption are done by the Noise session
+inside it, so the native viewer does not check the certificate; it checks the server key from the
+pairing link.
+
+### Relay
+
+To reach a server that cannot accept inbound connections, run a relay (see [relay/README.md](../relay/README.md))
+and start the server with `--relay wss://… [--relay-secret …]`, or the `relay` block in the
+configuration file: `"relay": { "url": "wss://…", "secret": "…" }`. The server prints additional
+`relay pair:` and `relay web:` links. The relay only forwards ciphertext.
+
+### Keyboard layouts
+
+Paste-by-typing sends key positions, so the server must know which layout the target is set to.
+Built in: `us`, `uk`, `uk-windows`, `de`, `fr` (Windows behaviour) and `fr-linux`. These are the
+PC layouts; `us` also matches Macs. Where Windows and Linux put different characters on a key,
+the plain name has only what they agree on and the suffixed variant adds the rest. The tables are
+cross-checked against the X keyboard configuration database (`scripts/check-layouts.py`). For anything else, set `layout` to the path of a JSON file:
+
+```json
+{ "name": "my-layout", "extends": "us",
+  "keys": { "é": [ { "usage": 52 }, { "usage": 8 } ],
+            "€": [ { "usage": 34, "mods": ["altgr"] } ] } }
+```
+
+Each character lists the key presses that produce it, in order, so a dead key followed by a
+letter is two entries. `usage` is the USB HID keyboard usage of the physical key; `mods` may
+contain `shift`, `ctrl`, `alt`, `altgr` and `gui`.
+
+## Viewer
+
+```
+MatrixViewer --link '<pair link>'      # first run
+MatrixViewer                           # later runs reuse the pairing in ~/.matrix/viewer
+```
+
+- Click the picture to take control; the title bar shows when you are view-only.
+- Control > Type Clipboard on Target (⇧⌘V) types your clipboard's text using the target's layout,
+  after telling you which characters that layout cannot produce.
+- Control > Send … has the key combinations macOS keeps for itself (Ctrl+Alt+Delete, Alt+Tab, the GUI key).
+- Control > Send System Shortcuts to Target also routes Command+Tab, Command+Space and the like to
+  the target while the viewer is in front. macOS asks for the Accessibility permission the first time.
+- Control > Capture Pointer switches to relative mouse movement, for targets that ignore absolute
+  pointing devices (many firmware setup screens). Press Control+Option+Command together to release it.
+- Control > Play Target Audio turns the target's sound on (it is off until asked for; `--audio` starts with it on).
+- The Power menu presses the target's power or reset button when those are wired to the bridge.
+- Command is sent as the GUI (Windows) key and Option as Alt.
+- All keys and buttons are released on the target when the window loses focus.
+
+## Probe
+
+```
+matrix-probe --link '<pair link>' [--codec hevc422,hevc,h264] [--seconds 5] [--target tid]
+             [--paste text] [--audio] [--snapshot file.png] [--no-decode] [--json]
+```
+
+Connects, decodes, and prints frame rate, bitrate and capture-to-decode latency. `--audio` also
+checks the sound, and `--snapshot` saves the picture as it stands about a second in. Latency figures
+are only meaningful when the probe runs on the same machine as the server.
+
+## HID bridge
+
+Hardware: an ATmega32U4 board (Arduino Leonardo or Micro, Pro Micro, Teensy 2.0) and a 3.3 V or
+5 V USB-TTL serial adapter matching the board's logic level.
+
+| Board | Adapter |
+|---|---|
+| RX (D0) | TX |
+| TX (D1) | RX |
+| GND | GND |
+
+Optionally, for power control: pin D4 drives the power button and D5 the reset button, each
+through an optocoupler (pin, 330 Ω resistor, optocoupler LED, GND; the optocoupler's transistor
+across the motherboard's `PWR_SW` or `RESET_SW` header pins, in parallel with the case button).
+The pins are active high and idle low.
+
+The board's USB port goes to the target and powers the board; leave the adapter's VCC pin
+unconnected. The adapter's USB port goes to the server, and its device path (for example
+`/dev/cu.usbserial-0001`) is the target's `serial` setting. See [hid-uart.md](hid-uart.md) for
+the protocol and `firmware/` for the firmware.
