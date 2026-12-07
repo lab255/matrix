@@ -3,20 +3,23 @@ import MatrixProtocol
 import MatrixCrypto
 
 public struct SourceConfig: Codable, Equatable, Sendable {
-    /// "test" (synthetic pattern), "file" (raw capture replay) or "uvc" (capture card).
+    /// "test" (synthetic pattern), "file" (raw capture replay), "uvc" (capture card) or "screen" (this Mac's own display).
     public var kind: String
     public var width: Int?
     public var height: Int?
     public var fps: Double?
     /// Pixel format fourcc for test and uvc sources, for example "420v" or "yuvs".
     public var format: String?
-    /// File path for "file"; device name substring or unique ID for "uvc".
+    /// File path for "file"; device name substring or unique ID for "uvc"; for "screen", "main" (default),
+    /// a display index (0, 1, …) or a CGDirectDisplayID.
     public var path: String?
     public var device: String?
     /// For "test": true shows a mostly static, desktop-like picture instead of the busy default.
     public var calm: Bool?
     /// For "test": true shows one picture that never changes.
     public var still: Bool?
+    /// For "screen": draw the mouse pointer into the picture (default true).
+    public var cursor: Bool?
     public init(kind: String, width: Int? = nil, height: Int? = nil, fps: Double? = nil, format: String? = nil, path: String? = nil, device: String? = nil, calm: Bool? = nil) {
         self.kind = kind; self.width = width; self.height = height; self.fps = fps; self.format = format; self.path = path; self.device = device; self.calm = calm
     }
@@ -37,7 +40,8 @@ public struct TargetConfig: Codable, Equatable, Sendable {
     public var name: String
     public var tenant: String
     public var source: SourceConfig
-    /// Serial device of the HID bridge, "sim" for the built-in simulator, or nil for view-only.
+    /// Serial device of the HID bridge, "sim" for the built-in simulator, "local" for this Mac's own
+    /// keyboard and pointer (with a "screen" source), or nil for view-only.
     public var serial: String?
     /// Keyboard layout the target is configured with, for paste-by-typing.
     public var layout: String

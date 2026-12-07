@@ -21,3 +21,4 @@ relay/.dev.vars
 spikes/MatrixSpike.app/
 firmware/avr/obj/
 *.dSYM/
+.DS_Store

@@ -9,8 +9,11 @@ public struct Hello: Codable, Equatable, Sendable {
     public var kind: String
     /// One-time pairing token; only present the first time a client connects.
     public var pairToken: String?
-    public init(v: Int = MatrixVersion.proto, name: String, kind: String, pairToken: String? = nil) {
-        self.v = v; self.name = name; self.kind = kind; self.pairToken = pairToken
+    /// An unpaired client without a token asks to be paired; the server may ask a person at its
+    /// screen to approve, showing a random code (`PairingCode.random`). Ignored for clients already paired.
+    public var pairRequest: Bool?
+    public init(v: Int = MatrixVersion.proto, name: String, kind: String, pairToken: String? = nil, pairRequest: Bool? = nil) {
+        self.v = v; self.name = name; self.kind = kind; self.pairToken = pairToken; self.pairRequest = pairRequest
     }
 }
 
@@ -143,6 +146,22 @@ public struct Leds: Codable, Equatable, Sendable {
     public init(tid: Int, leds: Int) { self.tid = tid; self.leds = leds }
 }
 
+/// Server to client, after `hello` with `pairRequest`: the server's screen now shows a pairing code,
+/// and the client should ask its user to type it in.
+public struct PairPrompt: Codable, Equatable, Sendable {
+    /// The server's name, to say where to look.
+    public var server: String
+    public init(server: String) { self.server = server }
+}
+
+/// Client to server: the code the user typed. One attempt per prompt.
+public struct PairCode: Codable, Equatable, Sendable {
+    public var code: String
+    public init(code: String) { self.code = code }
+    /// Digits only, so "123 456" and "123456" are the same code.
+    public static func normalize(_ s: String) -> String { String(s.filter(\.isNumber)) }
+}
+
 public struct Ping: Codable, Equatable, Sendable {
     public var id: Int
     /// Sender's monotonic clock in microseconds. (Not named `t`: that key is the message type.)
@@ -175,6 +194,7 @@ public struct ClipboardText: Codable, Equatable, Sendable {
 public enum ControlMessage: Equatable, Sendable {
     // client -> server
     case hello(Hello)
+    case pairCode(PairCode)
     case subscribe(Subscribe)
     case unsubscribe(TargetRef)
     case keyframe(TargetRef)
@@ -191,6 +211,7 @@ public enum ControlMessage: Equatable, Sendable {
     case audio(AudioInfo)
     case audioEnd(TargetRef)
     case welcome(Welcome)
+    case pairPrompt(PairPrompt)
     case stream(StreamInfo)
     case streamEnd(TargetRef)
     case control(ControlState)
@@ -205,6 +226,7 @@ public enum ControlMessage: Equatable, Sendable {
 
     public var typeName: String {
         switch self {
+        case .pairPrompt: return "pair.prompt"; case .pairCode: return "pair.code"
         case .hello: return "hello"; case .subscribe: return "subscribe"; case .unsubscribe: return "unsubscribe"
         case .keyframe: return "keyframe"; case .controlRequest: return "control.request"
         case .controlRelease: return "control.release"; case .paste: return "paste"; case .pasteCancel: return "paste.cancel"
@@ -233,6 +255,8 @@ extension ControlMessage: Codable {
         try c.encode(typeName, forKey: TypeKey("t"))
         switch self {
         case .hello(let p): try p.encode(to: encoder)
+        case .pairPrompt(let p): try p.encode(to: encoder)
+        case .pairCode(let p): try p.encode(to: encoder)
         case .subscribe(let p): try p.encode(to: encoder)
         case .unsubscribe(let p), .keyframe(let p), .controlRelease(let p), .pasteCancel(let p), .streamEnd(let p),
              .audioSubscribe(let p), .audioUnsubscribe(let p), .audioEnd(let p): try p.encode(to: encoder)
@@ -259,6 +283,8 @@ extension ControlMessage: Codable {
         let t = try c.decode(String.self, forKey: TypeKey("t"))
         switch t {
         case "hello": self = .hello(try Hello(from: decoder))
+        case "pair.prompt": self = .pairPrompt(try PairPrompt(from: decoder))
+        case "pair.code": self = .pairCode(try PairCode(from: decoder))
         case "subscribe": self = .subscribe(try Subscribe(from: decoder))
         case "unsubscribe": self = .unsubscribe(try TargetRef(from: decoder))
         case "keyframe": self = .keyframe(try TargetRef(from: decoder))

@@ -95,7 +95,45 @@ final class Session {
     /// Per stream: until when a viewer that has just resumed is not paused again. The keyframe it
     /// resumes with is large, and on a slow path would otherwise trip the pause by itself.
     var graceUntil = [UInt16: UInt64]()
+    /// Asked to be paired; waiting for a person at the server to answer.
+    var awaitingApproval = false
+    var kind = ""
+    var connectedAt = Date()
     init(number: Int, link: PeerLink) { self.number = number; self.link = link }
+}
+
+/// What the server is doing, for a status display. Written to a file by the server process so the
+/// app (a separate process) can show it.
+public struct ServerStatus: Codable, Equatable, Sendable {
+    public struct Viewer: Codable, Equatable, Sendable {
+        public var id: String, name: String, kind: String, address: String, since: Date
+        /// Target ids this viewer watches, and the ones it controls.
+        public var viewing: [String], controlling: [String]
+    }
+    public struct Target: Codable, Equatable, Sendable {
+        public var id: String, name: String, source: String
+        public var video: VideoInfo?
+        /// Why there is no picture, when there is none and the reason is known.
+        public var problem: String?
+        public var input: Bool, inputReady: Bool
+        public var controller: String?
+    }
+    public var name: String
+    public var pid: Int32
+    public var port: UInt16, httpPort: UInt16
+    public var host: String?
+    public var advertised: Bool
+    public var startedAt: Date
+    public var updatedAt: Date
+    public var targets: [Target]
+    public var viewers: [Viewer]
+    /// A pairing request waiting for someone to answer it.
+    public var pairingPending: Bool
+    public var pairedClients: Int
+    /// Pairing requests that did not end in a pairing (wrong code, cancelled, expired, abandoned)
+    /// since the last one that did, and when requests are accepted again.
+    public var failedPairings: Int?
+    public var pairingBlockedUntil: Date?
 }
 
 public struct ServerStats: Sendable {
@@ -111,6 +149,31 @@ public final class MatrixServer {
     public typealias SourceFactory = (TargetConfig) throws -> FrameSource
     public typealias HIDFactory = (TargetConfig) -> HIDLink?
     public typealias AudioFactory = (TargetConfig) throws -> AudioSource
+    /// Shows a pairing code on the server's screen for the person to type into the client. Calls
+    /// `dismissed` (any thread) if the person cancels it; the server calls the returned closure to
+    /// take the code down once pairing has finished either way. Nil refuses every pairing request
+    /// (links still work).
+    public typealias PairingApproval = (_ clientName: String, _ code: String, _ dismissed: @escaping () -> Void) -> (() -> Void)
+    public var approvePairing: PairingApproval?
+    /// Host name or address clients should use, published with the Bonjour advertisement. Set before `start`.
+    public var advertisedHost: String?
+    /// Advertise the server on the local network as `_matrix._tcp`, so viewers can find it.
+    public var advertise = true
+    /// The pairing request on show: whose, which session waits, the code, and how to take it down.
+    private var pendingPair: (key: Data, session: Session, code: String, close: () -> Void)?
+    private var approvalPending: Bool { pendingPair != nil }
+    /// Waits between pairing requests after ones that failed, longer after each (the last repeats).
+    /// Across all clients: keys and addresses cost an attacker nothing, so per-client limits would not hold.
+    public var pairingBackoff: [TimeInterval] = PairingThrottle.defaultDelays { didSet { queue.async { self.throttle.delays = self.pairingBackoff } } }
+    private var throttle = PairingThrottle()
+
+    private func pairingFailed(_ why: String) {
+        throttle.failed(now: Date())
+        let wait = throttle.blockedUntil.map { max(0, $0.timeIntervalSinceNow) } ?? 0
+        log("pairing failed (\(why)); \(throttle.failures) in a row, next request accepted in \(Int(wait.rounded(.up))) s")
+    }
+    private var isAdvertised = false
+    private let startedAt = Date()
     /// Builds a target's audio source. Replaceable for tests.
     public var audioFactory: AudioFactory = Factories.audio
 
@@ -194,6 +257,18 @@ public final class MatrixServer {
             }
         }
         l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        if advertise && config.port != 0 {
+            // Enough for a viewer to connect and pin the key; the key is checked again by the pairing code.
+            var txt = NWTXTRecord()
+            txt["pk"] = store.identity.publicKey.hex
+            txt["tls"] = config.tls != nil ? "1" : "0"
+            txt["port"] = String(config.port)
+            if let host = advertisedHost { txt["host"] = host }
+            l.service = NWListener.Service(name: config.name, type: "_matrix._tcp", domain: nil, txtRecord: txt)
+            l.serviceRegistrationUpdateHandler = { [weak self] change in
+                if case .add(let endpoint) = change { self?.queue.async { self?.isAdvertised = true }; self?.log("advertised on the local network as \(endpoint)") }
+            }
+        }
         l.start(queue: queue)
         if ready.wait(timeout: .now() + 5) == .timedOut { throw MediaError.source("listener did not become ready") }
         if let failure { throw failure }
@@ -235,6 +310,29 @@ public final class MatrixServer {
     }
 
     /// Create a one-time token that lets a new client pair. Valid for ten minutes.
+    /// A snapshot of sessions and targets. Safe to call from any thread except the server's own queue.
+    public func status() -> ServerStatus {
+        queue.sync {
+            let ordered = sessions.values.filter { $0.client != nil }.sorted { $0.number < $1.number }
+            let viewers = ordered.map { s in
+                ServerStatus.Viewer(id: s.clientId, name: s.client?.name ?? "?", kind: s.kind, address: s.link.remoteEndpoint, since: s.connectedAt,
+                                    viewing: targets.filter { t in t.slots.values.contains { $0.subscribers.contains(s.number) } }.map(\.config.id),
+                                    controlling: targets.filter { $0.controller == s.number }.map(\.config.id))
+            }
+            let ts = targets.map { t in
+                let i = info(t)
+                return ServerStatus.Target(id: t.config.id, name: t.config.name, source: t.config.source.kind, video: i.video,
+                                           problem: i.video == nil ? t.lastStartError ?? (t.slots.isEmpty ? nil : "no signal") : nil,
+                                           input: i.hid, inputReady: i.hidReady,
+                                           controller: t.controller.flatMap { n in sessions[n]?.client?.name })
+            }
+            return ServerStatus(name: config.name, pid: ProcessInfo.processInfo.processIdentifier, port: port, httpPort: httpPort, host: advertisedHost,
+                                advertised: isAdvertised, startedAt: startedAt, updatedAt: Date(), targets: ts, viewers: viewers,
+                                pairingPending: approvalPending, pairedClients: store.allClients.count,
+                                failedPairings: throttle.failures, pairingBlockedUntil: throttle.blockedUntil.flatMap { $0 > Date() ? $0 : nil })
+        }
+    }
+
     public func createPairingToken(tenant: String = ServerConfig.defaultTenant) -> String {
         var bytes = [UInt8](repeating: 0, count: 16)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
@@ -338,12 +436,13 @@ public final class MatrixServer {
         }
         // A connection that never completes the handshake and hello is dropped.
         queue.asyncAfter(deadline: .now() + 10) { [weak session] in
-            if let session, session.client == nil { session.link.close("handshake timeout") }
+            if let session, session.client == nil, !session.awaitingApproval { session.link.close("handshake timeout") }
         }
     }
 
     private func closed(_ session: Session, _ reason: String) {
         guard sessions.removeValue(forKey: session.number) != nil else { return }
+        if let p = pendingPair, p.session === session { p.close(); pendingPair = nil; pairingFailed("request from \(p.key.hex.prefix(12)) withdrawn") }
         log("\(session.clientId) disconnected: \(reason)")
         for t in targets {
             unsubscribe(session, t)
@@ -387,7 +486,9 @@ public final class MatrixServer {
         switch channel {
         case .control:
             guard let msg = try? ControlMessage.decodeJSON(message) else { fail(session, "bad_message", "undecodable control message"); return }
-            if session.client == nil { hello(session, msg) } else { control(session, msg) }
+            if session.client != nil { control(session, msg) }
+            else if session.awaitingApproval { pairingMessage(session, msg) }       // nothing else counts until it is paired
+            else { hello(session, msg) }
         case .input:
             guard session.client != nil, let (tid, event) = try? InputEvent.decode(message) else { return }
             // Input from anyone but the current controller is dropped silently; the client already knows who holds control.
@@ -412,9 +513,82 @@ public final class MatrixServer {
                 fail(session, "server_error", "the server could not save the pairing", close: true); return
             }
         }
+        if client == nil, h.pairRequest == true, let approve = approvePairing {
+            // A new request (not the same client reconnecting to the one on show) waits out the back-off.
+            if pendingPair?.key != key, let wait = throttle.wait(now: Date()) {
+                let s = Int(wait.rounded(.up))
+                fail(session, "rate_limited", "too many failed pairing attempts; try again in \(s >= 120 ? "\(s / 60) minutes" : "\(s) seconds")", close: true); return
+            }
+            askToPair(session, key: key, name: String(h.name.prefix(80)), kind: h.kind, approve: approve); return
+        }
         guard let client else { fail(session, "unauthorized", "this client is not paired with the server", close: true); return }
+        admit(session, client, kind: h.kind)
+    }
+
+    /// Show a code on this Mac's screen and wait for the client to send it back.
+    private func askToPair(_ session: Session, key: Data, name: String, kind: String, approve: PairingApproval) {
+        if let p = pendingPair {
+            guard p.key == key else { fail(session, "busy", "another pairing request is waiting for an answer", close: true); return }
+            // The same client again (it reconnected): the code on screen stays, this session takes over.
+            pendingPair = (key, session, p.code, p.close)
+            p.session.awaitingApproval = false; p.session.link.close("replaced by a newer connection")
+            session.awaitingApproval = true; session.kind = kind
+            pendingNames[session.number] = name
+            session.link.send(.pairPrompt(PairPrompt(server: config.name)))
+            return
+        }
+        let code = PairingCode.random()
+        session.awaitingApproval = true; session.kind = kind
+        log("pairing request from \(name) (\(key.hex.prefix(12))); showing code \(code)")
+        // Both end the request for this client, whichever of its connections is waiting by then.
+        let close = approve(name, code) { [weak self] in
+            self?.queue.async {
+                guard let self, let p = self.pendingPair, p.key == key else { return }
+                self.pendingPair = nil
+                self.log("pairing with \(name) cancelled on this Mac")
+                self.pairingFailed("cancelled")
+                self.fail(p.session, "unauthorized", "pairing was cancelled on \(self.config.name)", close: true)
+            }
+        }
+        pendingPair = (key, session, code, close)
+        pendingNames[session.number] = name
+        session.link.send(.pairPrompt(PairPrompt(server: config.name)))
+        // Nobody finished it: take the code down.
+        queue.asyncAfter(deadline: .now() + 180) { [weak self] in
+            guard let self, let p = self.pendingPair, p.key == key, p.code == code else { return }
+            p.close(); self.pendingPair = nil
+            self.pairingFailed("code expired")
+            self.fail(p.session, "unauthorized", "the pairing code expired", close: true)
+        }
+    }
+
+    private var pendingNames = [Int: String]()
+
+    /// While a pairing request waits, the only message that counts is the code.
+    private func pairingMessage(_ session: Session, _ msg: ControlMessage) {
+        guard case .pairCode(let c) = msg else { return }                 // pings and the like: ignored, not fatal
+        guard let p = pendingPair, p.session === session else { return }
+        p.close(); pendingPair = nil
+        session.awaitingApproval = false
+        let name = pendingNames.removeValue(forKey: session.number) ?? "viewer"
+        guard constantTimeEqual(PairCode.normalize(c.code), PairCode.normalize(p.code)) else {
+            pairingFailed("wrong code from \(name)")
+            fail(session, "bad_code", "that is not the code \(config.name) showed", close: true); return
+        }
+        do {
+            let record = try store.pair(key: p.key, name: name, tenant: ServerConfig.defaultTenant)
+            log("paired new client \(name) (\(p.key.hex.prefix(12))) with a code")
+            throttle.succeeded()
+            admit(session, record, kind: session.kind)
+        } catch {
+            fail(session, "server_error", "the server could not save the pairing", close: true)
+        }
+    }
+
+    private func admit(_ session: Session, _ client: ClientRecord, kind: String) {
         session.client = client
-        log("\(session.clientId) connected: \(client.name) [\(h.kind)]")
+        session.kind = kind; session.connectedAt = Date()
+        log("\(session.clientId) connected: \(client.name) [\(kind)]")
         for t in visibleTargets(client) { ensureSource(t) }
         session.link.send(.welcome(Welcome(server: config.name, clientId: session.clientId, tenant: client.tenant,
                                            targets: visibleTargets(client).map(info))))
@@ -544,7 +718,7 @@ public final class MatrixServer {
         guard now - lastHIDRetry > 2_000_000 else { return }
         lastHIDRetry = now
         for t in targets {
-            guard let path = t.config.serial, path != "sim" else { continue }
+            guard let path = t.config.serial, path != "sim", path != "local" else { continue }
             if let link = t.hidLink as? SerialLink, link.isClosed {
                 log("target \(t.config.id): HID bridge disconnected")
                 t.hid?.stop(); t.hid = nil; t.hidLink = nil
@@ -661,7 +835,7 @@ public final class MatrixServer {
 
     private func ensureSource(_ t: TargetRuntime) {
         guard t.source == nil, !t.restarting else { return }
-        do { t.source = try sourceFactory(t.config) } catch { log("target \(t.config.id): source unavailable: \(error)") }
+        do { t.source = try sourceFactory(t.config) } catch { t.lastStartError = "\(error)"; log("target \(t.config.id): source unavailable: \(error)") }
     }
 
     /// The closure a source delivers frames to. It runs on the source's own thread.
@@ -1095,5 +1269,46 @@ public final class MatrixServer {
             s.framesSent += 1; stats.framesSent += 1
         }
         if needKeyframe { requestKeyframe(slot) }
+    }
+}
+
+/// Compares two codes without stopping at the first difference.
+private func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+    let x = Array(a.utf8), y = Array(b.utf8)
+    guard x.count == y.count else { return false }
+    return zip(x, y).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+}
+
+/// Back-off for pairing requests. Each request that ends without a pairing makes the next one wait
+/// longer: with the defaults, guessing the 6-digit code settles at one try an hour (about 1 in 100
+/// a year at worst), while a person who mistypes waits seconds. A pairing resets it; so does a day
+/// without failures.
+public struct PairingThrottle: Sendable {
+    public static let defaultDelays: [TimeInterval] = [2, 10, 60, 300, 900, 3600]
+    public var delays: [TimeInterval]
+    public private(set) var failures = 0
+    public private(set) var blockedUntil: Date?
+    private var lastFailure: Date?
+
+    public init(delays: [TimeInterval] = PairingThrottle.defaultDelays) { self.delays = delays }
+
+    public mutating func failed(now: Date) {
+        forgetIfQuiet(now)
+        failures += 1; lastFailure = now
+        let d = delays.isEmpty ? 0 : delays[min(failures, delays.count) - 1]
+        blockedUntil = now.addingTimeInterval(d)
+    }
+
+    public mutating func succeeded() { failures = 0; blockedUntil = nil; lastFailure = nil }
+
+    /// Seconds until a new request is accepted, or nil if it is accepted now.
+    public mutating func wait(now: Date) -> TimeInterval? {
+        forgetIfQuiet(now)
+        guard let b = blockedUntil, b > now else { return nil }
+        return b.timeIntervalSince(now)
+    }
+
+    private mutating func forgetIfQuiet(_ now: Date) {
+        if let l = lastFailure, now.timeIntervalSince(l) > 86_400 { succeeded() }
     }
 }

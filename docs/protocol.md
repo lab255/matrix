@@ -81,7 +81,9 @@ the life of the connection.
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`), `pairToken`? | Must be the first message. |
+| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`), `pairToken`?, `pairRequest`? | Must be the first message. An unpaired client without a token may set `pairRequest: true`: the server then shows a 6-digit code on its screen and answers `pair.prompt`; nothing else is accepted (or answered) until `pair.code`. The code is random (system CSPRNG), new for each request and known only to the server, so typing it in proves the person can see the server's screen. It does not authenticate the server to the client: a first pairing trusts the server key it reaches (pinned from then on, as with a link without `pk`). Binding the code to the keys would need a PAKE. One attempt per code; a wrong one is `error` `bad_code`, a cancelled or expired one `unauthorized`. A second request from the same client takes over the one on show; one from another client meanwhile is `busy`. Every request that ends without a pairing (wrong code, cancelled, expired, or the client leaving) makes the next new request, from any client, wait: 2 s, 10 s, 1 min, 5 min, 15 min, then 1 h each time; until then requests get `error` `rate_limited`. A pairing resets it, as does a day without failures. The limit is server-wide because keys and addresses cost an attacker nothing; at one guess an hour, the chance of guessing a code is about 1% a year. |
+| `pair.code` | `code` | Client to server, only while a pairing request waits. |
+| `pair.prompt` | `server` | Server to client: type in the code shown on `server`'s screen. |
 | `subscribe` | `tid`, `codecs` (most preferred first) | Start video for a target. Replaces any earlier subscription to it. |
 | `unsubscribe` | `tid` | Stop video. Answered with `stream.end`. |
 | `keyframe` | `tid` | Ask for a keyframe (rate limited by the server). |

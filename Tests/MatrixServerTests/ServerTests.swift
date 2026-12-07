@@ -153,6 +153,137 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         withExtendedLifetime((strangerClient, thiefClient, againClient)) {}
     }
 
+    @Test func pairingThrottleBacksOffAndResets() {
+        var t = PairingThrottle()
+        let start = Date()
+        #expect(t.wait(now: start) == nil)
+        let expected: [TimeInterval] = [2, 10, 60, 300, 900, 3600, 3600]
+        var now = start
+        for d in expected {
+            t.failed(now: now)
+            #expect(t.wait(now: now) == d)
+            #expect(t.wait(now: now.addingTimeInterval(d - 0.5)) != nil)
+            now = now.addingTimeInterval(d)
+            #expect(t.wait(now: now) == nil)
+        }
+        #expect(t.failures == expected.count)
+        // A day without failures starts over; so does a pairing.
+        t.failed(now: now.addingTimeInterval(86_401))
+        #expect(t.failures == 1)
+        t.succeeded()
+        #expect(t.failures == 0 && t.wait(now: now) == nil)
+    }
+
+    @Test func failedPairingsAreRateLimitedForEveryone() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.pairingBackoff = [1.5, 30]
+        final class Shown: @unchecked Sendable { let lock = NSLock(); var codes = [String]() }
+        let shown = Shown()
+        h.server.approvePairing = { _, code, _ in shown.lock.lock(); shown.codes.append(code); shown.lock.unlock(); return {} }
+        func lastCode() -> String? { shown.lock.lock(); defer { shown.lock.unlock() }; return shown.codes.last }
+        func request(_ identity: NoiseKeyPair = .generate()) -> (MatrixClient, Seen) {
+            var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: "x", kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.publicKey)
+            o.pairRequest = true
+            let c = MatrixClient(options: o), seen = Seen()
+            c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
+            c.connect()
+            return (c, seen)
+        }
+        func prompted(_ m: ControlMessage) -> PairPrompt? { if case .pairPrompt(let p) = m { return p }; return nil }
+        func wrong() -> String { String(format: "%06u", (Int(PairCode.normalize(lastCode() ?? "0"))! + 1) % 1_000_000) }
+
+        // A wrong code: the next request, from anyone (a new key here), is refused for a while.
+        let (c1, s1) = request()
+        #expect(await waitUntil { s1.first(prompted) != nil })
+        c1.send(.pairCode(PairCode(code: wrong())))
+        #expect(await waitUntil { s1.closed != nil })
+        let (c2, s2) = request()
+        #expect(await waitUntil { s2.closed != nil })
+        #expect(s2.first(errorInfo)?.code == "rate_limited")
+        #expect(h.server.status().pairingBlockedUntil != nil && h.server.status().failedPairings == 1)
+
+        // After the wait, requests are taken again; walking away from one counts as a failure too.
+        try await Task.sleep(nanoseconds: 1_700_000_000)
+        let (c3, s3) = request()
+        #expect(await waitUntil { s3.first(prompted) != nil })
+        c3.close()
+        #expect(await waitUntil { h.server.status().failedPairings == 2 })
+        let (c4, s4) = request()
+        #expect(await waitUntil { s4.closed != nil })
+        #expect(s4.first(errorInfo)?.message.contains("seconds") == true)
+        #expect(h.server.store.allClients.isEmpty)
+        withExtendedLifetime([c1, c2, c3, c4]) {}
+    }
+
+    @Test func pairingWithACodeShownOnTheServer() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.pairingBackoff = [0]                       // the back-off has its own test
+        final class Shown: @unchecked Sendable {
+            let lock = NSLock(); var codes = [String](); var dismiss = [() -> Void](); var closed = 0
+        }
+        let shown = Shown()
+        h.server.approvePairing = { _, code, dismissed in
+            shown.lock.lock(); shown.codes.append(code); shown.dismiss.append(dismissed); shown.lock.unlock()
+            return { shown.lock.lock(); shown.closed += 1; shown.lock.unlock() }
+        }
+        func count() -> (shown: Int, closed: Int) { shown.lock.lock(); defer { shown.lock.unlock() }; return (shown.codes.count, shown.closed) }
+        func request(_ name: String, _ identity: NoiseKeyPair) -> (MatrixClient, Seen) {
+            var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: name, kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.publicKey)
+            o.pairRequest = true
+            let c = MatrixClient(options: o), seen = Seen()
+            c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
+            c.connect()
+            return (c, seen)
+        }
+        func prompted(_ m: ControlMessage) -> PairPrompt? { if case .pairPrompt(let p) = m { return p }; return nil }
+
+        // Asked for a code; other messages while waiting are ignored, not fatal. A wrong code is refused.
+        let (c1, s1) = request("first", .generate())
+        #expect(await waitUntil { s1.first(prompted) != nil })
+        #expect(count().shown == 1)
+        c1.send(.ping(Ping(id: 1, ts: 0)))
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(s1.closed == nil)
+        // Anything but the code on show: what the code used to be derived from (the two public keys) is no help.
+        let onShow = PairCode.normalize(shown.codes[0])
+        c1.send(.pairCode(PairCode(code: String(format: "%06u", (Int(onShow)! + 1) % 1_000_000))))
+        #expect(await waitUntil { s1.closed != nil })
+        #expect(s1.first(errorInfo)?.code == "bad_code")
+        #expect(count().closed == 1 && h.server.store.allClients.isEmpty)
+
+        // The right code pairs, and takes the code off the server's screen.
+        let identity = NoiseKeyPair.generate()
+        let (c2, s2) = request("second", identity)
+        #expect(await waitUntil { s2.first(prompted) != nil })
+        let code = try #require(shown.codes.last)
+        c2.send(.pairCode(PairCode(code: code)))
+        #expect(await waitUntil { s2.first(welcome) != nil })
+        #expect(count().closed == 2 && h.server.store.allClients.map(\.name) == ["second"])
+        c2.close()
+
+        // A reconnect of the same viewer takes over the request on show instead of being turned away.
+        let other = NoiseKeyPair.generate()
+        let (c3, s3) = request("third", other)
+        #expect(await waitUntil { s3.first(prompted) != nil })
+        let (c4, s4) = request("third", other)
+        #expect(await waitUntil { s4.first(prompted) != nil })
+        #expect(count().shown == 3)                          // no second code put up
+        // Someone else meanwhile is told to wait their turn.
+        let (c5, s5) = request("fourth", .generate())
+        #expect(await waitUntil { s5.closed != nil })
+        #expect(s5.first(errorInfo)?.code == "busy")
+        // Cancelled on the server: refused.
+        shown.dismiss[2]()
+        #expect(await waitUntil { s4.closed != nil })
+        #expect(s4.first(errorInfo)?.code == "unauthorized")
+
+        // A paired viewer asking again goes straight in.
+        let (c6, s6) = request("second", identity)
+        #expect(await waitUntil { s6.first(welcome) != nil })
+        #expect(count().shown == 3)
+        withExtendedLifetime((c3, c4, c5, c6, s3)) {}
+    }
+
     @Test func clientRejectsServerWithWrongKey() async throws {
         let h = try Harness(); defer { h.tearDown() }
         let c = MatrixClient(options: .init(host: "127.0.0.1", port: h.port, name: "x", kind: "probe", identity: .generate(),

@@ -1,5 +1,6 @@
 import Foundation
 import CoreVideo
+import CoreGraphics
 import MatrixMedia
 import MatrixHID
 
@@ -22,6 +23,9 @@ public enum Factories {
             return try FileSource(path: (path as NSString).expandingTildeInPath, fps: s.fps ?? 60)
         case "uvc":
             return try UVCSource(match: s.device, pixelFormat: s.format, width: s.width, height: s.height, fps: s.fps)
+        case "screen":
+            return try ScreenSource(displayID: ScreenSource.resolveDisplay(s.device), width: s.width, height: s.height, fps: s.fps,
+                                    pixelFormat: fourcc(s.format) ?? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, showsCursor: s.cursor ?? true)
         default:
             throw MediaError.source("target \(t.id): unknown source kind \(s.kind)")
         }
@@ -41,6 +45,11 @@ public enum Factories {
     public static func hid(_ t: TargetConfig, log: @escaping (String) -> Void = { _ in }) -> HIDLink? {
         guard let serial = t.serial else { return nil }
         if serial == "sim" { return SimulatedBridge() }
+        if serial == "local" {
+            // This Mac's own keyboard and pointer, on the display the target's screen source shows.
+            let display = t.source.kind == "screen" ? (try? ScreenSource.resolveDisplay(t.source.device)) : nil
+            return LocalInputLink(displayID: display ?? CGMainDisplayID())
+        }
         do { return try SerialLink(path: serial) } catch { log("target \(t.id): \(error)"); return nil }
     }
 }

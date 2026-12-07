@@ -1,0 +1,148 @@
+#!/bin/zsh
+# Install Matrix on this Mac so it shares its own screen, keyboard and pointer, and keep it
+# running in the logged-in user's session (a LaunchAgent: screen capture needs a GUI session).
+#
+#   scripts/install-host [path/to/Matrix.app]     install or update, then print pairing links
+#   scripts/install-host pair                            print fresh pairing links (one use each, 10 minutes)
+#   scripts/install-host uninstall                       stop it and remove the app and the agent (keeps ~/.matrix)
+#
+# Environment: MATRIX_HOST  name or address clients use to reach this Mac (default: <LocalHostName>.local)
+#              MATRIX_PORT  port for the native viewer (default 7341; the browser client uses the next one)
+#              MATRIX_NO_TRAY=1  no menu bar icon at login
+#
+# The same Matrix.app is also the viewer: open it from ~/Applications to connect to other Macs.
+#
+# The first start asks for two permissions on this Mac's screen: Screen & System Audio Recording, and
+# Accessibility (to control it). The server keeps running and picks them up once they are granted.
+set -e
+label=dev.matrix.server
+app_dest="$HOME/Applications/Matrix.app"
+exe="$app_dest/Contents/MacOS/Matrix"
+state="$HOME/.matrix"
+agent="$HOME/Library/LaunchAgents/$label.plist"
+tray_label=dev.matrix.tray
+tray_agent="$HOME/Library/LaunchAgents/$tray_label.plist"
+log="$state/server.log"
+domain="gui/$(id -u)"
+here="$(cd "$(dirname "$0")" && pwd)"
+
+links() {   # wait for the server to print links after the given log line count, then show them
+  local from=$1
+  for i in {1..40}; do
+    if tail -n +$((from + 1)) "$log" 2>/dev/null | grep -q '^pid '; then
+      tail -n +$((from + 1)) "$log" | grep -E '^(pair:|web:|targets:|waiting|failed)' || true
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "the server has not printed its links yet; see $log"; return 1
+}
+
+case "${1:-}" in
+  pair)
+    n=0; [[ -f "$log" ]] && n=$(wc -l < "$log")
+    launchctl kill SIGUSR1 "$domain/$label"
+    sleep 1; tail -n +$((n + 1)) "$log" | grep -E '^(pair:|web:)'
+    exit 0 ;;
+  uninstall)
+    launchctl bootout "$domain/$label" 2>/dev/null || true
+    launchctl bootout "$domain/$tray_label" 2>/dev/null || true
+    rm -f "$agent" "$tray_agent"; rm -rf "$app_dest"
+    echo "removed; state left in $state"
+    exit 0 ;;
+esac
+
+src="${1:-}"
+if [[ -z "$src" ]]; then
+  for c in "$here/Matrix.app" "$here/../dist/Matrix.app"; do [[ -d "$c" ]] && { src="$c"; break; }; done
+fi
+[[ -d "$src" ]] || { echo "no Matrix.app found; build it with scripts/bundle or pass its path"; exit 2; }
+[[ "$(uname -m)" == arm64 ]] || { echo "Matrix needs an Apple silicon Mac"; exit 2; }
+
+host="${MATRIX_HOST:-$(scutil --get LocalHostName).local}"
+port="${MATRIX_PORT:-7341}"
+mkdir -p "$state" "$HOME/Applications" "$HOME/Library/LaunchAgents"
+chmod 700 "$state"
+
+# Stop running copies before replacing their files.
+launchctl bootout "$domain/$label" 2>/dev/null || true
+if [[ -z "$MATRIX_FROM_APP" ]]; then     # run by the app itself (Turn On Sharing): leave it running
+  launchctl bootout "$domain/$tray_label" 2>/dev/null || true
+  pkill -f "$app_dest/Contents/MacOS/Matrix --(tray|setup|status)" 2>/dev/null || true
+fi
+if [[ "$(cd "$src" && pwd -P)" != "$(cd "$app_dest" 2>/dev/null && pwd -P)" ]]; then
+  rm -rf "$app_dest"; ditto "$src" "$app_dest"
+fi
+rm -rf "$HOME/Applications/Matrix Server.app" "$HOME/Applications/Matrix Viewer.app"     # the earlier two-app layout
+xattr -dr com.apple.quarantine "$app_dest" 2>/dev/null || true
+
+# A certificate for browsers (the native viewer does not need one). Kept across reinstalls.
+if [[ ! -f "$state/tls.p12" ]]; then
+  ips=($(ifconfig | awk '/inet / && $2 != "127.0.0.1" {print $2}'))
+  make_cert="$here/make-cert"
+  if [[ -x "$make_cert" ]]; then "$make_cert" "$state/tls.p12" "$host" "${ips[@]}" >/dev/null 2>&1 || echo "note: could not create a TLS certificate; browsers on other machines will not work"; fi
+fi
+
+name="$(scutil --get ComputerName)"
+tls=""; [[ -f "$state/tls.p12" ]] && tls=", \"tls\": { \"p12\": \"$state/tls.p12\", \"password\": \"${MATRIX_P12_PASSWORD:-matrix}\" }"
+cat > "$state/server.json" <<JSON
+{
+  "name": "$name",
+  "port": $port,
+  "bitrate": 20000000$tls,
+  "targets": [
+    { "id": "screen", "name": "$name", "source": { "kind": "screen", "device": "main" }, "serial": "local", "layout": "us" }
+  ]
+}
+JSON
+
+cat > "$agent" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array>
+    <string>$exe</string>
+    <string>--serve</string>
+    <string>--config</string><string>$state/server.json</string>
+    <string>--log</string><string>$log</string>
+    <string>--host</string><string>$host</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>
+PLIST
+
+# The menu bar icon: the same app in tray-only mode, at login. Quitting it from its menu keeps it quit.
+cat > "$tray_agent" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$tray_label</string>
+  <key>ProgramArguments</key><array><string>$exe</string><string>--tray</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>
+PLIST
+
+n=0; [[ -f "$log" ]] && n=$(wc -l < "$log")
+launchctl bootstrap "$domain" "$agent"
+echo "installed: $app_dest, running as $label (log: $log)"
+links "$n"
+echo
+echo "Fresh links later: \"$app_dest/Contents/Resources/install-host\" pair  (or Matrix > Status > New Pairing Link)"
+# The tray starts now; it opens the permissions window itself if anything is missing (also when this
+# runs over SSH, as long as someone is logged in to the desktop).
+if [[ -z "$MATRIX_NO_TRAY" ]] && launchctl bootstrap "$domain" "$tray_agent" 2>/dev/null; then
+  echo "menu bar icon: on (quit it from its menu; it comes back at login)"
+elif [[ -z "$MATRIX_NO_SETUP" ]]; then
+  # The server's own startup lines are the answer that counts: a check run from here would be
+  # judged on the terminal's permissions, not Matrix's.
+  if tail -n +$((n + 1)) "$log" | grep -qE '^waiting for (screen recording|accessibility) access'; then
+    open -a "$app_dest" --args --setup 2>/dev/null && echo "Opened Matrix's Share This Mac window on this Mac's screen to finish the permissions."
+  fi
+fi

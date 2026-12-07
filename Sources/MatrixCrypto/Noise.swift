@@ -203,3 +203,13 @@ public final class NoiseHandshake {
         return initiator ? (c1, c2) : (c2, c1)
     }
 }
+
+/// The code a server shows on its own screen when a client asks to pair. It is random, not derived
+/// from anything a client can see, so typing it in proves the person can see that screen.
+public enum PairingCode {
+    public static func random() -> String {
+        var rng = SystemRandomNumberGenerator()           // the system CSPRNG
+        let s = String(format: "%06u", UInt32.random(in: 0..<1_000_000, using: &rng))
+        return s.prefix(3) + " " + s.suffix(3)
+    }
+}

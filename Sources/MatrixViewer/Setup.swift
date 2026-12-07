@@ -1,0 +1,288 @@
+import AppKit
+import Network
+import CoreGraphics
+import ApplicationServices
+import MatrixCrypto
+import MatrixProtocol
+import MatrixServerCore
+
+/// Paths and commands for the sharing service that `install-host` sets up (a LaunchAgent running this
+/// same app with --serve). The viewer and the server are one signed app, so permissions granted here
+/// are the server's too.
+enum SharingService {
+    static let label = "dev.matrix.server"
+    static var agentPlist: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
+    static var stateDir: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".matrix") }
+    static var installed: Bool { FileManager.default.fileExists(atPath: agentPlist.path) }
+
+    /// The port in the installed configuration.
+    static var port: UInt16 {
+        guard let data = try? Data(contentsOf: stateDir.appendingPathComponent("server.json")),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let p = obj["port"] as? Int, let port = UInt16(exactly: p) else { return 7341 }
+        return port
+    }
+
+    /// The server's public key, from its identity file, to recognise its own advertisement.
+    static var publicKey: Data? {
+        guard let raw = try? Data(contentsOf: stateDir.appendingPathComponent("server/identity.key")), raw.count == 32 else { return nil }
+        return try? NoiseKeyPair(privateKey: raw).publicKey
+    }
+
+    /// The status the running server writes every second; nil when it is not running.
+    static func status() -> ServerStatus? {
+        guard let data = try? Data(contentsOf: stateDir.appendingPathComponent("server/status.json")) else { return nil }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        guard let s = try? dec.decode(ServerStatus.self, from: data), Date().timeIntervalSince(s.updatedAt) < 4 else { return nil }
+        return s
+    }
+
+    /// Ask the running server for a fresh pairing link (it prints one to its log on SIGUSR1).
+    static func newPairingLink(_ completion: @escaping (String?) -> Void) {
+        let log = stateDir.appendingPathComponent("server.log")
+        let before = (try? FileManager.default.attributesOfItem(atPath: log.path)[.size] as? UInt64) ?? 0
+        run("/bin/launchctl", ["kill", "SIGUSR1", "gui/\(getuid())/\(label)"])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            guard let h = try? FileHandle(forReadingFrom: log) else { completion(nil); return }
+            defer { try? h.close() }
+            try? h.seek(toOffset: before)
+            let text = String(decoding: h.readDataToEndOfFile(), as: UTF8.self)
+            completion(text.split(separator: "\n").last { $0.hasPrefix("pair:") }.map { String($0.dropFirst(5)).trimmingCharacters(in: .whitespaces) })
+        }
+    }
+
+    static func restart() { run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(label)"]) }
+
+    /// Install (or reinstall) the service from the scripts bundled with this app.
+    static func install(completion: @escaping (Bool, String) -> Void) {
+        guard let script = Bundle.main.url(forResource: "install-host", withExtension: nil) else {
+            completion(false, "This copy of Matrix does not include the installer (build it with scripts/bundle)."); return
+        }
+        DispatchQueue.global().async {
+            setenv("MATRIX_NO_SETUP", "1", 1)          // the installer would otherwise open this window again
+            setenv("MATRIX_FROM_APP", "1", 1)          // and must not stop this process
+            let (status, output) = run(script.path, [Bundle.main.bundlePath])
+            DispatchQueue.main.async { completion(status == 0, output) }
+        }
+    }
+
+    @discardableResult
+    static func run(_ path: String, _ args: [String]) -> (Int32, String) {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = args
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+        do { try p.run() } catch { return (-1, "\(error)") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}
+
+/// `Matrix --check-permissions`: print what this app is allowed, as JSON, and exit. Run as a child
+/// process because a process that has been running a while may keep seeing an old answer.
+func checkPermissionsAndExit() -> Never {
+    let result: [String: Bool] = [
+        "screen": CGPreflightScreenCaptureAccess(),
+        "accessibility": AXIsProcessTrusted(),
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: result) { FileHandle.standardOutput.write(data) }
+    exit(0)
+}
+
+/// The "Share This Mac" window: one row per thing sharing needs, each with its state and a way to fix it.
+final class SetupWizard: NSObject {
+    private(set) var window: NSWindow!
+    private var timer: Timer?
+    private var browser: NWBrowser?
+    private var advertised = false
+    private var last: [String: Bool] = [:]
+    private var installing = false
+
+    private struct Row { let icon: NSImageView; let detail: NSTextField; let buttons: NSStackView }
+    private var rows = [String: Row]()
+    private let footer = NSTextField(wrappingLabelWithString: "")
+
+    override init() {
+        super.init()
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 440), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "Share This Mac"
+        window.isReleasedWhenClosed = false
+        let heading = NSTextField(wrappingLabelWithString: "To let other Macs see and control this one, Matrix needs the items below. They update as you go.")
+        let stack = NSStackView(views: [heading])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 14
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 18, right: 18)
+        for (id, title) in [("service", "Sharing service"), ("screen", "Screen Recording"), ("accessibility", "Accessibility"), ("network", "Local Network")] {
+            stack.addArrangedSubview(makeRow(id, title))
+        }
+        footer.textColor = .secondaryLabelColor
+        footer.stringValue = "If Matrix is listed and switched on in System Settings but still shows as missing here, that entry belongs to an older build: select it, remove it with –, then add Matrix again with +."
+        stack.addArrangedSubview(footer)
+        let done = NSButton(title: "Done", target: self, action: #selector(close))
+        done.keyEquivalent = "\r"
+        let restart = NSButton(title: "Restart Sharing", target: self, action: #selector(restartService))
+        let bottom = NSStackView(views: [restart, NSView(), done]); bottom.orientation = .horizontal
+        stack.addArrangedSubview(bottom)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView(); content.addSubview(stack)
+        window.contentView = content
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: content.topAnchor), stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor), stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            bottom.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+            footer.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+            heading.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+        ])
+        content.layoutSubtreeIfNeeded()
+        window.setContentSize(NSSize(width: 560, height: stack.fittingSize.height))
+    }
+
+    private func makeRow(_ id: String, _ title: String) -> NSView {
+        let icon = NSImageView()
+        icon.symbolConfiguration = .init(pointSize: 20, weight: .regular)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        let name = NSTextField(labelWithString: title); name.font = .boldSystemFont(ofSize: 13)
+        let detail = NSTextField(wrappingLabelWithString: "Checking…"); detail.textColor = .secondaryLabelColor
+        detail.preferredMaxLayoutWidth = 300
+        let text = NSStackView(views: [name, detail]); text.orientation = .vertical; text.alignment = .leading; text.spacing = 2
+        let buttons = NSStackView(); buttons.orientation = .horizontal
+        let row = NSStackView(views: [icon, text, NSView(), buttons]); row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 10
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: 524).isActive = true
+        rows[id] = Row(icon: icon, detail: detail, buttons: buttons)
+        return row
+    }
+
+    func show() {
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        startBrowsing()
+        refresh()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+
+    @objc func close() {
+        timer?.invalidate(); timer = nil
+        browser?.cancel(); browser = nil
+        window.orderOut(nil)
+    }
+
+    /// True when everything the installed service needs is in place (or nothing is installed).
+    static func needsAttention() -> Bool {
+        guard SharingService.installed else { return false }
+        let p = childCheck()
+        return p["screen"] != true || p["accessibility"] != true
+    }
+
+    static func childCheck() -> [String: Bool] {
+        let (status, out) = SharingService.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--check-permissions"])
+        guard status == 0, let obj = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Bool] else {
+            return ["screen": CGPreflightScreenCaptureAccess(), "accessibility": AXIsProcessTrusted()]
+        }
+        return obj
+    }
+
+    private func startBrowsing() {
+        guard browser == nil else { return }
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: "_matrix._tcp", domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            let own = SharingService.publicKey?.hex
+            let seen = results.contains { r in
+                if case .bonjour(let txt) = r.metadata { return own != nil && txt["pk"] == own }
+                return false
+            }
+            DispatchQueue.main.async { self?.advertised = seen; self?.refresh() }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+
+    private func refresh() {
+        DispatchQueue.global().async {
+            let perms = SetupWizard.childCheck()
+            let running = SetupWizard.serviceAnswers()
+            DispatchQueue.main.async { self.update(perms: perms, running: running) }
+        }
+    }
+
+    /// Running means the server has written its status file in the last few seconds (connecting to
+    /// its port instead would show up in its log as a failed session).
+    private static func serviceAnswers() -> Bool { SharingService.status() != nil }
+
+    private func update(perms: [String: Bool], running: Bool) {
+        let screen = perms["screen"] == true, ax = perms["accessibility"] == true
+        // A permission that has just been granted reaches the running service only after a restart.
+        if running && ((screen && last["screen"] == false) || (ax && last["accessibility"] == false)) { SharingService.restart() }
+        last = ["screen": screen, "accessibility": ax]
+
+        let installed = SharingService.installed
+        if installing {
+            set("service", nil, "Installing…", [])
+        } else if !installed {
+            set("service", false, "Not set up on this Mac yet. Matrix will start sharing at login.", [button("Turn On Sharing", #selector(install))])
+        } else if running {
+            set("service", true, "Running on port \(SharingService.port).", [])
+        } else {
+            set("service", false, "Set up, but not answering. It may be starting; otherwise restart it.", [button("Restart", #selector(restartService))])
+        }
+        set("screen", screen, screen ? "Allowed." : "Lets Matrix send this Mac's picture to viewers.",
+            screen ? [] : [button("Allow…", #selector(askScreen)), button("Open Settings", #selector(openScreenSettings))])
+        set("accessibility", ax, ax ? "Allowed." : "Lets viewers use this Mac's keyboard and pointer.",
+            ax ? [] : [button("Allow…", #selector(askAccessibility)), button("Open Settings", #selector(openAccessibilitySettings))])
+        if !installed || !running {
+            set("network", nil, "Checked once sharing is running.", [])
+        } else if advertised {
+            set("network", true, "Viewers on this network can find this Mac.", [])
+        } else {
+            set("network", false, "Not visible yet. If macOS asked to let Matrix find devices on the local network, allow it. Viewers can still connect by address (over a VPN, say).",
+                [button("Open Settings", #selector(openNetworkSettings))])
+        }
+    }
+
+    private func set(_ id: String, _ ok: Bool?, _ text: String, _ buttons: [NSButton]) {
+        guard let row = rows[id] else { return }
+        let (symbol, color): (String, NSColor) = ok == true ? ("checkmark.circle.fill", .systemGreen) : ok == false ? ("exclamationmark.circle.fill", .systemOrange) : ("circle.dotted", .tertiaryLabelColor)
+        row.icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        row.icon.contentTintColor = color
+        if row.detail.stringValue != text { row.detail.stringValue = text }
+        let titles = buttons.map(\.title), current = row.buttons.arrangedSubviews.compactMap { ($0 as? NSButton)?.title }
+        if titles != current {
+            row.buttons.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            buttons.forEach { row.buttons.addArrangedSubview($0) }
+        }
+    }
+
+    private func button(_ title: String, _ action: Selector) -> NSButton {
+        let b = NSButton(title: title, target: self, action: action); b.bezelStyle = .rounded; return b
+    }
+
+    private func openSettings(_ anchor: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func askScreen() {
+        // Shows the system prompt the first time; after that macOS only offers System Settings.
+        if !CGRequestScreenCaptureAccess() { openScreenSettings() }
+        refresh()
+    }
+    @objc private func askAccessibility() {
+        if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) { openAccessibilitySettings() }
+        refresh()
+    }
+    @objc private func openScreenSettings() { openSettings("Privacy_ScreenCapture") }
+    @objc private func openAccessibilitySettings() { openSettings("Privacy_Accessibility") }
+    @objc private func openNetworkSettings() { openSettings("Privacy_LocalNetwork") }
+    @objc private func restartService() { SharingService.restart(); refresh() }
+
+    @objc private func install() {
+        installing = true; refresh()
+        SharingService.install { [weak self] ok, output in
+            guard let self else { return }
+            self.installing = false
+            if !ok {
+                let a = NSAlert(); a.messageText = "Sharing could not be turned on"; a.informativeText = String(output.suffix(800)); a.runModal()
+            }
+            self.refresh()
+        }
+    }
+}

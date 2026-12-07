@@ -1,0 +1,26 @@
+#!/bin/zsh
+# Create a self-signed code-signing identity, "Matrix Local Signing", in the login keychain, so that
+# builds signed with it keep their macOS permissions (screen recording, accessibility, camera) across
+# rebuilds. Only for local use: Macs that run a build signed this way trust it per app, as they do
+# ad-hoc builds. Release signing happens in CI with the real identity.
+set -e
+name="Matrix Local Signing"
+if security find-identity -p codesigning | grep -q "\"$name\""; then echo "$name already exists"; exit 0; fi
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/cnf" <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $name
+[ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CNF
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/key.pem" -out "$tmp/cert.pem" -days 3650 -config "$tmp/cnf" 2>/dev/null
+openssl pkcs12 -export -legacy -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/id.p12" -passout pass:matrix 2>/dev/null \
+  || openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/id.p12" -passout pass:matrix
+security import "$tmp/id.p12" -k ~/Library/Keychains/login.keychain-db -P matrix -T /usr/bin/codesign
+echo "created $name; scripts/bundle now signs with it"

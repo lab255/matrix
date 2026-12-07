@@ -16,6 +16,8 @@ public final class MatrixClient {
         /// Server static key to require. Nil accepts any server (only sensible for a first pairing on a trusted network).
         public var pinnedServerKey: Data?
         public var pairToken: String?
+        /// Without a token, ask the server to pair (a person at the server approves it).
+        public var pairRequest = false
         /// Connect with `wss://`. The certificate is not checked; the pinned Noise key authenticates the server.
         public var tls: Bool
         /// WebSocket path. "/" for a direct connection; a relay uses `/v1/client/<room>`.
@@ -56,6 +58,9 @@ public final class MatrixClient {
     public var onVideo: ((VideoFrame) -> Void)?
     public var onAudio: ((AudioPacket) -> Void)?
     public var onClose: ((String) -> Void)?
+    /// The encrypted session is up: called with the server's static key, before `hello` is answered.
+    /// A client that did not pin a key can show the pairing code from here.
+    public var onHandshake: ((Data) -> Void)?
 
     public init(options: Options, queue: DispatchQueue = DispatchQueue(label: "matrix.client", qos: .userInteractive)) {
         self.options = options; self.queue = queue
@@ -73,7 +78,8 @@ public final class MatrixClient {
                 guard let self, let link else { return }
                 self.serverKey = link.remoteStatic
                 self.attempts = 0
-                link.send(.hello(Hello(name: self.options.name, kind: self.options.kind, pairToken: self.options.pairToken)))
+                if let key = link.remoteStatic { self.onHandshake?(key) }
+                link.send(.hello(Hello(name: self.options.name, kind: self.options.kind, pairToken: self.options.pairToken, pairRequest: self.options.pairRequest ? true : nil)))
             }
             link.onMessage = { [weak self] channel, message in self?.handle(channel, message) }
             link.onClose = { [weak self, weak link] reason in

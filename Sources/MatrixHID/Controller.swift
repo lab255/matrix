@@ -276,6 +276,10 @@ public final class SimulatedBridge: HIDLink {
     /// Front-panel pulses requested, in order: (line, milliseconds).
     public private(set) var pulses = [(line: UInt8, milliseconds: Int)]()
     public var usbConfigured = true
+    /// Called with each report as it is delivered to the (imaginary) target, outside the lock.
+    public var onDeliver: ((Report) -> Void)?
+    /// Keep delivered reports for `deliveredSnapshot`. Off for long-running use, where they would pile up.
+    public var recordsDelivered = true
     private var decoder = UARTStreamDecoder()
     private let lock = NSLock()
     private var advertised = 0                 // free count the host last heard
@@ -343,8 +347,11 @@ public final class SimulatedBridge: HIDLink {
     public func drain(_ count: Int = .max) {
         lock.lock()
         let n = min(count, queued.count)
-        delivered.append(contentsOf: queued.prefix(n)); queued.removeFirst(n)
+        let batch = Array(queued.prefix(n))
+        if recordsDelivered { delivered.append(contentsOf: batch) }
+        queued.removeFirst(n)
         lock.unlock()
+        if let onDeliver { batch.forEach(onDeliver) }
         // The host believes the queue is full; tell it a slot opened instead of making it wait for a heartbeat.
         if n > 0 && advertised == 0 { reply(.credit, seq: 0, [free]) }
     }

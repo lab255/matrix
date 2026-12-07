@@ -6,7 +6,7 @@ Requires macOS 14 or later on Apple silicon and the Xcode Command Line Tools.
 
 ```
 scripts/spm build -c release     # binaries in .build/out/Products/Release
-scripts/bundle                   # app bundles in dist/
+scripts/bundle                   # dist/Matrix.app: the viewer, and the server with --serve
 ```
 
 `scripts/spm` is `swift build`/`swift test` with caches kept inside the repository.
@@ -48,6 +48,31 @@ matrix-server --unpair <start of the key, or the client's name>
 kill -HUP <pid>          # a running server re-reads the list and disconnects the unpaired client
 ```
 
+### Sharing a Mac's own screen
+
+A Mac can also serve itself, without a capture card or HID bridge: a target with
+`"source": { "kind": "screen" }` streams one of its displays (`"device"`: `"main"`, a display index
+or a CGDirectDisplayID), and `"serial": "local"` sends the viewer's keyboard and pointer to it as
+macOS input events. `--serve --screen` does this without a configuration file.
+
+```
+scripts/bundle
+scripts/install-host            # copies Matrix.app to ~/Applications, starts it at login, prints pairing links
+scripts/install-host pair       # fresh links later
+```
+
+macOS asks for Screen & System Audio Recording and Accessibility for Matrix on first start; the
+server picks both up once granted. Until then viewers see no signal and input is unavailable.
+Media keys are not sent to the local Mac.
+
+`install-host` also starts Matrix in the menu bar at login (`Matrix --tray`, LaunchAgent
+`dev.matrix.tray`; `MATRIX_NO_TRAY=1` skips it). The icon shows whether sharing is on, watched or
+controlled, or needs attention; its menu lists who is connected, copies this Mac's addresses or a
+fresh pairing link, connects to saved servers, and opens **Status** (⌘I in the app: addresses,
+connected and paired viewers with Unpair, video state) and **Share This Mac…** (the permissions
+checklist, which also opens by itself while something is missing). The server writes what the
+status shows to `~/.matrix/server/status.json` every second.
+
 ### Capture cards
 
 macOS grants camera access (which covers capture cards) to app bundles, not to bare command-line
@@ -55,7 +80,7 @@ tools started from another app. Use the bundle:
 
 ```
 scripts/bundle
-open -n "dist/Matrix Server.app" --args --config "$PWD/examples/hd60.json" --log ~/.matrix/server.log
+open -n dist/Matrix.app --args --serve --config "$PWD/examples/hd60.json" --log ~/.matrix/server.log
 tail -f ~/.matrix/server.log
 ```
 
@@ -152,10 +177,29 @@ contain `shift`, `ctrl`, `alt`, `altgr` and `gui`.
 
 ## Viewer
 
+Open Matrix.app. It connects to the last server, or lists **Your Macs** (the ones it has paired
+with, kept in `~/.matrix/viewer/servers.json`; they connect without a code) and **New on this
+network** (Bonjour, `_matrix._tcp`). Pairing with a new Mac takes a 6-digit code shown on that Mac,
+once: both ends keep the pairing. A saved Mac remembers every address it was reached at (its `.local`
+name, a VPN address), and the viewer tries the one Bonjour sees right now first, then the others.
+Each Mac opens in a window of its own, so several can be open, and controlled, at once: choose
+another one in the list (⌘K) or from the menu bar icon, and it opens next to the others. Choosing a
+Mac that is already open brings its window forward. The keyboard and pointer go to the window in
+front, and so do the Control, Power and Target menus; each window keeps control of its own Mac
+while another is in front. ⌘` (Window > Next Mac) moves to the next one; like ⌘Q and ⇧⌘V it stays with the viewer instead of going to the target. The Window menu lists the open Macs and can merge them into tabs. The
+Macs open when Matrix quits are opened again at the next launch (`~/.matrix/viewer/open.json`).
+The menu bar icon lists the open Macs, to bring one forward or disconnect it, and its Also Connect
+to lists the saved ones. Servers across a VPN do not appear on their own: type their address once.
+A pairing link still works, pasted into that window or given on the
+command line:
+
 ```
-MatrixViewer --link '<pair link>'      # first run
-MatrixViewer                           # later runs reuse the pairing in ~/.matrix/viewer
+Matrix.app/Contents/MacOS/Matrix --link '<pair link>'    # pair with a link
+Matrix.app/Contents/MacOS/Matrix                         # later runs reuse the pairing in ~/.matrix/viewer
 ```
+
+Servers advertise unless started with `--no-advertise`, and show the pairing prompt unless
+started with `--no-pairing-prompt` (then only links pair).
 
 - Click the picture to take control; the title bar shows when you are view-only.
 - Control > Type Clipboard on Target (⇧⌘V) types your clipboard's text using the target's layout,
@@ -164,7 +208,13 @@ MatrixViewer                           # later runs reuse the pairing in ~/.matr
 - Control > Send System Shortcuts to Target also routes Command+Tab, Command+Space and the like to
   the target while the viewer is in front. macOS asks for the Accessibility permission the first time.
 - Control > Capture Pointer switches to relative mouse movement, for targets that ignore absolute
-  pointing devices (many firmware setup screens). Press Control+Option+Command together to release it.
+  pointing devices (many firmware setup screens). The escape (below) releases it.
+- **The escape: press ⌃⌥⌘ (Control+Option+Command) together and let go, with no other key.** It is
+  never sent to the target as a shortcut, whatever else is on (captured pointer, system shortcuts,
+  full screen): everything held on the target is released, a captured pointer is let go, and the
+  keyboard and pointer stay on this Mac (⌘W, ⌘K and the rest work locally) until you click the
+  picture again. Control of the target is kept. ⌃⌥⌘ with another key (⌃⌥⌘D, say) still goes to the
+  target as that shortcut.
 - Control > Play Target Audio turns the target's sound on (it is off until asked for; `--audio` starts with it on).
 - The Power menu presses the target's power or reset button when those are wired to the bridge.
 - Command is sent as the GUI (Windows) key and Option as Alt.

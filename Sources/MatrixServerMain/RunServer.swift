@@ -1,0 +1,214 @@
+import Foundation
+import AVFoundation
+import MatrixProtocol
+import MatrixMedia
+import MatrixServerCore
+import MatrixHID
+
+/// matrix-server [--config file.json] [--state-dir dir] [--port n] [--host name] [--web-dir dir] [--tls-p12 file --tls-password pw]
+///               [--relay wss://relay.example [--relay-secret s]]
+///               [--screen [--display n]] [--no-advertise] [--no-pairing-prompt]
+///               [--log file] [--list-devices] [--list-clients] [--unpair <key prefix or name>] [--bitrate n] [--calm]
+/// Without --config it serves one synthetic test-pattern target with a simulated HID bridge.
+/// Capture cards need camera permission, which macOS only grants to app bundles: run the bundled
+/// Matrix.app (scripts/bundle) with --serve for targets with a "uvc" or "screen" source.
+public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Never {
+    let args = arguments
+    func opt(_ name: String) -> String? {
+        guard let i = args.firstIndex(of: "--" + name), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+    if let log = opt("log") {       // an app bundle started with `open` has no terminal
+        let path = (log as NSString).expandingTildeInPath
+        freopen(path, "a", stdout); freopen(path, "a", stderr)
+    }
+    setvbuf(stdout, nil, _IOLBF, 0)
+
+    /// Ask for camera access and wait for the answer. Returns false if it is refused or cannot be asked for.
+    func cameraAccess() -> Bool {
+        if AVCaptureDevice.authorizationStatus(for: .video) == .authorized { return true }
+        let sem = DispatchSemaphore(value: 0); var granted = false
+        AVCaptureDevice.requestAccess(for: .video) { granted = $0; sem.signal() }
+        sem.wait()
+        return granted
+    }
+
+    if args.contains("--list-devices") {
+        print("camera access: \(cameraAccess() ? "granted" : "not granted (capture will fail)")")
+        for d in UVCSource.devices() {
+            print("\(d.localizedName)  [id \(d.uniqueID)]")
+            for f in d.formats {
+                let dim = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                let fps = f.videoSupportedFrameRateRanges.map { String(format: "%.0f", $0.maxFrameRate) }.joined(separator: "/")
+                print("    \(UVCSource.fourcc(CMFormatDescriptionGetMediaSubType(f.formatDescription)))  \(dim.width)x\(dim.height)  \(fps) fps")
+            }
+            if let chosen = try? UVCSource(match: d.uniqueID, pixelFormat: nil) {
+                print("    default choice: \(chosen.formatName) \(chosen.width)x\(chosen.height) at \(Int(chosen.fps)) fps")
+            }
+        }
+        print("audio inputs:")
+        for d in CaptureAudioSource.devices() { print("    \(d.localizedName)  [id \(d.uniqueID)]") }
+        exit(0)
+    }
+
+    var config: ServerConfig
+    if let path = opt("config") {
+        do { config = try JSONDecoder().decode(ServerConfig.self, from: Data(contentsOf: URL(fileURLWithPath: path))) }
+        catch { print("cannot read config \(path): \(error)"); exit(2) }
+    } else if args.contains("--screen") {
+        // --screen [--display n]: share this Mac's own display, with its own keyboard and pointer.
+        let name = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        config = ServerConfig(name: name, targets: [TargetConfig(id: "screen", name: name, source: SourceConfig(kind: "screen", device: opt("display")), serial: "local")])
+    } else {
+        // --calm: a mostly static test picture, closer to a real desktop than the busy default.
+        config = ServerConfig(targets: [TargetConfig(id: "test", name: "Test pattern", source: SourceConfig(kind: "test", calm: args.contains("--calm")), serial: "sim",
+                                                    audio: AudioConfig(kind: "tone"), power: true)])
+    }
+    if let p = opt("port").flatMap({ UInt16($0) }) { config.port = p }
+    if let p = opt("http-port").flatMap({ UInt16($0) }) { config.httpPort = p }
+    if let b = opt("bitrate").flatMap({ Int($0) }) { config.bitrate = b }
+    if let p12 = opt("tls-p12") { config.tls = TLSConfig(p12: p12, password: opt("tls-password") ?? "") }
+    if let dir = opt("web-dir") { config.webDir = dir }
+    if let relay = opt("relay") { config.relay = RelayConfig(url: relay, secret: opt("relay-secret")) }
+    if config.webDir == nil {
+        // Look for the browser client next to the app bundle or in the working directory.
+        let candidates = [Bundle.main.resourceURL?.appendingPathComponent("web").path, FileManager.default.currentDirectoryPath + "/web"].compactMap { $0 }
+        config.webDir = candidates.first { FileManager.default.fileExists(atPath: $0 + "/index.html") }
+    }
+
+    if config.targets.contains(where: { $0.source.kind == "uvc" }) && AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+        // Ask without holding up startup: the server is usable for other targets meanwhile, and
+        // capture-card targets start working as soon as access is granted.
+        print("waiting for camera access (needed for capture cards); allow it when macOS asks")
+        AVCaptureDevice.requestAccess(for: .video) { granted in
+            print(granted ? "camera access granted" : "camera access was not granted: capture-card targets will have no video. Run the bundled app (scripts/bundle), or enable it in System Settings > Privacy & Security > Camera.")
+        }
+    }
+
+    if config.targets.contains(where: { $0.audio?.kind == "capture" }) && AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+        print("waiting for microphone access (needed for capture-card audio); allow it when macOS asks")
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            print(granted ? "microphone access granted" : "microphone access was not granted: capture-card targets will have no sound.")
+        }
+    }
+
+    if config.targets.contains(where: { $0.source.kind == "screen" }) {
+        // Both prompts appear once; the server keeps running and picks the permissions up when they are granted.
+        if !ScreenSource.access(request: true) {
+            print("waiting for screen recording access; allow it in System Settings > Privacy & Security > Screen & System Audio Recording")
+        }
+    }
+    if config.targets.contains(where: { $0.serial == "local" }) && !LocalInputLink.trusted(prompt: true) {
+        print("waiting for accessibility access (needed to control this Mac); allow it in System Settings > Privacy & Security > Accessibility")
+    }
+
+    let stateDir = URL(fileURLWithPath: ((opt("state-dir") ?? "~/.matrix/server") as NSString).expandingTildeInPath)
+    do {
+        let store = try ServerStore(directory: stateDir)
+        // Client administration works on the state directory; a running server picks changes up on SIGHUP.
+        if args.contains("--list-clients") {
+            if store.allClients.isEmpty { print("no paired clients") }
+            let fmt = ISO8601DateFormatter()
+            for c in store.allClients { print("\(c.key.prefix(16))  \(fmt.string(from: c.pairedAt))  tenant \(c.tenant)  \(c.name)") }
+            exit(0)
+        }
+        if let who = opt("unpair") {
+            let matches = store.allClients.filter { $0.key.hasPrefix(who.lowercased()) || $0.name == who }
+            guard matches.count == 1 else {
+                print(matches.isEmpty ? "no paired client matches \(who)" : "\(who) matches \(matches.count) clients; give more of the key")
+                exit(1)
+            }
+            try store.unpair(key: matches[0].key)
+            print("unpaired \(matches[0].name) (\(matches[0].key.prefix(16))). If the server is running: kill -HUP <its pid>")
+            exit(0)
+        }
+        let server = MatrixServer(config: config, store: store, sourceFactory: Factories.source,
+                                  hidFactory: { Factories.hid($0) { print("[hid] \($0)") } })
+        server.log = { print("[server] \($0)") }
+        let host = opt("host") ?? ProcessInfo.processInfo.hostName
+        server.advertisedHost = host
+        server.advertise = !args.contains("--no-advertise")
+        // Viewers that found this server on the network ask to pair; a person at this Mac answers.
+        if !args.contains("--no-pairing-prompt") { server.approvePairing = PairingPrompt.ask }
+        let port = try server.start()
+        print("targets: \(config.targets.map { "\($0.id) (\($0.source.kind))" }.joined(separator: ", "))")
+        print("paired clients: \(store.allClients.count)")
+        // A fresh pairing link on every start; it works once and expires after ten minutes.
+        let pk = store.identity.publicKey.hex
+        // Pairing links work once and expire after ten minutes. `kill -USR1 <pid>` prints a fresh pair.
+        // --tenant name: the links printed pair clients into that tenant, which then see only its targets.
+        let pairTenant = opt("tenant") ?? ServerConfig.defaultTenant
+        if !config.targets.contains(where: { $0.tenant == pairTenant }) { print("note: no target belongs to tenant \(pairTenant)") }
+        func printLinks() {
+            print("pair: matrix://\(host):\(port)?pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))\(config.tls != nil ? "&tls=1" : "")")
+            if server.httpPort != 0 {
+                let scheme = config.tls != nil ? "https" : "http"
+                print("web:  \(scheme)://\(host):\(server.httpPort)/#pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))&ws=\(port)")
+                if config.tls == nil { print("      (browsers only run the web client over https or on localhost; see docs/running.md)") }
+            }
+            if let relay = config.relay, let u = URLComponents(string: relay.url), let rhost = u.host {
+                let secure = u.scheme == "wss"
+                let rport = u.port ?? (secure ? 443 : 80)
+                print("relay pair: matrix://\(rhost):\(rport)/v1/client/\(server.relayRoom)?pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))\(secure ? "&tls=1" : "")")
+                print("relay web:  \(secure ? "https" : "http")://\(rhost)\(u.port.map { ":\($0)" } ?? "")/#pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))&relay=\(server.relayRoom)")
+            }
+        }
+        printLinks()
+        // For the app's status window: what the server is doing, refreshed every second.
+        let statusURL = stateDir.appendingPathComponent("status.json")
+        let statusTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "matrix.status"))
+        statusTimer.schedule(deadline: .now(), repeating: 1)
+        statusTimer.setEventHandler {
+            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+            if let data = try? enc.encode(server.status()) { try? data.write(to: statusURL, options: .atomic) }
+        }
+        statusTimer.resume()
+        print("pid \(ProcessInfo.processInfo.processIdentifier); send SIGUSR1 for new pairing links")
+        signal(SIGHUP, SIG_IGN)
+        let sighup = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
+        sighup.setEventHandler { server.reloadClients(); print("reloaded paired clients: \(store.allClients.count)") }
+        sighup.resume()
+        signal(SIGUSR1, SIG_IGN)
+        let sigusr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        sigusr1.setEventHandler { printLinks() }
+        sigusr1.resume()
+        signal(SIGINT, SIG_IGN)
+        let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        sigint.setEventHandler { server.stop(); exit(0) }
+        sigint.resume()
+        dispatchMain()
+    } catch {
+        print("failed to start: \(error)")
+        exit(1)
+    }
+}
+
+/// Shows the pairing code on this Mac's screen with a system alert, which works from a background
+/// process without an app of its own. Its only button cancels; the server takes it down once the
+/// code has been typed into the viewer.
+enum PairingPrompt {
+    static func ask(clientName: String, code: String, dismissed: @escaping () -> Void) -> (() -> Void) {
+        let fields: [CFString: Any] = [
+            kCFUserNotificationAlertHeaderKey: "Pairing code for “\(clientName)”",
+            kCFUserNotificationAlertMessageKey: "Type this code into Matrix on \(clientName) to let it view and control this Mac:\n\n\(code)\n\nThis closes by itself when pairing is done. If you did not ask for this, cancel.",
+            kCFUserNotificationDefaultButtonTitleKey: "Cancel",
+        ]
+        var error: Int32 = 0
+        guard let n = CFUserNotificationCreate(nil, 0, CFOptionFlags(kCFUserNotificationNoteAlertLevel), &error, fields as CFDictionary) else {
+            print("[server] cannot show the pairing code (\(error)); refusing \(clientName)")
+            DispatchQueue.global().async { dismissed() }
+            return {}
+        }
+        let lock = NSLock(); var takenDown = false
+        Thread.detachNewThread {
+            var response: CFOptionFlags = 0
+            _ = CFUserNotificationReceiveResponse(n, 0, &response)
+            lock.lock(); let byServer = takenDown; lock.unlock()
+            if !byServer { dismissed() }                   // the person pressed Cancel
+        }
+        return {
+            lock.lock(); takenDown = true; lock.unlock()
+            CFUserNotificationCancel(n)
+        }
+    }
+}
