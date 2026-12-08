@@ -87,6 +87,8 @@ final class Session {
     let number: Int
     let link: PeerLink
     var client: ClientRecord?
+    /// What it said in `hello`, kept so that its right to be here can be checked again later.
+    var hello: Hello?
     var clientId: String { "c\(number)" }
     /// Per stream: true until the next keyframe, because this viewer missed frames or just joined.
     var awaitingKeyframe = [UInt16: Bool]()
@@ -155,6 +157,13 @@ public final class MatrixServer {
     /// (links still work).
     public typealias PairingApproval = (_ clientName: String, _ code: String, _ dismissed: @escaping () -> Void) -> (() -> Void)
     public var approvePairing: PairingApproval?
+    /// Who vouches for a client, asked in turn at `hello` (see `ClientAuthenticator`). A client none
+    /// of them knows can only pair. Change through `configure` once the server has started.
+    public var authenticators: [ClientAuthenticator]
+    /// Connections that have not been admitted (still in the handshake, or refused and about to be
+    /// closed) are limited to this many, so that strangers cannot hold unlimited state here. Beyond
+    /// it the oldest gives way: an honest client is admitted within a few round trips.
+    public var maxUnadmitted = 32
     /// Host name or address clients should use, published with the Bonjour advertisement. Set before `start`.
     public var advertisedHost: String?
     /// Advertise the server on the local network as `_matrix._tcp`, so viewers can find it.
@@ -236,6 +245,7 @@ public final class MatrixServer {
 
     public init(config: ServerConfig, store: ServerStore, sourceFactory: @escaping SourceFactory, hidFactory: @escaping HIDFactory) {
         self.config = config; self.store = store; self.sourceFactory = sourceFactory; self.hidFactory = hidFactory
+        authenticators = [PairedKeys(store: store)]
         for (i, t) in config.targets.enumerated() { targets.append(TargetRuntime(tid: i + 1, config: t)) }
     }
 
@@ -346,15 +356,36 @@ public final class MatrixServer {
     public func configure(_ change: (MatrixServer) -> Void) { queue.sync { change(self) } }
 
     /// Re-read the paired clients from disk and disconnect any session whose client is no longer paired.
+    /// One whose record changed (to view-only, say) carries on under the new one.
     public func reloadClients() {
         store.reload()
         queue.sync {
             for s in Array(sessions.values) {
-                guard let key = s.link.remoteStatic, s.client != nil, store.client(forKey: key) == nil else { continue }
-                log("\(s.clientId): no longer paired, disconnecting")
-                s.link.close("unpaired")
+                guard let key = s.link.remoteStatic, s.client != nil, let hello = s.hello else { continue }
+                guard let fresh = authenticate(key, hello) else {
+                    log("\(s.clientId): no longer paired, disconnecting")
+                    s.link.close("unpaired"); continue
+                }
+                s.client = fresh
+                for t in targets where t.controller == s.number && !Authorizer.can(fresh, .control, t.config) { setController(t, nil) }
             }
         }
+    }
+
+    private func authenticate(_ key: Data, _ hello: Hello) -> ClientRecord? {
+        for a in authenticators { if let record = a.authenticate(key: key, hello: hello) { return record } }
+        return nil
+    }
+
+    /// A name a client gave for itself, made fit to show on this Mac's screen and in its log: one
+    /// line, nothing invisible or direction-changing, and short. It is the client's own claim and
+    /// proves nothing; this only stops it from dressing up the pairing alert or forging log lines.
+    static func displayName(_ raw: String, limit: Int = 80) -> String {
+        let hidden: Set<Unicode.GeneralCategory> = [.control, .format, .lineSeparator, .paragraphSeparator, .surrogate, .privateUse, .unassigned]
+        var kept = String.UnicodeScalarView()
+        for u in raw.unicodeScalars.prefix(limit * 8) where u.value == 0x200D || !hidden.contains(u.properties.generalCategory) { kept.append(u) }
+        let name = String(String(kept).trimmingCharacters(in: .whitespaces).prefix(limit))
+        return name.isEmpty ? "unnamed" : name
     }
 
     public func currentStats() -> ServerStats { queue.sync { var s = stats; s.sessions = sessions.count; return s } }
@@ -369,7 +400,8 @@ public final class MatrixServer {
     // MARK: relay
 
     /// Rooms on a relay are named after the server's public key, so a client that knows the key can find the server.
-    public var relayRoom: String { SHA256.hash(data: store.identity.publicKey).prefix(16).map { String(format: "%02x", $0) }.joined() }
+    public var relayRoom: String { RelayRoom.name(serverKey: store.identity.publicKey) }
+    private var relaySecretWithheld = false
     private var relayIdle = [PeerLink]()
     private var relayBackoff = 1.0
     private var relayRetryPending = false
@@ -382,8 +414,14 @@ public final class MatrixServer {
     private func dialRelay() {
         guard let relay = config.relay, listener != nil,
               let url = URL(string: relay.url.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/host/" + relayRoom) else { return }
+        // The relay's secret is a bearer token: it only goes out under TLS (or to this machine, for tests).
+        let secretIsSafe = url.scheme == "wss" || ["127.0.0.1", "::1", "localhost"].contains(url.host ?? "")
+        if relay.secret != nil, !secretIsSafe, !relaySecretWithheld {
+            relaySecretWithheld = true
+            log("relay: not sending the relay secret over an unencrypted connection; use a wss:// relay address")
+        }
         while relayIdle.count < relayPoolSize {
-            let headers = relay.secret.map { [("Authorization", "Bearer \($0)")] } ?? []
+            let headers = secretIsSafe ? relay.secret.map { [("Authorization", "Bearer \($0)")] } ?? [] : []
             let tls = url.scheme == "wss" ? NWProtocolTLS.Options() : nil        // a relay is a public server: verify its certificate
             let connection = NWConnection(to: .url(url), using: Transport.parameters(tls: tls, headers: headers))
             let link = PeerLink(connection: connection, role: .responder, staticKey: store.identity, queue: queue)
@@ -423,9 +461,12 @@ public final class MatrixServer {
 
     /// Turn a link into a session. The link is already started when it comes from the relay.
     private func adopt(_ link: PeerLink) {
+        let waiting = sessions.values.filter { $0.client == nil && !$0.awaitingApproval }
+        if waiting.count >= maxUnadmitted, let oldest = waiting.min(by: { $0.number < $1.number }) { oldest.link.close("too many connections waiting") }
         let number = nextSession; nextSession += 1
         let session = Session(number: number, link: link)
         sessions[number] = session
+        link.setReceiveLimits(Reassembler.unadmittedLimits)
         link.onMessage = { [weak self, weak session] channel, message in
             guard let self, let session else { return }
             self.handle(session, channel, message)
@@ -442,6 +483,7 @@ public final class MatrixServer {
 
     private func closed(_ session: Session, _ reason: String) {
         guard sessions.removeValue(forKey: session.number) != nil else { return }
+        pendingNames[session.number] = nil
         if let p = pendingPair, p.session === session { p.close(); pendingPair = nil; pairingFailed("request from \(p.key.hex.prefix(12)) withdrawn") }
         log("\(session.clientId) disconnected: \(reason)")
         for t in targets {
@@ -467,9 +509,10 @@ public final class MatrixServer {
     }
 
     private func target(_ session: Session, _ tid: Int, _ action: Authorizer.Action) -> TargetRuntime? {
-        guard let client = session.client, let t = targets.first(where: { $0.tid == tid }), Authorizer.can(client, action, t.config) else {
+        guard let client = session.client, let t = targets.first(where: { $0.tid == tid }), Authorizer.can(client, .view, t.config) else {
             fail(session, "no_target", "unknown target \(tid)"); return nil
         }
+        guard Authorizer.can(client, action, t.config) else { fail(session, "no_control", "this client may only view \(t.config.id)"); return nil }
         return t
     }
 
@@ -485,7 +528,11 @@ public final class MatrixServer {
     private func handle(_ session: Session, _ channel: Channel, _ message: Data) {
         switch channel {
         case .control:
-            guard let msg = try? ControlMessage.decodeJSON(message) else { fail(session, "bad_message", "undecodable control message"); return }
+            guard let msg = try? ControlMessage.decodeJSON(message) else {
+                // A stranger gets one go at saying something sensible. (One waiting to type its pairing code
+                // has said hello; what else it sends is ignored, as a newer client's messages should be.)
+                fail(session, "bad_message", "undecodable control message", close: session.client == nil && !session.awaitingApproval); return
+            }
             if session.client != nil { control(session, msg) }
             else if session.awaitingApproval { pairingMessage(session, msg) }       // nothing else counts until it is paired
             else { hello(session, msg) }
@@ -501,15 +548,18 @@ public final class MatrixServer {
     private func hello(_ session: Session, _ msg: ControlMessage) {
         guard case .hello(let h) = msg, let key = session.link.remoteStatic else { fail(session, "expected_hello", "first message must be hello", close: true); return }
         guard h.v == MatrixVersion.proto else { fail(session, "version", "server speaks protocol \(MatrixVersion.proto)", close: true); return }
-        var client = store.client(forKey: key)
+        let name = MatrixServer.displayName(h.name), kind = MatrixServer.displayName(h.kind, limit: 16)
+        session.hello = h
+        var client = authenticate(key, h)
+        // Not known to anyone: it may enrol, with a token from a pairing link or (below) a code from this screen.
         if client == nil, let token = h.pairToken, let grant = pairingTokens[token], grant.expires > Date() {
             do {
-                client = try store.pair(key: key, name: String(h.name.prefix(80)), tenant: grant.tenant)
+                client = try store.pair(key: key, name: name, tenant: grant.tenant)
                 pairingTokens[token] = nil
-                log("paired new client \(h.name.prefix(80)) (\(key.hex.prefix(12)))")
+                log("paired new client \(name) (\(key.hex.prefix(12)))")
             } catch {
                 // The token stays valid: nothing was recorded, so the client can try again.
-                log("could not save pairing for \(h.name.prefix(80)): \(error)")
+                log("could not save pairing for \(name): \(error)")
                 fail(session, "server_error", "the server could not save the pairing", close: true); return
             }
         }
@@ -519,10 +569,10 @@ public final class MatrixServer {
                 let s = Int(wait.rounded(.up))
                 fail(session, "rate_limited", "too many failed pairing attempts; try again in \(s >= 120 ? "\(s / 60) minutes" : "\(s) seconds")", close: true); return
             }
-            askToPair(session, key: key, name: String(h.name.prefix(80)), kind: h.kind, approve: approve); return
+            askToPair(session, key: key, name: name, kind: kind, approve: approve); return
         }
         guard let client else { fail(session, "unauthorized", "this client is not paired with the server", close: true); return }
-        admit(session, client, kind: h.kind)
+        admit(session, client, kind: kind)
     }
 
     /// Show a code on this Mac's screen and wait for the client to send it back.
@@ -539,7 +589,7 @@ public final class MatrixServer {
         }
         let code = PairingCode.random()
         session.awaitingApproval = true; session.kind = kind
-        log("pairing request from \(name) (\(key.hex.prefix(12))); showing code \(code)")
+        log("pairing request from \(name) (\(key.hex.prefix(12))); showing a code")        // never the code itself: logs get read and shared
         // Both end the request for this client, whichever of its connections is waiting by then.
         let close = approve(name, code) { [weak self] in
             self?.queue.async {
@@ -587,6 +637,7 @@ public final class MatrixServer {
 
     private func admit(_ session: Session, _ client: ClientRecord, kind: String) {
         session.client = client
+        session.link.setReceiveLimits(Reassembler.serverLimits)
         session.kind = kind; session.connectedAt = Date()
         log("\(session.clientId) connected: \(client.name) [\(kind)]")
         for t in visibleTargets(client) { ensureSource(t) }

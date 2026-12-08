@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import MatrixProtocol
+import MatrixCrypto
 import MatrixMedia
 import MatrixServerCore
 import MatrixHID
@@ -20,6 +21,9 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
     }
     if let log = opt("log") {       // an app bundle started with `open` has no terminal
         let path = (log as NSString).expandingTildeInPath
+        // The log carries pairing links, which let whoever reads them in: keep it to this user.
+        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        if fd >= 0 { fchmod(fd, 0o600); close(fd) }
         freopen(path, "a", stdout); freopen(path, "a", stderr)
     }
     setvbuf(stdout, nil, _IOLBF, 0)
@@ -160,7 +164,7 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         statusTimer.schedule(deadline: .now(), repeating: 1)
         statusTimer.setEventHandler {
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-            if let data = try? enc.encode(server.status()) { try? data.write(to: statusURL, options: .atomic) }
+            if let data = try? enc.encode(server.status()) { try? PrivateFile.write(data, to: statusURL) }
         }
         statusTimer.resume()
         print("pid \(ProcessInfo.processInfo.processIdentifier); send SIGUSR1 for new pairing links")

@@ -20,7 +20,8 @@ reliable sequence of binary messages of up to 65535 bytes.
 
 - Pattern `Noise_XX_25519_AESGCM_SHA256` (Noise specification revision 34). The client is the initiator.
 - Prologue: the ASCII bytes `matrix/1`.
-- Each handshake message is one WebSocket message. Handshake payloads are empty.
+- Each handshake message is one WebSocket message. Handshake payloads are empty, and a handshake
+  message of more than 4096 bytes ends the connection.
 - After the third handshake message, each WebSocket message is one Noise transport message:
   AES-256-GCM, 12-byte nonce of four zero bytes followed by a 64-bit big-endian counter starting
   at 0, empty associated data, 16-byte tag appended. Each direction has its own key and counter.
@@ -46,6 +47,10 @@ matrix://HOST:PORT?pk=<server public key, 64 hex digits>&token=<32 hex digits>
   paired, under the tenant the token was issued for. Tokens work once and expire after ten minutes.
 - On later connections the client presents the same static key and needs no token.
 - An unpaired client without a valid token gets `error` with code `unauthorized` and is disconnected.
+- Through a relay the client must already hold `pk`: a relay could answer as any server, so a
+  server's key is never learnt (trusted on first use) over one.
+- The `name` and `kind` in `hello` are the client's own claims. The server shows and logs them
+  with control, formatting and line-breaking characters removed, cut to 80 and 16 characters.
 
 ## Records and channels
 
@@ -113,7 +118,7 @@ the life of the connection.
 | `leds` | `tid`, `leds` | Target keyboard LEDs: 1 Num Lock, 2 Caps Lock, 4 Scroll Lock. |
 | `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. Sent only to a client that held control of the target continuously from the text's first byte to its end; otherwise (nobody in control, or any change of controller during the text, including release and retake) the whole text is discarded and never sent later. |
 | `pong` | `id`, `ts` (echo), `st` | `st` is the server clock in microseconds, the clock used by video timestamps. |
-| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
+| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `rate_limited`, `bad_code`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
 
 A target object: `tid`, `id`, `name`, `video`? (`width`, `height`, `fps`; absent without a signal),
 `hid`, `hidReady`, `controller`? (a `clientId`), `layout`, `daemon` (the clipboard daemon has been heard from), `audio` (the target has sound), `power` (its power and reset buttons can be pressed).
@@ -164,7 +169,11 @@ receives a new `stream` message for the same target with a new stream number, an
 it (the first frame is a keyframe). Clients must therefore accept `stream` at any time, with a different size as well.
 
 The server accepts control messages up to 1 MiB and input messages up to 64 bytes from clients,
-and nothing on the other channels; `paste` text is limited to 256 kB.
+and nothing on the other channels; `paste` text is limited to 256 kB. Until a client has been
+admitted (`welcome`), control messages are limited to 4096 bytes, a first message that cannot be
+decoded ends the connection, and the server keeps only a bounded number of such connections (32 by default),
+closing the oldest to make room for a new one; one that has not been admitted within 10 seconds
+is closed anyway (a pairing request waits for its code for 3 minutes).
 
 ## Audio packets
 
@@ -201,3 +210,44 @@ that depends on the layout goes through `paste`, which the server maps using the
 configured layout.
 
 When control of a target changes hands, the server releases every key and button on it first.
+
+A client whose record on the server says `"access": "view"` can watch and listen but not take
+control: `control.request`, `paste`, `clipboard.set` and `power` are answered with `error`
+`no_control`, and its input is dropped like anyone's who is not the controller.
+
+## Future: relays and account identity
+
+Neither is implemented. This is where they are meant to go, and the code has a seam for each.
+
+**Relays as an ordinary way to reach a Mac.** A relay stays what it is now: an untrusted pipe
+that joins two WebSockets and sees Noise ciphertext only. Nothing in the session changes. What
+changes is the viewer, which today saves one kind of address per Mac. `Route` (`MatrixClient`) is
+either `direct(host, port, tls)` or `relay(host, port, tls, room)`, and a saved Mac yields a list of
+routes tried in order with the same pinned key, so whichever answers is that Mac or fails the
+handshake. A Mac will then be saved with its relay beside its addresses (direct first, relay as
+the fallback), and the server will advertise its relay to admitted clients (a field in `welcome`)
+so that a viewer paired at home can find it from elsewhere. Rules that already hold and must keep
+holding: a relayed route is only used with the key pinned; the relay's TLS certificate is
+verified (it is a public server) while a direct route's is not; the room name is derived from
+the server key (`RelayRoom`), so it is not a secret and gives no access; the host's relay secret
+only limits who may park in a room, and is only sent under TLS.
+
+**Identity from an account (account.able.online).** Today a client is admitted because its
+static key is in the server's paired list, and gets onto that list with a pairing link or a code.
+The server asks a list of `ClientAuthenticator`s who a client is, given the key it proved in the
+handshake and its `hello`; the paired list (`PairedKeys`) is the only one. The account service
+adds a second: after signing in, each device gets a short-lived certificate from the service,
+a signature over (account id, device static key, expiry, access), and a server signed in to the same
+account knows the account's signing key. The client puts the certificate in `hello` (a new
+optional field, ignored by older servers, which fall back to pairing); the authenticator checks
+the signature, the expiry and that the certified key is the one the Noise handshake proved, and
+returns a client record without anything being written to the paired list. Devices of one
+account then trust each other without a code, and the certificate's access level maps onto the
+same `view`/`control` decision in `Authorizer`. Authenticators are asked again whenever trust is
+reloaded, which is how an expired or revoked certificate ends a running session. The other
+direction, the viewer trusting a Mac it has never seen, works the same way with a certificate for
+the server's key in `welcome`, checked against the key pinned from the handshake before the Mac
+is saved. That also closes today's gap in a first pairing by code, which authenticates the
+person at the screen but not the server (a PAKE such as CPace over the code would close it for
+pairing without an account). The account service never sees session keys or traffic, and a
+server keeps working with its paired list when the service cannot be reached.

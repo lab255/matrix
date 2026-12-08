@@ -181,7 +181,10 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
         // After a reconnect, stay on the target that was being worked on.
         let wanted = target?.id ?? opt("target")
         guard let t = w.targets.first(where: { $0.id == wanted }) ?? w.targets.first(where: { opt("target") == nil || $0.id == opt("target") }) else {
-            fatal("The server offers no target.", "Targets: \(w.targets.map(\.id))")
+            // Asked for by name on the command line: that is the caller's mistake, and it should hear of it.
+            if opt("target") != nil { fatal("The server offers no target.", "Targets: \(w.targets.map(\.id))") }
+            // Otherwise it is the server's doing, and one server must not be able to take the other windows down.
+            app.sessionFailed(self, "\(w.server.prefix(80)) offers nothing to show."); return
         }
         knownTargets = w.targets
         if window.isKeyWindow { app.rebuildTargetMenu() }

@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Network
 import MatrixProtocol
 import MatrixCrypto
 import MatrixTransport
@@ -282,6 +283,132 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(await waitUntil { s6.first(welcome) != nil })
         #expect(count().shown == 3)
         withExtendedLifetime((c3, c4, c5, c6, s3)) {}
+    }
+
+    @Test func strangersAreHeldToASmallHello() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        // Even with a valid token: nothing is parsed, or kept, beyond what a `hello` needs.
+        let token = h.server.createPairingToken()
+        let (big, bigSeen) = h.client(String(repeating: "x", count: 8000), token: token)
+        #expect(await waitUntil { bigSeen.closed != nil })
+        #expect(bigSeen.first(welcome) == nil && h.server.store.allClients.isEmpty)
+        // Once admitted, the usual limits apply: a paste far larger than a hello goes through.
+        let (c, seen) = h.client("laptop", token: token)
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.paste(Paste(tid: 1, text: String(repeating: "a", count: 20_000), dryRun: true)))
+        #expect(await waitUntil { seen.first(pasteResult)?.typed == 20_000 })
+        withExtendedLifetime(big) {}
+    }
+
+    @Test func connectionsThatNeverSayWhoTheyAreCannotPileUp() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.configure { $0.maxUnadmitted = 4 }
+        // Twelve connections open the WebSocket and then say nothing.
+        let silent = (0..<12).map { _ in NWConnection(to: .url(URL(string: "ws://127.0.0.1:\(h.port)/")!), using: Transport.parameters()) }
+        silent.forEach { $0.start(queue: .global()) }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        #expect(h.server.currentStats().sessions == 4)        // the oldest gave way as the newer ones arrived
+        // And a real client still gets in past them.
+        let (c, seen) = h.client("laptop", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        // Being admitted takes it out of the count: it is not the one to give way to the next stranger.
+        let more = (0..<6).map { _ in NWConnection(to: .url(URL(string: "ws://127.0.0.1:\(h.port)/")!), using: Transport.parameters()) }
+        more.forEach { $0.start(queue: .global()) }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        #expect(seen.closed == nil && h.server.currentStats().sessions <= 5)
+        (silent + more).forEach { $0.cancel() }
+        withExtendedLifetime(c) {}
+    }
+
+    @Test func namesFromClientsAreMadeSafeToShow() async throws {
+        #expect(MatrixServer.displayName("Eliot’s MacBook Pro") == "Eliot’s MacBook Pro")
+        #expect(MatrixServer.displayName("  a\nb\u{0}\u{1B}[31m\u{202E}c\u{2028}d  ") == "ab[31mcd")
+        #expect(MatrixServer.displayName(String(repeating: "é", count: 5000)).count == 80)
+        #expect(MatrixServer.displayName("\n\t ") == "unnamed")
+        // What reaches the screen of the server, in the pairing alert, is the cleaned name.
+        let h = try Harness(); defer { h.tearDown() }
+        final class Shown: @unchecked Sendable { let lock = NSLock(); var names = [String]() }
+        let shown = Shown()
+        h.server.approvePairing = { name, _, _ in shown.lock.lock(); shown.names.append(name); shown.lock.unlock(); return {} }
+        var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: "Mac”\n\nSoftware Update: type this code", kind: "probe", identity: .generate(),
+                                     pinnedServerKey: h.server.store.identity.publicKey)
+        o.pairRequest = true
+        let c = MatrixClient(options: o); c.connect()
+        #expect(await waitUntil { shown.lock.lock(); defer { shown.lock.unlock() }; return !shown.names.isEmpty })
+        #expect(shown.names == ["Mac”Software Update: type this code"])
+        c.close()
+    }
+
+    @Test func aViewOnlyClientCannotTakeControl() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let identity = NoiseKeyPair.generate()
+        let (c, seen) = h.client("watcher", identity: identity, token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.controlRequest(ControlRequest(tid: 1, force: false)))
+        #expect(await waitUntil { seen.last(controlState)?.you == true })
+        // Made view-only in clients.json while connected: control is taken away at the reload, the picture is not.
+        let file = h.dir.appendingPathComponent("clients.json")
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        var records = try dec.decode([ClientRecord].self, from: Data(contentsOf: file))
+        records[0].access = .view
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        try enc.encode(records).write(to: file)
+        h.server.reloadClients()
+        #expect(await waitUntil { seen.last(controlState)?.you == false })
+        #expect(seen.closed == nil)
+        c.send(.controlRequest(ControlRequest(tid: 1, force: true)))
+        #expect(await waitUntil { seen.last(errorInfo)?.code == "no_control" })
+        c.send(.power(PowerAction(tid: 1, action: "press")))
+        c.send(.paste(Paste(tid: 1, text: "x", dryRun: false)))
+        c.send(.keyDown(usage: 4), tid: 1)
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.h264])))
+        #expect(await waitUntil { seen.first(stream) != nil })
+        let sim = try #require(h.server.simulatedBridge(target: "t1"))
+        #expect(!sim.deliveredSnapshot().contains { $0.payload.hex == "00040000000000" } && sim.pulsesSnapshot().isEmpty)
+        #expect(seen.control.compactMap(errorInfo).filter { $0.code == "no_control" }.count == 3)
+    }
+
+    /// The seam an account service will use: something other than the paired list vouching for a client.
+    @Test func anotherAuthenticatorCanVouchForAClient() async throws {
+        struct Vouches: ClientAuthenticator {
+            let key: Data
+            func authenticate(key: Data, hello: Hello) -> ClientRecord? {
+                key == self.key ? ClientRecord(key: key.hex, name: "from the account", tenant: "default", pairedAt: Date()) : nil
+            }
+        }
+        let h = try Harness(); defer { h.tearDown() }
+        let known = NoiseKeyPair.generate()
+        h.server.configure { $0.authenticators.append(Vouches(key: known.publicKey)) }
+        let (c1, s1) = h.client("device", identity: known, token: nil)
+        #expect(await waitUntil { s1.first(welcome) != nil })
+        let (c2, s2) = h.client("stranger", token: nil)
+        #expect(await waitUntil { s2.closed != nil })
+        #expect(s2.first(errorInfo)?.code == "unauthorized")
+        #expect(h.server.store.allClients.isEmpty)              // vouched for, not paired: nothing was written
+        // When its authenticator no longer vouches for it, the reload drops the session.
+        h.server.configure { $0.authenticators.removeLast() }
+        h.server.reloadClients()
+        #expect(await waitUntil { s1.closed != nil })
+        withExtendedLifetime((c1, c2)) {}
+    }
+
+    @Test func routesDescribeDirectAndRelayedConnections() async throws {
+        let id = NoiseKeyPair.generate(), pk = NoiseKeyPair.generate().publicKey
+        let direct = MatrixClient.Options(route: .direct(host: "mini.local", port: 7341, tls: true), name: "n", kind: "native", identity: id, pinnedServerKey: pk)
+        #expect(direct.path == "/" && direct.tls && !direct.verifyCertificate && direct.route == .direct(host: "mini.local", port: 7341, tls: true))
+        let room = RelayRoom.name(serverKey: pk)
+        let relayed = MatrixClient.Options(route: .relay(host: "relay.example", port: 443, tls: true, room: room), name: "n", kind: "native", identity: id, pinnedServerKey: pk)
+        #expect(relayed.path == "/v1/client/\(room)" && relayed.verifyCertificate && relayed.route.isRelay)
+        // A pairing link for a relay is the same route.
+        let link = try #require(MatrixClient.Options(link: "matrix://relay.example:443/v1/client/\(room)?pk=\(pk.hex)&token=t&tls=1", name: "n", kind: "native", identity: id))
+        #expect(link.route == relayed.route && link.verifyCertificate && link.pinnedServerKey == pk)
+        // A relay is never trusted to say which server it leads to: without the key, no connection is made.
+        var blind = relayed; blind.pinnedServerKey = nil
+        let c = MatrixClient(options: blind), seen = Seen()
+        c.onClose = { seen.close($0) }
+        c.connect()
+        #expect(await waitUntil { seen.closed != nil })
+        #expect(seen.closed?.contains("needs the server's key") == true)
     }
 
     @Test func clientRejectsServerWithWrongKey() async throws {

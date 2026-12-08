@@ -48,6 +48,11 @@ matrix-server --unpair <start of the key, or the client's name>
 kill -HUP <pid>          # a running server re-reads the list and disconnects the unpaired client
 ```
 
+The state directory is kept to its owner (mode 0700; the key, `clients.json`, `status.json` and a
+`--log` file 0600): the key is the server's identity, the list says who may control this machine,
+and the log carries pairing links. To let a paired client watch without controlling, add
+`"access": "view"` to its entry in `clients.json` and send the server `SIGHUP`.
+
 ### Sharing a Mac's own screen
 
 A Mac can also serve itself, without a capture card or HID bridge: a target with
@@ -155,7 +160,8 @@ pairing link.
 To reach a server that cannot accept inbound connections, run a relay (see [relay/README.md](../relay/README.md))
 and start the server with `--relay wss://… [--relay-secret …]`, or the `relay` block in the
 configuration file: `"relay": { "url": "wss://…", "secret": "…" }`. The server prints additional
-`relay pair:` and `relay web:` links. The relay only forwards ciphertext.
+`relay pair:` and `relay web:` links. The relay only forwards ciphertext. The secret is only sent
+to a `wss://` relay (or one on this machine); over plain `ws://` the server leaves it out and says so in its log.
 
 ### Keyboard layouts
 

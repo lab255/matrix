@@ -175,7 +175,12 @@ final class ServerPicker: NSObject {
         for (i, s) in fresh {
             let b = NSButton(title: s.name, target: self, action: #selector(pick(_:)))
             b.bezelStyle = .rounded; b.tag = i
-            let row = NSStackView(views: [b, note("pair once with a code · \(s.host)")]); row.orientation = .horizontal
+            // Anyone on the network can advertise any name. One that copies a Mac paired above, under
+            // another key, is either that Mac reinstalled or something posing as it: say so before a code is typed.
+            let copied = saved.contains { ($0.name ?? "").compare(s.name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+            let detail = note(copied ? "not the “\(s.name)” you paired with (different key), unless it was reinstalled · \(s.host)" : "pair once with a code · \(s.host)")
+            if copied { detail.textColor = .systemOrange }
+            let row = NSStackView(views: [b, detail]); row.orientation = .horizontal
             list.addArrangedSubview(row)
         }
     }

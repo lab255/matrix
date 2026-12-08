@@ -55,6 +55,9 @@ public struct Reassembler {
 
     /// Limits for the receiving side of a server: clients only send small control and input messages.
     public static let serverLimits: [Channel: Int] = [.control: 1 << 20, .input: 64, .video: 0, .clipboard: 0, .audio: 0]
+    /// The same before a client has been admitted: all it has to say is `hello` and a pairing code,
+    /// so a stranger cannot make the server buffer or parse more than this.
+    public static let unadmittedLimits: [Channel: Int] = [.control: 4096, .input: 64, .video: 0, .clipboard: 0, .audio: 0]
 
     /// Feed one decrypted record. Returns a complete message when the record carries `fin`.
     public mutating func feed(_ record: Data) throws -> (channel: Channel, message: Data)? {

@@ -46,6 +46,14 @@ import MatrixHID
         #expect(second.client(forKey: key)?.name == "laptop" && second.client(forKey: key)?.tenant == "lab")
         let mode = try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("identity.key").path)[.posixPermissions] as? Int
         #expect(mode == 0o600)                                  // the identity key is private to the user
+        // So is the list of who may control this machine, and the directory, even one that was left open.
+        func perms(_ url: URL) throws -> Int? { try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int }
+        #expect(try perms(dir.appendingPathComponent("clients.json")) == 0o600 && perms(dir) == 0o700)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dir.appendingPathComponent("clients.json").path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dir.appendingPathComponent("identity.key").path)
+        _ = try ServerStore(directory: dir)
+        #expect(try perms(dir) == 0o700 && perms(dir.appendingPathComponent("clients.json")) == 0o600 && perms(dir.appendingPathComponent("identity.key")) == 0o600)
         try second.unpair(key: key.map { String(format: "%02x", $0) }.joined())
         #expect(try ServerStore(directory: dir).allClients.isEmpty)
         // A pairing that cannot be saved is not kept in memory either.
@@ -53,5 +61,17 @@ import MatrixHID
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
         #expect(throws: (any Error).self) { try second.pair(key: key, name: "x", tenant: "default") }
         #expect(second.client(forKey: key) == nil)
+    }
+
+    @Test func viewOnlyClientsMayNotControl() throws {
+        let target = TargetConfig(id: "a", name: "a", source: SourceConfig(kind: "test"))
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        // Records written before `access` existed have none, and keep the control that pairing gave them.
+        let old = try dec.decode(ClientRecord.self, from: Data(#"{"key":"00","name":"n","tenant":"default","pairedAt":"2026-01-01T00:00:00Z"}"#.utf8))
+        #expect(old.access == nil && Authorizer.can(old, .view, target) && Authorizer.can(old, .control, target))
+        var viewer = old; viewer.access = .view
+        #expect(Authorizer.can(viewer, .view, target) && !Authorizer.can(viewer, .control, target))
+        var other = old; other.tenant = "lab"
+        #expect(!Authorizer.can(other, .view, target) && !Authorizer.can(other, .control, target))
     }
 }

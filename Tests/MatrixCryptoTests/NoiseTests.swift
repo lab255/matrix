@@ -86,4 +86,33 @@ private struct Vector: Decodable {
         #expect(try send.encrypt(Data(count: Record.maxPlaintext)).count == 65535)
         #expect(throws: NoiseError.messageTooLarge) { try send.encrypt(Data(count: Record.maxPlaintext + 1)) }
     }
+
+    /// A peer that sends a low-order point as its key would otherwise make the shared secret a known constant.
+    @Test func refusesAKeyThatGivesAnAllZeroSharedSecret() throws {
+        let r = NoiseHandshake(initiator: false, staticKey: .generate(), prologue: Data())
+        _ = try r.readMessage(Data(count: 32))                  // "e" is the all-zero point
+        #expect(throws: (any Error).self) { try r.writeMessage() }
+    }
+
+    @Test func privateFilesAreNeverReadableByOthers() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("matrix-private-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        func mode(_ url: URL) throws -> Int? { try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int }
+        try PrivateFile.prepare(directory: dir)
+        #expect(try mode(dir) == 0o700)                         // an existing directory is closed off too
+        let file = dir.appendingPathComponent("secret")
+        try Data("old".utf8).write(to: file)                    // as an older version left it: 0644
+        try PrivateFile.write(Data("new".utf8), to: file)
+        #expect(try mode(file) == 0o600)
+        #expect(try Data(contentsOf: file) == Data("new".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["secret"])       // no temporary file left behind
+        #expect(throws: (any Error).self) { try PrivateFile.write(Data(), to: dir.appendingPathComponent("missing/secret")) }
+    }
+
+    @Test func relayRoomIsDerivedFromTheServerKey() {
+        let room = RelayRoom.name(serverKey: Data(count: 32))
+        #expect(room == "66687aadf862bd776c8fc18b8e9f8e20")    // first 16 bytes of SHA-256 of 32 zero bytes
+        #expect(room != RelayRoom.name(serverKey: Data(repeating: 1, count: 32)))
+    }
 }

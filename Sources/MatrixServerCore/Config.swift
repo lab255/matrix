@@ -121,19 +121,44 @@ public struct ServerConfig: Codable, Equatable, Sendable {
 }
 
 public struct ClientRecord: Codable, Equatable, Sendable {
+    public enum Access: String, Codable, Sendable { case view, control }
     /// Static public key, hex.
     public var key: String
     public var name: String
     public var tenant: String
     public var pairedAt: Date
+    /// What the client may do with the targets of its tenant. Absent means `control`, which is what
+    /// pairing grants; `"access": "view"` in clients.json makes a client watch only.
+    public var access: Access?
+    public init(key: String, name: String, tenant: String, pairedAt: Date, access: Access? = nil) {
+        self.key = key; self.name = name; self.tenant = tenant; self.pairedAt = pairedAt; self.access = access
+    }
 }
 
 /// Every access decision goes through here, so multi-tenant rules have one home.
 public enum Authorizer {
     public enum Action { case view, control }
     public static func can(_ client: ClientRecord, _ action: Action, _ target: TargetConfig) -> Bool {
-        client.tenant == target.tenant
+        client.tenant == target.tenant && (action == .view || client.access != .view)
     }
+}
+
+/// Decides who a client is from what it proved in the handshake (its static key) and what it said
+/// in `hello`. The server asks each of its authenticators in turn; a client none of them knows may
+/// still enrol by pairing (a token or a code), which adds its key to the paired list.
+/// Today the only authenticator is that list. An account service adds another, which accepts a
+/// device certificate carried in `hello` and signed for the account, without touching sessions.
+public protocol ClientAuthenticator {
+    /// The client's record if this source vouches for it, nil if it does not know the client.
+    /// Asked at `hello`, and again when trust is reloaded, to drop sessions that have lost it.
+    func authenticate(key: Data, hello: Hello) -> ClientRecord?
+}
+
+/// Clients paired with this server: the keys in clients.json.
+public struct PairedKeys: ClientAuthenticator {
+    public let store: ServerStore
+    public init(store: ServerStore) { self.store = store }
+    public func authenticate(key: Data, hello: Hello) -> ClientRecord? { store.client(forKey: key) }
 }
 
 /// Persistent server state: the identity key and the list of paired clients.
@@ -145,16 +170,18 @@ public final class ServerStore {
 
     public init(directory: URL) throws {
         self.directory = directory
-        let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // The key is the server's identity and the client list says who may control this machine:
+        // neither is anyone else's to read, and the list must not be anyone else's to write.
+        try PrivateFile.prepare(directory: directory)
         let keyURL = directory.appendingPathComponent("identity.key")
         if let raw = try? Data(contentsOf: keyURL), raw.count == 32 {
             identity = try NoiseKeyPair(privateKey: raw)
+            PrivateFile.tighten(keyURL)
         } else {
             identity = NoiseKeyPair.generate()
-            try identity.privateKey.write(to: keyURL, options: .atomic)
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+            try PrivateFile.write(identity.privateKey, to: keyURL)
         }
+        PrivateFile.tighten(clientsURL)
         reload()
     }
 
@@ -180,7 +207,7 @@ public final class ServerStore {
         all[record.key] = record
         // Save first: a pairing that exists only in memory would vanish on restart.
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(all.values.sorted { $0.pairedAt < $1.pairedAt }).write(to: clientsURL, options: .atomic)
+        try PrivateFile.write(try enc.encode(all.values.sorted { $0.pairedAt < $1.pairedAt }), to: clientsURL)
         lock.lock(); clients[record.key] = record; lock.unlock()
         return record
     }
@@ -188,6 +215,6 @@ public final class ServerStore {
     public func unpair(key: String) throws {
         lock.lock(); clients[key] = nil; let all = Array(clients.values); lock.unlock()
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(all).write(to: clientsURL, options: .atomic)
+        try PrivateFile.write(try enc.encode(all), to: clientsURL)
     }
 }

@@ -65,6 +65,14 @@ public final class PeerLink {
 
     public var remoteEndpoint: String { "\(conn.endpoint)" }
 
+    /// Largest handshake message accepted. The three XX messages are 32, 96 and 64 bytes with the
+    /// empty payloads this protocol uses; the rest is room for a payload in a later version.
+    public static let maxHandshakeMessage = 4096
+
+    /// Change the per-channel sizes this side accepts (see `Reassembler.limits`). A server holds a
+    /// peer to `Reassembler.unadmittedLimits` until it has been admitted.
+    public func setReceiveLimits(_ limits: [Channel: Int]) { reassembler.limits = limits }
+
     public func start() {
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -159,6 +167,7 @@ public final class PeerLink {
     private func handle(_ data: Data) {
         if let first = onFirstMessage { onFirstMessage = nil; first() }
         if let hs = handshake {
+            guard data.count <= PeerLink.maxHandshakeMessage else { close("handshake failed: message too large"); return }
             do { _ = try hs.readMessage(data) } catch { close("handshake failed: \(error)"); return }
             // Check the pinned key as soon as the server's static key is known, before sending anything
             // more: the third handshake message carries this side's own static key.

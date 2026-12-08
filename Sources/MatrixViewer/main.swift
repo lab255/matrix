@@ -69,36 +69,46 @@ func rememberServer(_ server: SavedServer) {
     var list = all.filter { $0.serverKey != server.serverKey }
     list.insert(server, at: 0)
     let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted]
-    try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
-    if let data = try? enc.encode(list) { try? data.write(to: serversURL, options: .atomic) }
+    try? PrivateFile.prepare(directory: stateDir)
+    if let data = try? enc.encode(list) { try? PrivateFile.write(data, to: serversURL) }
 }
 
 /// Keys of the servers that were open when Matrix last quit, reopened at the next launch.
 let openURL = stateDir.appendingPathComponent("open.json")
 func loadOpenServers() -> [String] { (try? JSONDecoder().decode([String].self, from: Data(contentsOf: openURL))) ?? [] }
 func saveOpenServers(_ keys: [String]) {
-    try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
-    if let data = try? JSONEncoder().encode(keys) { try? data.write(to: openURL, options: .atomic) }
+    try? PrivateFile.prepare(directory: stateDir)
+    if let data = try? JSONEncoder().encode(keys) { try? PrivateFile.write(data, to: openURL) }
 }
 
 func forgetServer(key: String) {
     let list = loadSavedServers().filter { $0.serverKey != key }
     let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted]
-    if let data = try? enc.encode(list) { try? data.write(to: serversURL, options: .atomic) }
+    if let data = try? enc.encode(list) { try? PrivateFile.write(data, to: serversURL) }
 }
 
 extension SavedServer {
     func options(name: String, identity: NoiseKeyPair, host: String? = nil) -> MatrixClient.Options? {
+        options(name: name, identity: identity, route: route(host: host ?? self.host))
+    }
+
+    func options(name: String, identity: NoiseKeyPair, route: Route) -> MatrixClient.Options? {
         guard let key = Data(hex: serverKey), key.count == 32 else { return nil }
-        var o = MatrixClient.Options(host: host ?? self.host, port: port, name: name, kind: "native", identity: identity, pinnedServerKey: key, tls: tls ?? false,
-                                     path: path ?? "/", verifyCertificate: verifyCertificate ?? false)
+        var o = MatrixClient.Options(route: route, name: name, kind: "native", identity: identity, pinnedServerKey: key)
+        if verifyCertificate == true { o.verifyCertificate = true }
         o.pairRequest = true            // if that Mac has since unpaired this one, it asks for a code instead of refusing
         return o
     }
 
-    /// One attempt per known address: the key is pinned in each, so whichever answers must be this Mac.
+    /// The ways to reach this Mac, in the order to try them. Today the file holds one kind per
+    /// Mac (its addresses, or a relay); relays kept beside the addresses would be listed here too.
+    var routes: [Route] { hosts.map(route(host:)) }
+
+    private func route(host: String) -> Route { Route(host: host, port: port, tls: tls ?? false, path: path ?? "/") }
+
+    /// One attempt per route: the key is pinned in each, so whichever answers must be this Mac.
     func allOptions(name: String, identity: NoiseKeyPair) -> [MatrixClient.Options] {
-        hosts.compactMap { options(name: name, identity: identity, host: $0) }
+        routes.compactMap { options(name: name, identity: identity, route: $0) }
     }
 }
 

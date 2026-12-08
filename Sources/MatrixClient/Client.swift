@@ -4,6 +4,27 @@ import MatrixProtocol
 import MatrixCrypto
 import MatrixTransport
 
+/// A way to reach a server. One server may have several (each address it was seen at, a relay);
+/// its pinned key is the same over all of them, so whichever answers is that server or fails the handshake.
+public enum Route: Equatable, Sendable {
+    /// Straight to the server's own listener. Its TLS certificate, if any, is not checked: the Noise key is.
+    case direct(host: String, port: UInt16, tls: Bool)
+    /// Through a relay, which joins this client to a connection the server parked in `room`
+    /// (`RelayRoom.name`). A relay is a public server that is not trusted with anything: its
+    /// certificate is checked, and a connection through one is only made with the server's key pinned.
+    case relay(host: String, port: UInt16, tls: Bool, room: String)
+
+    public var host: String { switch self { case .direct(let h, _, _), .relay(let h, _, _, _): return h } }
+    public var isRelay: Bool { if case .relay = self { return true }; return false }
+    static let relayPrefix = "/v1/client/"
+
+    /// From the parts a pairing link or a saved server holds: a path under `/v1/client/` means a relay.
+    public init(host: String, port: UInt16, tls: Bool, path: String) {
+        self = path.hasPrefix(Route.relayPrefix) ? .relay(host: host, port: port, tls: tls, room: String(path.dropFirst(Route.relayPrefix.count)))
+                                                 : .direct(host: host, port: port, tls: tls)
+    }
+}
+
 /// Client side of a Matrix session, shared by the native viewer, the probe and tests.
 /// Callbacks run on `queue`.
 public final class MatrixClient {
@@ -32,12 +53,25 @@ public final class MatrixClient {
             self.path = path.isEmpty ? "/" : path; self.verifyCertificate = verifyCertificate
         }
 
+        public init(route: Route, name: String, kind: String, identity: NoiseKeyPair, pinnedServerKey: Data? = nil, pairToken: String? = nil) {
+            switch route {
+            case .direct(let host, let port, let tls):
+                self.init(host: host, port: port, name: name, kind: kind, identity: identity, pinnedServerKey: pinnedServerKey, pairToken: pairToken, tls: tls)
+            case .relay(let host, let port, let tls, let room):
+                self.init(host: host, port: port, name: name, kind: kind, identity: identity, pinnedServerKey: pinnedServerKey, pairToken: pairToken, tls: tls,
+                          path: Route.relayPrefix + room, verifyCertificate: true)
+            }
+        }
+
+        /// How these options reach the server.
+        public var route: Route { Route(host: host, port: port, tls: tls, path: path) }
+
         /// Parse a pairing link: `matrix://host:port?pk=<key>&token=<token>[&tls=1]`.
         public init?(link: String, name: String, kind: String, identity: NoiseKeyPair) {
             guard let c = URLComponents(string: link), let host = c.host, let port = c.port, UInt16(exactly: port) != nil else { return nil }
             let q = Dictionary((c.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { a, _ in a })
             guard let pk = q["pk"].flatMap({ Data(hex: $0) }), pk.count == 32 else { return nil }
-            let relayed = c.path.hasPrefix("/v1/client/")
+            let relayed = c.path.hasPrefix(Route.relayPrefix)
             self.init(host: host, port: UInt16(port), name: name, kind: kind, identity: identity, pinnedServerKey: pk, pairToken: q["token"],
                       tls: q["tls"] == "1", path: c.path, verifyCertificate: relayed)
         }
@@ -70,7 +104,9 @@ public final class MatrixClient {
         queue.async { [self] in
             let host = options.host.contains(":") ? "[\(options.host)]" : options.host
             guard let url = URL(string: "\(options.tls ? "wss" : "ws")://\(host):\(options.port)\(options.path)") else { onClose?("bad address"); return }
-            let tls = !options.tls ? nil : options.verifyCertificate ? NWProtocolTLS.Options() : TransportTLS.clientOptionsTrustingNoise()
+            // A relay could answer as any server it liked: never learn a server's key through one.
+            guard options.path == "/" || options.pinnedServerKey != nil else { onClose?("a relayed connection needs the server's key"); return }
+            let tls = !options.tls ? nil : options.verifyCertificate || options.route.isRelay ? NWProtocolTLS.Options() : TransportTLS.clientOptionsTrustingNoise()
             let params = Transport.parameters(tls: tls)
             let link = PeerLink(connection: NWConnection(to: .url(url), using: params), role: .initiator, staticKey: options.identity, queue: queue)
             if let pinned = options.pinnedServerKey { link.verifyRemoteStatic = { $0 == pinned } }
@@ -132,11 +168,11 @@ public final class MatrixClient {
 public enum ClientIdentity {
     public static func load(path: String) throws -> NoiseKeyPair {
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-        if let raw = try? Data(contentsOf: url), raw.count == 32 { return try NoiseKeyPair(privateKey: raw) }
+        if let raw = try? Data(contentsOf: url), raw.count == 32 { PrivateFile.tighten(url); return try NoiseKeyPair(privateKey: raw) }
         let key = NoiseKeyPair.generate()
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try key.privateKey.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        // Not `PrivateFile.prepare`: the key may be kept in a directory that is not ours to close off.
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try PrivateFile.write(key.privateKey, to: url)
         return key
     }
 }
