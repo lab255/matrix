@@ -37,6 +37,8 @@ struct SavedServer: Codable, Equatable {
     /// Other addresses this server was reached at (its .local name at home, a VPN address away),
     /// tried in turn after `host`.
     var otherHosts: [String]?
+    /// Starred: listed under Favourites on Home and in the sidebar.
+    var favorite: Bool?
 
     var hosts: [String] { [host] + (otherHosts ?? []).filter { $0 != host } }
 }
@@ -65,12 +67,22 @@ func rememberServer(_ server: SavedServer) {
         for h in [server.host] + old.hosts + (server.otherHosts ?? []) where seen.insert(h.lowercased()).inserted { hosts.append(h) }
         server.otherHosts = Array(hosts.dropFirst().prefix(4))
         if server.name == nil { server.name = old.name }
+        if server.favorite == nil { server.favorite = old.favorite }
     }
     var list = all.filter { $0.serverKey != server.serverKey }
     list.insert(server, at: 0)
+    saveServers(list)
+}
+
+private func saveServers(_ list: [SavedServer]) {
     let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted]
     try? PrivateFile.prepare(directory: stateDir)
     if let data = try? enc.encode(list) { try? PrivateFile.write(data, to: serversURL) }
+}
+
+/// Star a saved Mac, or take its star away.
+func setFavorite(key: String, _ on: Bool) {
+    saveServers(loadSavedServers().map { var s = $0; if s.serverKey == key { s.favorite = on ? true : nil }; return s })
 }
 
 /// Keys of the servers that were open when Matrix last quit, reopened at the next launch.
@@ -82,9 +94,7 @@ func saveOpenServers(_ keys: [String]) {
 }
 
 func forgetServer(key: String) {
-    let list = loadSavedServers().filter { $0.serverKey != key }
-    let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted]
-    if let data = try? enc.encode(list) { try? PrivateFile.write(data, to: serversURL) }
+    saveServers(loadSavedServers().filter { $0.serverKey != key })
 }
 
 extension SavedServer {
@@ -193,7 +203,7 @@ final class AudioPlayer {
 func isViewerShortcut(_ e: NSEvent) -> Bool {
     guard e.modifierFlags.contains(.command) else { return false }
     let c = e.charactersIgnoringModifiers?.lowercased()
-    return c == "q" || c == "`" || (c == "v" && e.modifierFlags.contains(.shift))
+    return c == "q" || c == "`" || c == "~" || (c == "v" && e.modifierFlags.contains(.shift))
 }
 
 /// Shows the stream and captures input for it.
@@ -300,7 +310,7 @@ final class VideoView: NSView {
     /// Keep Command shortcuts from triggering menu items while the stream has focus.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard window?.firstResponder === self, e.type == .keyDown else { return false }
-        // Command+Shift+V, Command+Q and Command+` (next Mac) stay with the viewer; everything else goes to the target.
+        // Command+Shift+V, Command+Q and Command+` (next/previous Mac) stay with the viewer; everything else goes to the target.
         if isViewerShortcut(e) { return false }
         keyDown(with: e); return true
     }
@@ -369,17 +379,23 @@ final class VideoView: NSView {
     func resetInputState() { buttons = 0; heldModifiers.removeAll(); heldKeys.removeAll() }
 }
 
-/// The app: the windows that are not a connection (server list, Status, Share This Mac), the menu
-/// bar icon, the main menu, and the open connections, one `ViewerSession` per Mac.
+/// The app: the main window (Home and the Macs open in it), any windows of their own for Macs
+/// (see Settings), Status, Share This Mac, the menu bar icon, the main menu, and the open
+/// connections, one `ViewerSession` per Mac.
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    /// Open connections, in the order they were opened.
+    /// Open connections, in the order they were opened (including ones not let in yet).
     private(set) var sessions = [ViewerSession]()
-    /// The connection the server list is speaking for: the last one chosen there that is not in yet
-    /// (its progress, and its pairing code, are shown in the list).
+    /// The connection Home is speaking for: the last one chosen there that is not in yet
+    /// (its progress, and its pairing code, are shown on Home).
     weak var pickerSession: ViewerSession?
-    let picker = ServerPicker()
+    let home = HomeView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+    /// The main window, with Home. Made when first needed: the menu-bar-only process may never show it.
+    private(set) lazy var main: Workspace = { let w = Workspace(app: self, home: home); workspaces.insert(w, at: 0); return w }()
+    /// Every window showing Macs: the main one, and one per Mac opened in a window of its own.
+    private(set) var workspaces = [Workspace]()
     let setup = SetupWizard()
     let status = StatusWindow()
+    let settings = SettingsWindow()
     let tray = TrayController()
     /// Started at login for the menu bar icon only (`--tray`); windows open when asked for.
     let trayMode = args.contains("--tray")
@@ -390,8 +406,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let clientName = Host.current().localizedName ?? "Mac"
     var eventTap: CFMachPort?
 
-    /// The connection whose window is in front, which the menus and the keyboard act on.
-    var keySession: ViewerSession? { sessions.first { $0.window.isKeyWindow } }
+    /// The Mac on show in the key window, which the menus and the keyboard act on.
+    var keySession: ViewerSession? { workspaces.first { $0.window.isKeyWindow }?.selectedSession }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         // One Matrix per user: a second launch (from a terminal, say) hands over to the running one.
@@ -403,9 +419,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             exit(0)
         }
         buildMenu()
-        picker.onChoose = { [weak self] choice in self?.choose(choice) }
-        picker.onShareThisMac = { [weak self] in self?.status.show() }
-        picker.onCode = { [weak self] typed in self?.pickerSession?.submitCode(typed) }
+        home.onChoose = { [weak self] choice in self?.choose(choice) }
+        home.onShareThisMac = { [weak self] in self?.status.show() }
+        home.onCode = { [weak self] typed in self?.pickerSession?.submitCode(typed) }
+        home.onChange = { [weak self] in self?.workspaces.forEach { $0.savedChanged() } }
         status.onShowSetup = { [weak self] in self?.setup.show() }
         status.onConnectElsewhere = { [weak self] in self?.showPicker() }
         tray.onStatus = { [weak self] in self?.bringForward(); self?.status.show() }
@@ -441,16 +458,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard let o = MatrixClient.Options(link: link, name: clientName, kind: "native", identity: identity) else {
                 fatal("The pairing link is not valid.", "Use the complete link printed by matrix-server.")
             }
-            bringForward()
-            picker.show(status: "Connecting to \(o.host)…")
+            showHome(status: "Connecting to \(o.host)…")
             open(o, fallbacks: [], name: o.host)
-        } else if reopenLast() {
-            // The Macs open when Matrix last quit (or the one used last): no code, they are already paired.
-        } else if SharingService.installed {
-            status.show()                                // a Mac that is shared and has never viewed another: its status first
         } else {
-            bringForward()
-            picker.show(status: "Choose a Mac to connect to. The first time, you type in a code that Mac shows.")
+            openMain()
         }
         // This Mac shares its screen but is missing a permission: say so, on top of whatever else is open.
         if !args.contains("--setup") && opt("exit-after") == nil {
@@ -469,28 +480,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return true
     }
 
-    /// The window a launch without arguments shows: the Macs already open, else the last one, this
-    /// Mac's status, or the list.
+    /// What a launch without arguments shows: the main window, with the Macs already open (or, at
+    /// launch, the ones open when Matrix last quit) and otherwise Home. A Mac that shares its screen
+    /// and has never viewed another gets its Status too.
     func openMain() {
         bringForward()
-        let open = sessions.filter(\.isIn)
-        if !open.isEmpty { open.forEach { $0.window.orderFront(nil) }; open.last?.window.makeKey(); return }
-        if reopenLast() {
-        } else if SharingService.installed {
-            status.show()
-        } else {
-            picker.show(status: "Choose a Mac to connect to. The first time, you type in a code that Mac shows.")
+        main.window.makeKeyAndOrderFront(nil)
+        workspaces.filter { $0 !== main }.forEach { $0.window.orderFront(nil) }
+        if !sessions.isEmpty { return }
+        if !reopenLast() {
+            home.setStatus("")
+            if SharingService.installed && home.saved.isEmpty { status.show() }
         }
     }
 
-    /// Open the Macs that were open when Matrix last quit, or else the one used last. False if there is none.
+    /// Open the Macs that were open when Matrix last quit (Settings can turn this off). False if there is none.
     func reopenLast() -> Bool {
+        guard ViewerSettings.current.reopenAtLaunch else { return false }
         let saved = loadSavedServers()
-        var chosen = loadOpenServers().compactMap { k in saved.first { $0.serverKey == k } }
-        if chosen.isEmpty, let last = saved.first { chosen = [last] }
+        let chosen = loadOpenServers().compactMap { k in saved.first { $0.serverKey == k } }
         guard !chosen.isEmpty else { return false }
-        bringForward()
-        picker.show()
         chosen.forEach { choose(.saved($0)) }
         return true
     }
@@ -507,29 +516,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func dropToMenuBarIfIdle() {
         guard tray.isInstalled else { return }
-        let open = sessions.contains { $0.window.isVisible } || [picker.window, setup.window, status.window].contains { $0?.isVisible == true }
+        let open = workspaces.contains { $0.window.isVisible } || [setup.window, status.window, settings.window].contains { $0?.isVisible == true }
         if !open { NSApp.setActivationPolicy(.accessory) }
+    }
+
+    // MARK: windows
+
+    /// Home, in the main window, in front; with something to say on it if `status` is given.
+    func showHome(status text: String? = nil) {
+        bringForward()
+        home.reload()
+        if let text { home.setStatus(text) }
+        main.showHome()
+    }
+
+    /// Bring a Mac to the front: its window, and selected in it.
+    func show(_ s: ViewerSession) {
+        guard let w = s.workspace else { return }
+        bringForward()
+        w.window.makeKeyAndOrderFront(nil)
+        w.select(.session(s))
+    }
+
+    /// A window's selection changed (or it became key): the Target menu follows the Mac on show.
+    func selectionChanged(_ w: Workspace) {
+        if w.window.isKeyWindow || keySession == nil { rebuildTargetMenu() }
+    }
+
+    func workspaceClosed(_ w: Workspace) {
+        if w !== main { workspaces.removeAll { $0 === w } }
     }
 
     // MARK: connections
 
-    /// The person picked a server in the list (or pasted a link or address): open it in a window of
-    /// its own, next to any already open. A Mac that is already open is brought to the front instead.
-    func choose(_ choice: ServerPicker.Choice) {
+    /// The person picked a server on Home (or in the sidebar or menu bar, or typed a link or
+    /// address): open it beside any already open. A Mac that is already open is brought to the front instead.
+    func choose(_ choice: HomeView.Choice) {
         var o: MatrixClient.Options
         var next = [MatrixClient.Options]()
         let name: String
         switch choice {
         case .link(let link) where link.contains("://"):
             guard let parsed = MatrixClient.Options(link: link, name: clientName, kind: "native", identity: identity) else {
-                picker.setStatus("That is not a complete Matrix pairing link."); return
+                home.setStatus("That is not a complete Matrix pairing link."); return
             }
             o = parsed; name = o.host
         case .link(let address):
             // Typed by hand, for a server Bonjour cannot see (across a VPN). Its key is learnt in the
             // handshake and pinned once the code shown on that Mac is accepted. Servers usually have TLS
             // for browsers, so that is tried first and plain WebSocket after it.
-            guard let a = parseAddress(address) else { picker.setStatus("Enter a pairing link, or an address such as eliots-mac-mini, 100.76.99.111 or host:7341."); return }
+            guard let a = parseAddress(address) else { home.setStatus("Enter a pairing link, or an address such as eliots-mac-mini, 100.76.99.111 or host:7341."); return }
             o = .init(host: a.host, port: a.port, name: clientName, kind: "native", identity: identity, tls: true)
             o.pairRequest = true
             var plain = o; plain.tls = false
@@ -538,7 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // Paired before: no code. Where it is right now (Bonjour) first, then every address it was reached at.
             var attempts = saved.allOptions(name: clientName, identity: identity)
             guard !attempts.isEmpty else { return }
-            if let live = picker.found(key: saved.serverKey), var here = saved.options(name: clientName, identity: identity, host: live.host) {
+            if let live = home.found(key: saved.serverKey), var here = saved.options(name: clientName, identity: identity, host: live.host) {
                 here.port = live.port; here.tls = live.tls
                 attempts.removeAll { $0.host.lowercased() == live.host.lowercased() && $0.port == live.port }
                 attempts.insert(here, at: 0)
@@ -554,15 +590,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func open(_ o: MatrixClient.Options, fallbacks: [MatrixClient.Options], name: String) {
         if let key = o.pinnedServerKey, let existing = sessions.first(where: { $0.serverKey == key }) {
-            if existing.isIn { existing.showWindow() }
-            else { pickerSession = existing; picker.setStatus("Already connecting to \(existing.displayName)…") }
+            if existing.isIn || existing.workspace != nil { show(existing) }
+            else { pickerSession = existing; home.setStatus("Already connecting to \(existing.displayName)…") }
             return
         }
         let s = ViewerSession(app: self, options: o, fallbacks: fallbacks, name: name)
         sessions.append(s)
         pickerSession = s
-        picker.hideCode()
-        picker.setStatus("Connecting to \(name)…")
+        home.hideCode()
+        home.setStatus("Connecting to \(name)…")
         s.connect()
     }
 
@@ -570,66 +606,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func alreadyOpen(key: Data, except s: ViewerSession) -> Bool {
         guard let other = sessions.first(where: { $0 !== s && $0.serverKey == key }) else { return false }
         remove(s); s.end()
-        if other.isIn { other.showWindow() }
+        if other.workspace != nil { show(other); home.setStatus("") }
         if pickerSession === s { pickerSession = other.isIn ? nil : other }
-        if other.isIn, picker.isVisible { picker.close() }
         return true
     }
 
     private func remove(_ s: ViewerSession) {
         sessions.removeAll { $0 === s }
-        if pickerSession === s { pickerSession = nil; picker.hideCode() }
+        s.workspace?.remove(s)
+        if pickerSession === s { pickerSession = nil; home.hideCode() }
         sessionsChanged()
     }
 
-    func pickerStatus(_ s: ViewerSession, _ text: String) { if pickerSession === s { picker.setStatus(text) } }
-
-    func askForCode(_ s: ViewerSession, server: String) {
-        pickerSession = s
-        bringForward()
-        picker.askForCode(server: server)
-    }
-
-    func pairingEnded(_ s: ViewerSession) { if pickerSession === s { picker.hideCode() } }
-
-    /// In: its window opens, and the list it was chosen from closes.
-    func sessionAdmitted(_ s: ViewerSession) {
-        if pickerSession === s {
-            pickerSession = nil
-            picker.hideCode()
-            if picker.isVisible { picker.close() }
-        }
-        sessionsChanged()
-    }
-
-    /// Refused, or never reached: back to the list, with the reason. The other Macs stay open.
-    func sessionFailed(_ s: ViewerSession, _ text: String) {
-        remove(s); s.end()
-        s.window.orderOut(nil)
-        if opt("link") != nil && sessions.isEmpty && !picker.isVisible {
-            let a = NSAlert(); a.messageText = "Cannot connect"; a.informativeText = text; a.runModal(); NSApp.terminate(nil); return
-        }
-        bringForward()
-        picker.show(status: text)
-    }
-
-    /// Its window closed: the connection is over.
-    func sessionEnded(_ s: ViewerSession) {
+    /// Disconnect from a Mac for good (its tab closed, Disconnect chosen, or its window closed).
+    func close(_ s: ViewerSession) {
+        s.end()
         remove(s)
         rebuildTargetMenu()
     }
 
-    func sessionBecameKey(_ s: ViewerSession) { rebuildTargetMenu() }
+    func pickerStatus(_ s: ViewerSession, _ text: String) { if pickerSession === s { home.setStatus(text) } }
 
-    /// The list marks the Macs that are open; the menu bar icon reads the sessions when its menu opens.
+    func askForCode(_ s: ViewerSession, server: String) {
+        pickerSession = s
+        showHome()
+        home.askForCode(server: server)
+    }
+
+    func pairingEnded(_ s: ViewerSession) { if pickerSession === s { home.hideCode() } }
+
+    /// In: the first time, it gets its place (the main window's sidebar, or a window of its own) and
+    /// comes to the front. After a reconnect it stays where it is.
+    func sessionAdmitted(_ s: ViewerSession) {
+        if pickerSession === s {
+            pickerSession = nil
+            home.hideCode()
+            home.setStatus("")
+        }
+        if s.workspace == nil {
+            let w: Workspace
+            if ViewerSettings.current.layout == .windows {
+                w = Workspace(app: self, home: nil)
+                workspaces.append(w)
+                // Each new Mac a little down and to the right of the window in front, rather than on top of it.
+                if let front = NSApp.keyWindow ?? main.window as NSWindow? {
+                    w.window.setFrame(front.frame, display: false)
+                    w.window.setFrameTopLeftPoint(w.window.cascadeTopLeft(from: NSPoint(x: front.frame.minX, y: front.frame.maxY)))
+                }
+            } else {
+                w = main
+            }
+            w.add(s)
+            bringForward()
+            w.window.makeKeyAndOrderFront(nil)
+            w.focusSelected()
+        }
+        sessionsChanged()
+    }
+
+    /// Refused, or never reached: back to Home, with the reason. The other Macs stay open.
+    func sessionFailed(_ s: ViewerSession, _ text: String) {
+        remove(s); s.end()
+        if opt("link") != nil && sessions.isEmpty && !main.window.isVisible {
+            let a = NSAlert(); a.messageText = "Cannot connect"; a.informativeText = text; a.runModal(); NSApp.terminate(nil); return
+        }
+        showHome(status: text)
+    }
+
+    /// Home marks the Macs that are open; the menu bar icon reads the sessions when its menu opens.
     func sessionsChanged() {
-        picker.connected = Set(sessions.filter(\.isIn).compactMap(\.serverKey))
+        home.connected = Set(sessions.filter(\.isIn).compactMap(\.serverKey))
+        workspaces.forEach { $0.savedChanged() }
         if !quitting && opt("exit-after") == nil { saveOpenServers(sessions.filter(\.isIn).compactMap { $0.serverKey?.hex }) }
     }
 
     @objc func showSetup() { setup.show() }
     @objc func showStatus() { status.show() }
-    @objc func showPicker() { sessionsChanged(); picker.show(status: "") }
+    @objc func showSettings() { settings.show() }
+    /// Connect to a Mac… (⌘K): Home, with the address field ready.
+    @objc func showPicker() { sessionsChanged(); showHome(status: ""); home.focusAddress() }
 
     // MARK: system shortcuts
 
@@ -681,6 +736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggleSystemShortcuts) { item.state = eventTap != nil ? .on : .off }
+        if item.action == #selector(nextSession) || item.action == #selector(previousSession) { return workspaces.contains { !$0.sessions.isEmpty } }
         return true
     }
 
@@ -692,7 +748,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let main = NSMenu()
         let app = NSMenuItem(); main.addItem(app)
         app.submenu = NSMenu()
-        app.submenu!.addItem(withTitle: "Connect to Server…", action: #selector(showPicker), keyEquivalent: "k")
+        app.submenu!.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        app.submenu!.addItem(.separator())
+        app.submenu!.addItem(withTitle: "Connect to a Mac…", action: #selector(showPicker), keyEquivalent: "k")
         app.submenu!.addItem(withTitle: "Status", action: #selector(showStatus), keyEquivalent: "i")
         app.submenu!.addItem(withTitle: "Share This Mac…", action: #selector(showSetup), keyEquivalent: "")
         app.submenu!.addItem(.separator())
@@ -703,7 +761,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         m.addItem(withTitle: "Release Control", action: #selector(ViewerSession.releaseControl), keyEquivalent: "")
         m.addItem(withTitle: "Capture Pointer (Relative Mouse)", action: #selector(ViewerSession.togglePointerCapture), keyEquivalent: "")
         m.addItem(withTitle: "Send System Shortcuts to Target", action: #selector(toggleSystemShortcuts), keyEquivalent: "")
-        m.addItem(withTitle: "Toggle Full Screen", action: #selector(ViewerSession.toggleFullScreen), keyEquivalent: "")
         m.addItem(withTitle: "Play Target Audio", action: #selector(ViewerSession.toggleAudio), keyEquivalent: "")
         m.addItem(.separator())
         let paste = m.addItem(withTitle: "Type Clipboard on Target", action: #selector(ViewerSession.pasteClipboard), keyEquivalent: "v")
@@ -727,14 +784,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         pm.addItem(withTitle: "Press Reset Button…", action: #selector(ViewerSession.powerReset), keyEquivalent: "")
         let targets = NSMenuItem(); main.addItem(targets)
         targetMenu = NSMenu(title: "Target"); targets.submenu = targetMenu
-        // The Window menu lists every open Mac (macOS fills it in), and offers to merge them into tabs.
+        let view = NSMenuItem(); main.addItem(view)
+        let vm = NSMenu(title: "View"); view.submenu = vm
+        let sidebar = vm.addItem(withTitle: "Show Sidebar", action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
+        sidebar.keyEquivalentModifierMask = [.command, .control]
+        let full = vm.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        full.keyEquivalentModifierMask = [.command, .control]
+        // The Window menu: Home and the open Macs by number, and the windows (macOS lists those).
+        // Command shortcuts reach these only while the keyboard is on this Mac (Home, or after the
+        // ⌃⌥⌘ escape); otherwise they go to the target. ⌘` and ⇧⌘` always stay here.
         let window = NSMenuItem(); main.addItem(window)
         let wm = NSMenu(title: "Window"); window.submenu = wm
-        // ⌘W reaches this only when the keyboard is on this Mac (after the escape); otherwise it goes to the target.
-        wm.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        wm.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "")
+        wm.addItem(withTitle: "Close Tab", action: #selector(Workspace.closeTab(_:)), keyEquivalent: "w")
+        let closeWindow = wm.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        closeWindow.keyEquivalentModifierMask = [.command, .shift]
+        wm.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         wm.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        wm.addItem(.separator())
+        wm.addItem(withTitle: "Home", action: #selector(Workspace.showHomeItem(_:)), keyEquivalent: "0")
+        for n in 1...9 {
+            let i = wm.addItem(withTitle: "Mac \(n)", action: #selector(Workspace.selectNumbered(_:)), keyEquivalent: "\(n)")
+            i.tag = n
+        }
         wm.addItem(withTitle: "Next Mac", action: #selector(nextSession), keyEquivalent: "`")
+        let previous = wm.addItem(withTitle: "Previous Mac", action: #selector(previousSession), keyEquivalent: "`")
+        previous.keyEquivalentModifierMask = [.command, .shift]
         wm.addItem(.separator())
         wm.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
         NSApp.windowsMenu = wm
@@ -743,12 +817,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private var targetMenu: NSMenu?
 
-    /// ⌘`: the next open Mac's window, in the order they were opened.
-    @objc func nextSession() {
-        let open = sessions.filter { $0.window.isVisible }
+    /// ⌘` and ⇧⌘`: the next (or previous) open Mac, across every window, in sidebar order.
+    @objc func nextSession() { stepSession(1) }
+    @objc func previousSession() { stepSession(-1) }
+    private func stepSession(_ by: Int) {
+        let open = workspaces.flatMap(\.sessions)
         guard !open.isEmpty else { return }
-        let i = open.firstIndex { $0.window.isKeyWindow }.map { ($0 + 1) % open.count } ?? 0
-        open[i].showWindow()
+        let i = open.firstIndex { $0 === keySession }.map { ($0 + by + open.count) % open.count } ?? (by > 0 ? 0 : open.count - 1)
+        show(open[i])
     }
 
     /// Test hook (`--exit-after`): one line of statistics per open connection, then exit (0 if every one showed video).

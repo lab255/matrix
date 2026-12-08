@@ -183,20 +183,34 @@ contain `shift`, `ctrl`, `alt`, `altgr` and `gui`.
 
 ## Viewer
 
-Open Matrix.app. It connects to the last server, or lists **Your Macs** (the ones it has paired
-with, kept in `~/.matrix/viewer/servers.json`; they connect without a code) and **New on this
-network** (Bonjour, `_matrix._tcp`). Pairing with a new Mac takes a 6-digit code shown on that Mac,
-once: both ends keep the pairing. A saved Mac remembers every address it was reached at (its `.local`
-name, a VPN address), and the viewer tries the one Bonjour sees right now first, then the others.
-Each Mac opens in a window of its own, so several can be open, and controlled, at once: choose
-another one in the list (⌘K) or from the menu bar icon, and it opens next to the others. Choosing a
-Mac that is already open brings its window forward. The keyboard and pointer go to the window in
-front, and so do the Control, Power and Target menus; each window keeps control of its own Mac
-while another is in front. ⌘` (Window > Next Mac) moves to the next one; like ⌘Q and ⇧⌘V it stays with the viewer instead of going to the target. The Window menu lists the open Macs and can merge them into tabs. The
-Macs open when Matrix quits are opened again at the next launch (`~/.matrix/viewer/open.json`).
-The menu bar icon lists the open Macs, to bring one forward or disconnect it, and its Also Connect
-to lists the saved ones. Servers across a VPN do not appear on their own: type their address once.
-A pairing link still works, pasted into that window or given on the
+Open Matrix.app. Its window has a sidebar: **Home**, the Macs open now, and your favourites.
+Home lists **Favourites** (starred), **Recent** (every other Mac this one has paired with; they
+connect without a code, and are kept in `~/.matrix/viewer/servers.json`) and **On This Network**
+(Bonjour, `_matrix._tcp`, not paired yet). Star a Mac to make it a favourite, or take the star
+away; the × on a recent Mac (or Forget This Mac in its context menu) takes it off the list. That
+Mac still knows this one, so connecting to it by address later needs no code: to stop that, unpair
+this Mac in that Mac's Matrix Status. Pairing with a new Mac takes a 6-digit code shown on that Mac,
+once, typed into Home. A saved Mac remembers every address it was reached at (its `.local` name, a
+VPN address), and the viewer tries the one Bonjour sees right now first, then the others.
+
+Several Macs can be open, and controlled, at once. Each one gets a row in the sidebar (its target,
+whether you are in control, and a dot: green in control, grey viewing, orange reconnecting, red no
+signal); click a row to switch to it. Choosing a Mac that is already open switches to it. The
+keyboard and pointer go to the Mac on show, and so do the Control, Power and Target menus and the
+toolbar; each keeps control of its own Mac while another is on show. ⌘` and ⇧⌘` (Window > Next Mac,
+Previous Mac) move between them, and like ⌘Q and ⇧⌘V they stay with the viewer instead of going to
+the target. Other Command shortcuts go to the target while it has the keyboard; on Home, or after
+the ⌃⌥⌘ escape, ⌘0 is Home, ⌘1…⌘9 the open Macs, ⌘W disconnects the Mac on show (⇧⌘W closes the
+window and every Mac in it), ⌃⌘S shows or hides the sidebar and ⌘K goes to the address field.
+
+In full screen the sidebar hides and tabs for Home and the open Macs take its place. **Settings**
+(⌘,, saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
+bottom, or not at all; whether a newly opened Mac goes into the main window's sidebar or a window
+of its own; and whether the Macs open when Matrix quits are opened again at the next launch
+(`~/.matrix/viewer/open.json`). The menu bar icon lists the open Macs, to bring one forward or
+disconnect it, and its Also Connect to lists the saved ones. Servers across a VPN do not appear on
+their own: type their address once on Home.
+A pairing link still works, pasted into Home's address field or given on the
 command line:
 
 ```

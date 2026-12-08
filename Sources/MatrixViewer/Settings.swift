@@ -1,0 +1,132 @@
+import AppKit
+import MatrixCrypto
+
+/// The viewer's preferences, kept beside its other state (`settings.json` in the state directory)
+/// so a test run with its own `--state-dir` starts from the defaults.
+struct ViewerSettings: Codable, Equatable {
+    /// Where a newly opened Mac goes.
+    enum Layout: String, Codable, CaseIterable {
+        /// One window: Home and every open Mac in its sidebar.
+        case sidebar
+        /// A window per Mac (Home keeps a window of its own).
+        case windows
+    }
+    /// Where the switcher between open Macs sits in full screen, where the sidebar is hidden.
+    enum TabBar: String, Codable, CaseIterable { case top, bottom, hidden }
+
+    var layout: Layout = .sidebar
+    var fullScreenTabs: TabBar = .top
+    /// Reopen the Macs that were open when Matrix quit.
+    var reopenAtLaunch = true
+
+    init() {}
+    init(from decoder: Decoder) throws {
+        // Every field optional on disk: a file from an older version (or edited by hand) keeps working.
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        layout = (try? c.decodeIfPresent(Layout.self, forKey: .layout)) ?? .sidebar
+        fullScreenTabs = (try? c.decodeIfPresent(TabBar.self, forKey: .fullScreenTabs)) ?? .top
+        reopenAtLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .reopenAtLaunch)) ?? true
+    }
+
+    static let changed = Notification.Name("ViewerSettingsChanged")
+    private static let url = stateDir.appendingPathComponent("settings.json")
+
+    /// The settings in force. Setting it saves them and tells the windows.
+    static var current: ViewerSettings = load() {
+        didSet {
+            guard current != oldValue else { return }
+            let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try? PrivateFile.prepare(directory: stateDir)
+            if let data = try? enc.encode(current) { try? PrivateFile.write(data, to: url) }
+            NotificationCenter.default.post(name: changed, object: nil)
+        }
+    }
+
+    private static func load() -> ViewerSettings {
+        (try? JSONDecoder().decode(ViewerSettings.self, from: Data(contentsOf: url))) ?? ViewerSettings()
+    }
+}
+
+/// Matrix > Settings… (⌘,).
+final class SettingsWindow: NSObject {
+    private(set) lazy var window: NSWindow = build()
+    private var layoutButtons = [NSButton]()
+    private let tabsPopup = NSPopUpButton()
+    private let reopen = NSButton(checkboxWithTitle: "Reopen the Macs that were open when Matrix quit", target: nil, action: nil)
+
+    func show() {
+        refresh()
+        if !window.isVisible { window.center() }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func build() -> NSWindow {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 260), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "Settings"
+        w.isReleasedWhenClosed = false
+
+        let sidebar = NSButton(radioButtonWithTitle: "In one window, listed in its sidebar", target: self, action: #selector(layoutChanged(_:)))
+        let windows = NSButton(radioButtonWithTitle: "Each in a window of its own", target: self, action: #selector(layoutChanged(_:)))
+        sidebar.tag = 0; windows.tag = 1
+        layoutButtons = [sidebar, windows]
+        let layoutHint = hint("Either way, ⌘` moves to the next open Mac.")
+        let layoutColumn = NSStackView(views: [sidebar, windows, layoutHint])
+        layoutColumn.orientation = .vertical; layoutColumn.alignment = .leading; layoutColumn.spacing = 6
+
+        tabsPopup.removeAllItems()
+        tabsPopup.addItems(withTitles: ["Tabs along the top", "Tabs along the bottom", "No tabs"])
+        tabsPopup.target = self; tabsPopup.action = #selector(tabsChanged)
+        let tabsHint = hint("The sidebar hides in full screen; these tabs switch between Home and the open Macs.")
+        let tabsColumn = NSStackView(views: [tabsPopup, tabsHint])
+        tabsColumn.orientation = .vertical; tabsColumn.alignment = .leading; tabsColumn.spacing = 6
+
+        reopen.target = self; reopen.action = #selector(reopenChanged)
+
+        let grid = NSGridView(views: [
+            [label("Open Macs:"), layoutColumn],
+            [label("In full screen:"), tabsColumn],
+            [label("At launch:"), reopen],
+        ])
+        grid.rowSpacing = 18; grid.columnSpacing = 12
+        grid.column(at: 0).xPlacement = .trailing
+        grid.rowAlignment = .firstBaseline
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
+            grid.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+            grid.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -24),
+            grid.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -24),
+            layoutHint.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
+            tabsHint.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
+        ])
+        w.contentView = content
+        return w
+    }
+
+    private func label(_ text: String) -> NSTextField { NSTextField(labelWithString: text) }
+    private func hint(_ text: String) -> NSTextField {
+        let l = NSTextField(wrappingLabelWithString: text)
+        l.font = .systemFont(ofSize: NSFont.smallSystemFontSize); l.textColor = .secondaryLabelColor
+        return l
+    }
+
+    private func refresh() {
+        _ = window
+        let s = ViewerSettings.current
+        for b in layoutButtons { b.state = (b.tag == 0) == (s.layout == .sidebar) ? .on : .off }
+        tabsPopup.selectItem(at: ViewerSettings.TabBar.allCases.firstIndex(of: s.fullScreenTabs) ?? 0)
+        reopen.state = s.reopenAtLaunch ? .on : .off
+    }
+
+    @objc private func layoutChanged(_ sender: NSButton) {
+        ViewerSettings.current.layout = sender.tag == 0 ? .sidebar : .windows
+        refresh()
+    }
+    @objc private func tabsChanged() {
+        ViewerSettings.current.fullScreenTabs = ViewerSettings.TabBar.allCases[max(0, tabsPopup.indexOfSelectedItem)]
+    }
+    @objc private func reopenChanged() { ViewerSettings.current.reopenAtLaunch = reopen.state == .on }
+}

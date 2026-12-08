@@ -8,15 +8,21 @@ import MatrixMedia
 import MatrixTransport
 import MatrixHID
 
-/// One connection to one Matrix server, with its own window: the picture, control of its targets,
-/// sound, typing and power buttons. The viewer keeps as many as the person opens, one per server,
-/// and each can hold control of its server at the same time; the keyboard goes to the window in front.
+/// One connection to one Matrix server: the picture, control of its targets, sound, typing and
+/// power buttons. The viewer keeps as many as the person opens, one per server, each shown in a
+/// `Workspace` window (all in one, listed in its sidebar, or a window each), and each can hold
+/// control of its server at the same time; the keyboard goes to the one on show in the key window.
 ///
-/// Menu commands reach the session whose window is in front through the responder chain (the
-/// window's delegate), so the menu bar always acts on the machine being looked at.
-final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
+/// Menu commands reach the session on show through its window (see `WorkspaceWindow`), so the
+/// menu bar always acts on the machine being looked at.
+final class ViewerSession: NSObject, NSMenuItemValidation {
     unowned let app: AppDelegate
-    let window: NSWindow
+    /// The window it is shown in; nil until the server has let it in.
+    weak var workspace: Workspace?
+    var window: NSWindow? { view.window }
+    /// What the window's title and subtitle say while this Mac is on show.
+    private(set) var title = "" { didSet { if title != oldValue { workspace?.sessionChanged(self) } } }
+    private(set) var subtitle = "" { didSet { if subtitle != oldValue { workspace?.sessionChanged(self) } } }
     let view = VideoView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720))
     var client: MatrixClient?
     var builder: SampleBufferBuilder?
@@ -69,43 +75,32 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
 
     init(app: AppDelegate, options: MatrixClient.Options, fallbacks: [MatrixClient.Options], name: String) {
         self.app = app; self.options = options; self.fallbacks = fallbacks; self.displayName = name
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         super.init()
-        window.title = name
-        window.contentView = view
-        window.delegate = self
-        window.contentAspectRatio = NSSize(width: 16, height: 9)
-        window.collectionBehavior.insert(.fullScreenPrimary)
-        window.acceptsMouseMovedEvents = true
-        window.isReleasedWhenClosed = false
-        window.tabbingIdentifier = "matrix.viewer"
-        window.makeFirstResponder(view)
+        title = name
         wireInput()
     }
 
     // MARK: window
 
-    func showWindow() {
-        if !window.isVisible {
-            // Each new Mac a little down and to the right of the last one, rather than on top of it.
-            if let last = app.sessions.last(where: { $0 !== self && $0.window.isVisible })?.window {
-                window.setFrame(last.frame, display: false)
-                window.setFrameTopLeftPoint(window.cascadeTopLeft(from: NSPoint(x: last.frame.minX, y: last.frame.maxY)))
-            } else {
-                window.center()
-            }
-        }
-        app.bringForward()
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(view)
-    }
+    /// Bring this Mac to the front: its window, and selected in it.
+    func showWindow() { app.show(self) }
 
-    func windowWillClose(_ notification: Notification) {
-        end()
-        app.sessionEnded(self)
+    /// Another Mac (or Home) is being put on show, or the window stopped being key: nothing may stay
+    /// held down on this one, and a captured pointer is let go.
+    func leaveFront() { setPointerCapture(false); releaseEverything() }
+
+    /// The sidebar's second line for this Mac, and the colour of its dot.
+    var sidebarStatus: String {
+        let what = target.map { knownTargets.count > 1 ? "\($0.name) · " : "" } ?? ""
+        if !isIn { return "Reconnecting…" }
+        if noSignal { return what + "No signal" }
+        return what + (haveControl ? "In control" : "Viewing")
     }
-    func windowDidResignKey(_ notification: Notification) { setPointerCapture(false); releaseEverything() }
-    func windowDidBecomeKey(_ notification: Notification) { app.sessionBecameKey(self) }
+    var sidebarDot: NSColor {
+        if !isIn { return .systemOrange }
+        if noSignal { return .systemRed }
+        return haveControl ? .systemGreen : .systemGray
+    }
 
     /// Leave the server for good (the window is closing, or the session is being replaced).
     func end() {
@@ -176,7 +171,6 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
     func welcomed(_ w: Welcome) {
         serverName = w.server; displayName = w.server
         app.sessionAdmitted(self)
-        showWindow()
         view.setOverlay("Waiting for picture…")
         // After a reconnect, stay on the target that was being worked on.
         let wanted = target?.id ?? opt("target")
@@ -187,7 +181,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
             app.sessionFailed(self, "\(w.server.prefix(80)) offers nothing to show."); return
         }
         knownTargets = w.targets
-        if window.isKeyWindow { app.rebuildTargetMenu() }
+        if app.keySession === self { app.rebuildTargetMenu() }
         select(t)
         if wantedAudio && t.audio { setAudio(true, byUser: false) }
     }
@@ -251,14 +245,15 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
             app.sessionFailed(self, text)
             return
         }
-        if !wasIn && !window.isVisible {
+        workspace?.sessionChanged(self)
+        if !wasIn && workspace == nil {
             // Never got in (unreachable, or dropped while pairing): say so in the list rather than retrying unseen.
             app.sessionFailed(self, "Cannot reach \(place) (\(reason)). Check that Matrix is running there, or try its address.")
             return
         }
         // It was working: keep trying, and say so over the picture.
         view.setOverlay("Reconnecting…")
-        window.subtitle = "Reconnecting…"
+        subtitle = "Reconnecting…"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if !self.ended, self.client != nil { self.connect() } }
     }
 
@@ -289,7 +284,6 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
             view.display.sampleBufferRenderer.flush()
             DispatchQueue.main.async {
                 self.view.videoSize = CGSize(width: s.width, height: s.height)
-                self.window.contentAspectRatio = NSSize(width: s.width, height: s.height)
             }
         case .audio(let a):
             audioStream = a.stream
@@ -323,7 +317,8 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
             if t.tid == target?.tid {
                 target = t
                 noSignal = t.video == nil
-                if noSignal { window.subtitle = "No signal" }
+                if noSignal { subtitle = "No signal" }
+                workspace?.sessionChanged(self)
             }
         case .pasteResult(let r):
             pasteResult(r)
@@ -337,13 +332,14 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
                 finalRefusal = e.code; refusalMessage = e.message   // the server hangs up next; `disconnected` explains
             case "no_audio":
                 setAudio(false)                         // it will not start: do not leave the menu saying it is on
-                window.subtitle = e.message
+                subtitle = e.message
             case "no_signal":
                 // No picture yet (no signal, or the server is still waiting for camera access): keep asking,
                 // for as long as this is still the target on show and it has produced nothing.
                 guard let asked = target else { break }
                 noSignal = true; noSignalText = e.message
-                window.subtitle = e.message
+                subtitle = e.message
+                workspace?.sessionChanged(self)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                     guard let self, let t = self.target, t.tid == asked.tid, self.noSignal else { return }
                     self.client?.send(.subscribe(Subscribe(tid: t.tid, codecs: [.hevc422, .hevc, .h264])))
@@ -352,7 +348,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
                 // Everything else is the answer to something the person just did, so say it where they will see it.
                 pendingPaste = nil
                 let a = NSAlert(); a.messageText = "\(displayName) could not do that"; a.informativeText = e.message
-                a.beginSheetModal(for: window)          // a sheet, not a modal loop: the picture keeps running behind it
+                sheet(a)          // a sheet, not a modal loop: the picture keeps running behind it
             }
         default: break
         }
@@ -399,7 +395,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
         view.onWheel = { [weak self] dy, dx in self?.send(.wheel(dy: dy, dx: dx)) }
         view.onRelative = { [weak self] dx, dy in self?.send(.mouseRel(dx: dx, dy: dy)) }
         view.onEscape = { [weak self] in self?.escape() }
-        view.onFocusLost = { [weak self] in self?.releaseEverything(); self?.updateTitle() }
+        view.onFocusLost = { [weak self] in self?.setPointerCapture(false); self?.releaseEverything(); self?.updateTitle() }
         view.onFocusGained = { [weak self] in self?.updateTitle() }
         view.onClick = { [weak self] in
             guard let self, let t = self.target, !self.haveControl else { return }
@@ -413,7 +409,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
     func escape() {
         setPointerCapture(false)
         releaseEverything()
-        window.makeFirstResponder(nil)
+        window?.makeFirstResponder(nil)
         updateTitle()
     }
 
@@ -426,7 +422,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
     }
 
     /// The view has the keyboard: keys go to this session's target.
-    var hasKeyboard: Bool { window.isKeyWindow && window.firstResponder === view }
+    var hasKeyboard: Bool { window?.isKeyWindow == true && view.hasFocus }
 
     // MARK: pointer capture
 
@@ -435,7 +431,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
         if !on { wantsCapture = false }
         guard on != pointerCaptured else { return }
         pointerCaptured = on; view.relativeMode = on
-        if on, let screen = window.screen ?? NSScreen.main {
+        if on, let window, let screen = window.screen ?? NSScreen.main {
             // Park the pointer in the middle of the picture first: it stays where it is once dissociated,
             // and movement is only reported while it is over the view.
             let r = view.videoRect
@@ -467,7 +463,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
             guard audio == nil else { return }
             guard t.audio else {
                 let a = NSAlert(); a.messageText = "This target has no audio"; a.informativeText = "Add an \"audio\" entry for it in the server's configuration."
-                a.beginSheetModal(for: window)
+                sheet(a)
                 wantedAudio = false
                 return
             }
@@ -501,15 +497,21 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
         // Sound was asked for on the target being left; the new one starts quiet.
         if let tid = sender.representedObject as? Int, let t = knownTargets.first(where: { $0.tid == tid }) { wantedAudio = false; select(t) }
     }
-    @objc func toggleFullScreen() { window.toggleFullScreen(nil) }
-    @objc func disconnect() { window.performClose(nil) }
+    @objc func toggleFullScreen() { window?.toggleFullScreen(nil) }
+    @objc func disconnect() { app.close(self) }
+
+    /// An alert as a sheet on this Mac's window (the picture keeps running behind it), or on its own
+    /// while there is no window yet.
+    func sheet(_ a: NSAlert, then done: ((NSApplication.ModalResponse) -> Void)? = nil) {
+        if let window { a.beginSheetModal(for: window) { done?($0) } } else { done?(a.runModal()) }
+    }
 
     func power(_ action: String, confirm: String?) {
         guard let t = target else { return }
         guard t.power else {
             let a = NSAlert(); a.messageText = "This target's power buttons are not connected"
             a.informativeText = "Wire the HID bridge's power and reset lines to the target's front-panel header and set \"power\": true for it in the server's configuration."
-            a.beginSheetModal(for: window); return
+            sheet(a); return
         }
         let go = { [weak self] in
             guard let self else { return }
@@ -520,7 +522,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
         let a = NSAlert(); a.alertStyle = .warning
         a.messageText = confirm; a.informativeText = "\(t.name) will lose whatever it has not saved."
         a.addButton(withTitle: "Cancel"); a.addButton(withTitle: action == "hold" ? "Force Off" : "Reset")
-        a.beginSheetModal(for: window) { if $0 == .alertSecondButtonReturn { go() } }
+        sheet(a) { if $0 == .alertSecondButtonReturn { go() } }
     }
     @objc func powerPress() { power("press", confirm: nil) }
     @objc func powerHold() { power("hold", confirm: "Hold the power button until the machine switches off?") }
@@ -564,7 +566,7 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
         a.messageText = "\(r.unmappable.count) character\(r.unmappable.count == 1 ? "" : "s") cannot be typed with the target's \(t.layout.uppercased()) layout"
         a.informativeText = "These will be skipped: \(r.unmappable.joined(separator: " "))"
         a.addButton(withTitle: "Type the Rest"); a.addButton(withTitle: "Cancel")
-        a.beginSheetModal(for: window) { if $0 == .alertFirstButtonReturn { go() } }
+        sheet(a) { if $0 == .alertFirstButtonReturn { go() } }
     }
 
     // MARK: status
@@ -578,7 +580,8 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
         else if !haveControl { state = " (view only: click to control)" }
         else if !view.hasFocus { state = " (keyboard on this Mac: click the picture to type into it)" }
         else { state = "" }
-        window.title = what + state
+        title = what + state
+        workspace?.sessionChanged(self)
     }
 
     func tick() {
@@ -595,8 +598,8 @@ final class ViewerSession: NSObject, NSWindowDelegate, NSMenuItemValidation {
                 if fps > 0 { self.noSignal = false; self.noSignalText = nil }
                 self.view.setOverlay(self.noSignal ? (self.noSignalText ?? "No signal") : seen ? nil : "Waiting for picture…")
                 // "No signal" stays up for as long as it is true; a still screen (0 fps) is something else.
-                if self.noSignal { self.window.subtitle = self.noSignalText ?? "No signal"; return }
-                self.window.subtitle = info.map { "\($0.codec.rawValue) \($0.width)x\($0.height)  \(fps) fps  \(String(format: "%.1f", p50)) ms" } ?? ""
+                if self.noSignal { self.subtitle = self.noSignalText ?? "No signal"; return }
+                self.subtitle = info.map { "\($0.codec.rawValue) \($0.width)x\($0.height)  \(fps) fps  \(String(format: "%.1f", p50)) ms" } ?? ""
             }
             self.ticks += 1
             // Often at first, to find a clean exchange quickly; then now and then to keep the clock offset fresh.
