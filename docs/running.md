@@ -300,7 +300,8 @@ click on its row, connects).
 
 Several Macs can be open, and controlled, at once. Each one gets a row in the sidebar (its target,
 whether you are in control, and a mark: a green disc in control, an eye viewing, orange arrows
-reconnecting, a red triangle no signal, a red cross disconnected); click a row to switch to it.
+reconnecting, a red triangle no signal, a red cross disconnected; under it small signal bars for
+the connection, and a red dot while its screen is being recorded); click a row to switch to it.
 Choosing a Mac that is already open switches to it. The
 keyboard and pointer go to the Mac on show, and so do the Control, Power and Target menus and the
 toolbar; each keeps control of its own Mac while another is on show. ⌘` and ⇧⌘` (Window > Next Mac,
@@ -309,11 +310,12 @@ the target. Other Command shortcuts go to the target while it has the keyboard; 
 the ⌃⌥⌘ escape, ⌘0 is Home, ⌘1…⌘9 the open Macs, ⌘W disconnects the Mac on show (⇧⌘W closes the
 window and every Mac in it), ⌃⌘S shows or hides the sidebar and ⌘K goes to the address field.
 
-In full screen the sidebar hides and tabs for Home and the open Macs take its place. **Settings**
+In full screen the sidebar hides and tabs for Home and the open Macs take its place, each with its
+Mac's signal bars and a red dot while it is recorded. **Settings**
 (⌘,, saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
 bottom, or not at all; whether a newly opened Mac goes into the main window's sidebar or a window
 of its own; whether the Macs open when Matrix quits are opened again at the next launch
-(`~/.matrix/viewer/open.json`); and whether quitting asks first. ⌘Q stays with the viewer even
+(`~/.matrix/viewer/open.json`); whether quitting asks first; and where screenshots are saved. ⌘Q stays with the viewer even
 while a target has the keyboard, so with Macs open it asks before disconnecting them, and offers
 to send ⌘Q to the target instead. The menu bar icon lists the open Macs, to bring one forward or
 disconnect it, and its Also Connect to lists the saved ones. Servers across a VPN do not appear on
@@ -346,7 +348,9 @@ started with `--no-pairing-prompt` (then only links pair).
 - Control > Type Clipboard on Target (⇧⌘V) types your clipboard's text using the target's layout,
   after telling you which characters that layout cannot produce, and asking first for more than
   2,000 characters. Esc (or Control > Stop Typing) stops it part of the way.
-- Control > Send … has the key combinations macOS keeps for itself (Ctrl+Alt+Delete, Alt+Tab, the GUI key).
+- Control > Send Keys has the key combinations macOS keeps for itself (Ctrl+Alt+Delete, Alt+Tab,
+  the GUI key, Print Screen) and the keys firmware asks for during start-up (Esc, Delete, F2, F12).
+  They need control of the target.
 - Control > Send System Shortcuts to Target also routes Command+Tab, Command+Space and the like to
   the target while the viewer is in front. macOS asks for the Accessibility permission the first time.
 - Control > Capture Pointer switches to relative mouse movement, for targets that ignore absolute
@@ -358,9 +362,58 @@ started with `--no-pairing-prompt` (then only links pair).
   picture again. Control of the target is kept. ⌃⌥⌘ with another key (⌃⌥⌘D, say) still goes to the
   target as that shortcut.
 - Control > Play Target Audio turns the target's sound on (it is off until asked for; `--audio` starts with it on).
-- The Power menu presses the target's power or reset button when those are wired to the bridge.
 - Command is sent as the GUI (Windows) key and Option as Alt.
 - All keys and buttons are released on the target when the window loses focus.
+
+**The toolbar** acts on the Mac on show, and every item in it is also in the menu bar. What a
+target does not have is not shown for it. From the left:
+
+| Item | What it does | Menu |
+|---|---|---|
+| **+** | Home, with the address field ready | Matrix > Connect to a Mac… (⌘K) |
+| **Target** | The Mac's other targets, where it has several | Target |
+| **Display** | The target's other displays, where it has several: two or three side by side, more in a pop-up. The choice is kept for as long as the Mac stays open. | Target > Displays (⌥⌘1…⌥⌘9) |
+| **Recording** | A red dot and "Recording" while the server records the screen on show | |
+| **Signal bars** | Connection quality (below); click for the figures | View > Connection Quality (⌥⌘I) |
+| **Hand** | Take Control, or Release Control once you have it (the hand is then filled, in the accent colour). While another viewer has control it reads Take Control from Another Viewer, and does that. | Control > Take Control (⇧⌘C) |
+| **Clipboard** | Type Clipboard on Target | Control (⇧⌘V) |
+| **Keyboard** | Send Keys | Control > Send Keys |
+| **Speaker** | Sound on or off: crossed out while off | Control > Play Target Audio (⇧⌘A) |
+| **Record** | Start or stop a recording on the server (see Recording), where the server allows it | Control > Start Recording (⇧⌘R) |
+| **Camera** | Save Screenshot, Copy Screenshot, Copy Text from Screen | View (⇧⌘S, ⌃⇧⌘S, ⇧⌘T) |
+| **Power** | The power menu (below), where the target has power buttons or Wake-on-LAN | Power |
+
+View > Customize Toolbar… rearranges it. Apart from ⇧⌘V, these shortcuts are the viewer's only
+while the keyboard is on this Mac (on Home, or after the ⌃⌥⌘ escape): while a target has the
+keyboard they are that target's, so ⇧⌘S there is still its Save As. The toolbar and the menus
+work either way.
+
+- **Connection quality.** The bars are green and full while the picture arrives within 60 ms
+  (median, from the target's screen to this one) and no frame went missing in the last ten
+  seconds; orange and part filled up to 150 ms or three missing frames; red beyond. The popover
+  lists the latency (median and 95th percentile), frame rate, resolution, codec, bitrate as
+  received, missed frames and decode errors, and follows the stream while it is open.
+- **Recording.** While the screen on show is being recorded, whoever started it, a red dot with
+  "Recording" stays at the top of the picture and in the toolbar, and a dot marks the Mac in the
+  sidebar and the full-screen tabs. A message (read out by VoiceOver) says when a recording
+  starts or stops. With several displays, Record acts on the display on show.
+- **Power.** Press Power Button is a short press, and Wake sends the Wake-on-LAN packet; neither
+  asks. Force Off (the button held for six seconds), Reset and Power Cycle cut the machine's
+  power, so each asks first, in a sheet where Return does nothing and Esc cancels. A power cycle shows its steps
+  along the bottom of the picture, to everyone watching, with Cancel; Power > Cancel Power Cycle
+  does the same. The buttons belong to whoever is in control, so using them takes control.
+- **Screenshots.** Save Screenshot writes the picture as a PNG, at the size it has on the target,
+  to the Desktop (or the folder chosen in Settings), named like `Studio Mac Build server
+  2026-12-09 at 10.15.30.png`; the message that follows has Show in Finder. Copy Screenshot puts
+  it on the clipboard instead. The still is of the moment after you ask: the viewer has the
+  server send a complete frame and decodes it afresh.
+- **Copy Text from Screen.** Drag a rectangle over the picture, or press Return for all of it;
+  Esc cancels. The text found goes to this Mac's clipboard, a line per line on the screen. It is
+  read as it stands, without spelling correction, so that code, paths and firmware settings come
+  out as written. The first use after starting Matrix can take a while (macOS loads its text
+  recognition); small text reads best at View > Actual Size. Nothing reaches the target while
+  the selection is up.
+
 
 ## Probe
 
