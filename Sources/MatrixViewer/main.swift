@@ -15,7 +15,8 @@ import MatrixServerMain
 //   Matrix                                                     the last server, or a list of the servers on the network
 //   Matrix --link 'matrix://host:port?pk=..&token=..'          pair with a link (remembers the server)
 //   --audio                                                    start with the target's sound on
-// Test hooks: --exit-after <seconds> prints statistics as JSON and quits; --audio-volume 0 plays silently.
+// Test hooks: --exit-after <seconds> prints statistics as JSON and quits; --audio-volume 0 plays silently;
+//             --appearance light|dark overrides the system's; --preview <state> shows one of Home's banners.
 
 if CommandLine.arguments.contains("--check-permissions") { checkPermissionsAndExit() }
 if CommandLine.arguments.contains("--serve") {
@@ -39,6 +40,8 @@ struct SavedServer: Codable, Equatable {
     var otherHosts: [String]?
     /// Starred: listed under Favourites on Home and in the sidebar.
     var favorite: Bool?
+    /// How its picture was last scaled (View menu); nil for fitted to the window.
+    var scaling: ScalingMode?
 
     var hosts: [String] { [host] + (otherHosts ?? []).filter { $0 != host } }
     /// Saved under a generation-1 (X25519) key: it has to be paired again.
@@ -70,6 +73,7 @@ func rememberServer(_ server: SavedServer) {
         server.otherHosts = Array(hosts.dropFirst().prefix(4))
         if server.name == nil { server.name = old.name }
         if server.favorite == nil { server.favorite = old.favorite }
+        if server.scaling == nil { server.scaling = old.scaling }
     }
     // A Mac paired again after the post-quantum update replaces its old entry (matched by address).
     let mine = Set(server.hosts.map { $0.lowercased() })
@@ -103,6 +107,16 @@ func saveOpenServers(_ keys: [String]) {
 
 func forgetServer(key: String) {
     saveServers(loadSavedServers().filter { $0.serverKey != key })
+}
+
+/// Put back a Mac that was just forgotten (Undo), as it was.
+func restoreServer(_ server: SavedServer) {
+    saveServers(loadSavedServers().filter { $0.serverKey != server.serverKey } + [server])
+}
+
+/// Remember how a saved Mac's picture is scaled.
+func saveScaling(key: String, _ mode: ScalingMode) {
+    saveServers(loadSavedServers().map { var s = $0; if s.serverKey == key { s.scaling = mode == .fit ? nil : mode }; return s })
 }
 
 extension SavedServer {
@@ -218,7 +232,20 @@ func isViewerShortcut(_ e: NSEvent) -> Bool {
 /// Shows the stream and captures input for it.
 final class VideoView: NSView {
     let display = AVSampleBufferDisplayLayer()
-    var videoSize = CGSize(width: 1920, height: 1080)
+    /// The messages over the picture: waiting, no signal, reconnecting, and what just changed.
+    let hud = HUDOverlay()
+    /// Where the picture sits in the view, which is also what a pointer position means on the target.
+    private(set) var geometry = VideoGeometry()
+    var videoSize: CGSize {
+        get { geometry.videoSize }
+        set { if newValue != geometry.videoSize { geometry.videoSize = newValue; needsLayout = true; onGeometryChanged?() } }
+    }
+    /// Fitted to the view, or at actual size (and then panned where it is larger than the view).
+    var scaling: ScalingMode {
+        get { geometry.mode }
+        set { if newValue != geometry.mode { geometry.mode = newValue; geometry.pan = .zero; needsLayout = true } }
+    }
+    var onGeometryChanged: (() -> Void)?
     var onKey: ((UInt16, Bool) -> Void)?
     var onPointer: ((UInt16, UInt16) -> Void)?
     var onButtons: ((UInt8) -> Void)?
@@ -230,6 +257,9 @@ final class VideoView: NSView {
     /// The escape: ⌃⌥⌘ pressed together and released with no other key in between. Always handled
     /// here, never sent on as a shortcut: it gives the keyboard and pointer back to this Mac.
     var onEscape: (() -> Void)?
+    /// The Esc key went down. True if the viewer used it itself (to stop typing a paste), so it
+    /// must not reach the target as well.
+    var onCancelKey: (() -> Bool)?
     var onFocusLost: (() -> Void)?
     var onFocusGained: (() -> Void)?
     var onClick: (() -> Void)?
@@ -241,6 +271,9 @@ final class VideoView: NSView {
     private var escapeArmed = false
     /// Another key was pressed with them: this is a shortcut for the target, not the escape.
     private var escapeSpoilt = false
+    /// The click that gave the picture the keyboard is not for the target: its release is dropped too.
+    private var swallowingClick = false
+    private var panTimer: Timer?
     static let escapeChord: NSEvent.ModifierFlags = [.control, .option, .command]
 
     /// Input goes to the target only while the picture has the keyboard; after the escape (or a
@@ -250,42 +283,47 @@ final class VideoView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer = CALayer()
-        layer!.backgroundColor = NSColor.black.cgColor
-        display.videoGravity = .resizeAspect
-        layer!.addSublayer(display)
-        overlay.textColor = .secondaryLabelColor
-        overlay.font = .systemFont(ofSize: 15)
-        overlay.alignment = .center
-        overlay.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(overlay)
-        NSLayoutConstraint.activate([overlay.centerXAnchor.constraint(equalTo: centerXAnchor), overlay.centerYAnchor.constraint(equalTo: centerYAnchor),
-                                     overlay.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -40)])
-    }
-
-    /// Text over the picture while there is none to show ("Waiting for picture…", "No signal").
-    private let overlay = NSTextField(wrappingLabelWithString: "")
-    func setOverlay(_ text: String?) {
-        if overlay.stringValue != (text ?? "") { overlay.stringValue = text ?? "" }
-        overlay.isHidden = text == nil
+        let root = CALayer()
+        // Black behind the picture whatever the appearance, as around any video; what is written
+        // over it goes in the HUD, which brings its own background.
+        root.backgroundColor = NSColor.black.cgColor
+        root.masksToBounds = true
+        layer = root
+        // The layer is given exactly the picture's rectangle, so there is one place that decides it.
+        display.videoGravity = .resize
+        root.addSublayer(display)
+        addSubview(hud)
+        NSLayoutConstraint.activate([
+            hud.topAnchor.constraint(equalTo: topAnchor), hud.bottomAnchor.constraint(equalTo: bottomAnchor),
+            hud.leadingAnchor.constraint(equalTo: leadingAnchor), hud.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityRoleDescription("remote screen")
+        setAccessibilityHelp("Click to control this Mac. Press and release Control, Option and Command together to bring the keyboard back.")
     }
     required init?(coder: NSCoder) { fatalError() }
 
     override func layout() {
         super.layout()
+        geometry.viewSize = bounds.size
+        geometry.backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        geometry.pan = geometry.clampedPan
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        display.frame = bounds
+        display.frame = geometry.videoRect
         CATransaction.commit()
+        window?.invalidateCursorRects(for: self)
     }
+    override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); needsLayout = true }
 
     /// While controlling, the target draws its own pointer; hide ours over the picture.
     var hidesCursor = false { didSet { window?.invalidateCursorRects(for: self) } }
     private static let invisibleCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
-    override func resetCursorRects() { if hidesCursor && hasFocus { addCursorRect(videoRect, cursor: VideoView.invisibleCursor) } }
+    override func resetCursorRects() { if hidesCursor && hasFocus { addCursorRect(videoRect.intersection(bounds), cursor: VideoView.invisibleCursor) } }
 
     override var acceptsFirstResponder: Bool { true }
     override func resignFirstResponder() -> Bool {
-        escapeArmed = false; escapeSpoilt = false
+        escapeArmed = false; escapeSpoilt = false; stopPanning()
         DispatchQueue.main.async { self.window?.invalidateCursorRects(for: self); self.onFocusLost?() }
         return true
     }
@@ -293,7 +331,8 @@ final class VideoView: NSView {
         DispatchQueue.main.async { self.window?.invalidateCursorRects(for: self); self.onFocusGained?() }
         return true
     }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// The click that brings the window forward only does that: it is not passed to the target.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
 
     override func updateTrackingAreas() {
         if let tracking { removeTrackingArea(tracking) }
@@ -303,6 +342,9 @@ final class VideoView: NSView {
 
     // Keyboard: physical keys, never characters.
     override func keyDown(with e: NSEvent) {
+        // Esc on its own is offered to the viewer first (it stops a paste being typed).
+        if e.keyCode == 0x35, !e.isARepeat, e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           onCancelKey?() == true { return }
         if !e.modifierFlags.intersection(VideoView.escapeChord).isEmpty { escapeArmed = false; escapeSpoilt = true }
         if !e.isARepeat, let u = KeyMaps.macVirtualKey[e.keyCode] { heldKeys.insert(u); onKey?(u, true) }
     }
@@ -347,8 +389,8 @@ final class VideoView: NSView {
         if held.isEmpty { escapeSpoilt = false }
     }
 
-    /// The rectangle the video occupies inside the view (aspect fit).
-    var videoRect: CGRect { AVMakeRect(aspectRatio: videoSize, insideRect: bounds) }
+    /// The rectangle the picture occupies in the view. At actual size it can be larger than the view.
+    var videoRect: CGRect { geometry.videoRect }
 
     private func pointer(_ e: NSEvent) {
         if relativeMode {
@@ -356,11 +398,40 @@ final class VideoView: NSView {
             if dx != 0 || dy != 0 { onRelative?(dx, dy) }
             return
         }
-        let p = convert(e.locationInWindow, from: nil), r = videoRect
-        guard r.width > 0, r.height > 0 else { return }
-        let x = min(max((p.x - r.minX) / r.width, 0), 1), y = min(max(1 - (p.y - r.minY) / r.height, 0), 1)
-        onPointer?(UInt16(x * 32767), UInt16(y * 32767))
+        let p = convert(e.locationInWindow, from: nil)
+        if let a = geometry.absolute(p) { onPointer?(a.x, a.y) }
+        if panTimer == nil, geometry.edgePanVelocity(at: p) != .zero { startPanning() }
     }
+
+    // MARK: panning (actual size, larger than the view)
+
+    /// Scroll the picture by this much, in points (x to the right, y downwards).
+    private func pan(by delta: CGPoint) {
+        let before = geometry.clampedPan
+        geometry.pan = CGPoint(x: before.x + delta.x, y: before.y + delta.y)
+        geometry.pan = geometry.clampedPan
+        if geometry.pan != before { needsLayout = true }
+    }
+
+    /// While the target has the pointer the scroll wheel is the target's, so the picture scrolls
+    /// when the pointer is held against an edge of the view, as a larger screen would.
+    private func startPanning() {
+        var last = CACurrentMediaTime()
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            guard let self, let window = self.window, self.hasFocus, !self.relativeMode else { self?.stopPanning(); return }
+            let p = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            let v = self.geometry.edgePanVelocity(at: p)
+            guard v != .zero, self.bounds.insetBy(dx: -1, dy: -1).contains(p) else { self.stopPanning(); return }
+            let now = CACurrentMediaTime(), dt = CGFloat(min(now - last, 0.1)); last = now
+            self.pan(by: CGPoint(x: v.x * dt, y: v.y * dt))
+            // The pointer has not moved, but the picture under it has.
+            if let a = self.geometry.absolute(p) { self.onPointer?(a.x, a.y) }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        panTimer = t
+    }
+    private func stopPanning() { panTimer?.invalidate(); panTimer = nil }
+
     private func button(_ e: NSEvent, _ down: Bool) {
         let bit: UInt8 = [0: 1, 1: 2, 2: 4, 3: 8, 4: 16][e.buttonNumber] ?? 0
         if down { buttons |= bit } else { buttons &= ~bit }
@@ -370,14 +441,31 @@ final class VideoView: NSView {
     override func mouseDragged(with e: NSEvent) { if hasFocus { pointer(e) } }
     override func rightMouseDragged(with e: NSEvent) { if hasFocus { pointer(e) } }
     override func otherMouseDragged(with e: NSEvent) { if hasFocus { pointer(e) } }
-    override func mouseDown(with e: NSEvent) { window?.makeFirstResponder(self); onClick?(); button(e, true) }
-    override func mouseUp(with e: NSEvent) { if hasFocus { button(e, false) } }
+    override func mouseDown(with e: NSEvent) {
+        guard hasFocus else {
+            // This click is the one that gives the picture the keyboard (and asks for control). The
+            // target must not see it: the person aimed at the picture, not at what is in it.
+            swallowingClick = true
+            window?.makeFirstResponder(self); onClick?()
+            return
+        }
+        onClick?(); button(e, true)
+    }
+    override func mouseUp(with e: NSEvent) {
+        if swallowingClick { swallowingClick = false; return }
+        if hasFocus { button(e, false) }
+    }
     override func rightMouseDown(with e: NSEvent) { if hasFocus { button(e, true) } }
     override func rightMouseUp(with e: NSEvent) { if hasFocus { button(e, false) } }
     override func otherMouseDown(with e: NSEvent) { if hasFocus { button(e, true) } }
     override func otherMouseUp(with e: NSEvent) { if hasFocus { button(e, false) } }
     override func scrollWheel(with e: NSEvent) {
-        guard hasFocus else { return }
+        guard hasFocus else {
+            // The keyboard is on this Mac, so scrolling is too: it moves the picture, where there is more of it.
+            let step: CGFloat = e.hasPreciseScrollingDeltas ? 1 : 10
+            pan(by: CGPoint(x: -e.scrollingDeltaX * step, y: -e.scrollingDeltaY * step))
+            return
+        }
         // Trackpads report points; wheels report lines. Both become 1/120ths of a detent.
         let scale: CGFloat = e.hasPreciseScrollingDeltas ? 12 : 120
         let dy = Int16(max(-3000, min(3000, e.scrollingDeltaY * scale))), dx = Int16(max(-3000, min(3000, -e.scrollingDeltaX * scale)))
@@ -385,7 +473,7 @@ final class VideoView: NSView {
     }
     /// Forget everything held. Called whenever the target is told to release all, so local
     /// bookkeeping cannot disagree with it (a modifier released in another app, for example).
-    func resetInputState() { buttons = 0; heldModifiers.removeAll(); heldKeys.removeAll() }
+    func resetInputState() { buttons = 0; heldModifiers.removeAll(); heldKeys.removeAll(); swallowingClick = false }
 }
 
 /// The app: the main window (Home and the Macs open in it), any windows of their own for Macs
@@ -427,10 +515,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             other.activate()
             exit(0)
         }
+        // Test hook: `--appearance light|dark`, whatever the system is set to.
+        if let name = opt("appearance") { NSApp.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua) }
         buildMenu()
         home.onChoose = { [weak self] choice in self?.choose(choice) }
         home.onShareThisMac = { [weak self] in self?.status.show() }
         home.onCode = { [weak self] typed in self?.pickerSession?.submitCode(typed) }
+        home.onCancel = { [weak self] in self?.cancelPending() }
         home.onChange = { [weak self] in self?.workspaces.forEach { $0.savedChanged() } }
         status.onShowSetup = { [weak self] in self?.setup.show() }
         status.onConnectElsewhere = { [weak self] in self?.showPicker() }
@@ -467,8 +558,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard let o = MatrixClient.Options(link: link, name: clientName, kind: "native", identity: identity) else {
                 fatal("The pairing link is not valid.", "Use the complete link printed by matrix-server.")
             }
-            showHome(status: "Connecting to \(o.host)…")
-            open(o, fallbacks: [], name: o.host)
+            showHome()
+            open(o, fallbacks: [], name: o.host, choice: .link(link))
         } else {
             openMain()
         }
@@ -478,6 +569,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         if let s = opt("exit-after").flatMap(Double.init) {
             DispatchQueue.main.asyncAfter(deadline: .now() + s) { self.reportAndExit() }
+        }
+        if let state = opt("preview") { preview(state) }
+    }
+
+    /// Test hook (`--preview progress|code|pairing|error|security|favourite`): Home's banner in one
+    /// of its states, which otherwise take a second Mac and a failed pairing to see, or the page
+    /// of the first favourite.
+    private func preview(_ state: String) {
+        let name = "Studio Mac"
+        switch state {
+        case "favourite": if let f = home.favorites.first { main.select(.favorite(f.serverKey), focus: false) }
+        case "progress": home.showProgress("Connecting to \(name)…")
+        case "code": home.askForCode(server: name); home.focusCode()
+        case "pairing": home.askForCode(server: name); home.showPairing()
+        case "error": home.showError(.init(title: "Cannot reach \(name)", text: "Check that Matrix is running there, or try its address."), retry: {})
+        case "security":
+            home.showError(.init(title: "The code did not match", text: "If you typed the code exactly as \(name) showed it, another device may be intercepting the connection: do not pair on this network. If it was a slip of the fingers, try again for a new code.", security: true), retry: {})
+        default: break
         }
     }
 
@@ -498,7 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         workspaces.filter { $0 !== main }.forEach { $0.window.orderFront(nil) }
         if !sessions.isEmpty { return }
         if !reopenLast() {
-            home.setStatus("")
+            home.clearBanner()
             if SharingService.installed && home.saved.isEmpty { status.show() }
         }
     }
@@ -515,7 +624,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// Quitting closes no connection on purpose: what is open now is what the next launch reopens.
     private var quitting = false
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { quitting = true; return .terminateNow }
+
+    /// ⌘Q stays with the viewer even while a target has the keyboard, so it is easily pressed
+    /// meaning the target's app. With Macs open, ask first, and offer to send it there instead.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let open = sessions.filter(\.isIn)
+        guard !open.isEmpty, ViewerSettings.current.confirmQuit, opt("exit-after") == nil else { quitting = true; return .terminateNow }
+        // The Mac being typed into, if any: asked now, because the question itself takes the keyboard away.
+        let typedInto = keySession.flatMap { $0.hasKeyboard && $0.haveControl ? $0 : nil }
+        let a = NSAlert()
+        a.messageText = open.count == 1 ? "Quit Matrix and disconnect from \(open[0].displayName)?" : "Quit Matrix and disconnect \(open.count) Macs?"
+        if ViewerSettings.current.reopenAtLaunch {
+            a.informativeText = open.count == 1 ? "It will be opened again the next time Matrix starts." : "They will be opened again the next time Matrix starts."
+        }
+        a.addButton(withTitle: "Quit"); a.addButton(withTitle: "Cancel")
+        if let typedInto { a.addButton(withTitle: "Send ⌘Q to \(typedInto.target?.name ?? typedInto.displayName)") }
+        a.showsSuppressionButton = true
+        a.suppressionButton?.title = "Don’t ask again"
+        /// True to quit.
+        let answer = { [weak self] (response: NSApplication.ModalResponse) -> Bool in
+            switch response {
+            case .alertFirstButtonReturn:
+                if a.suppressionButton?.state == .on { ViewerSettings.current.confirmQuit = false }
+                self?.quitting = true
+                return true
+            case .alertThirdButtonReturn:
+                typedInto?.tap([0xE3, 0x14])        // GUI (Command) + Q
+                return false
+            default: return false
+            }
+        }
+        guard let window = NSApp.keyWindow, workspaces.contains(where: { $0.window === window }) else {
+            return answer(a.runModal()) ? .terminateNow : .terminateCancel
+        }
+        a.beginSheetModal(for: window) { NSApp.reply(toApplicationShouldTerminate: answer($0)) }
+        return .terminateLater
+    }
 
     /// Windows need a Dock icon and menu bar; the tray-only process has neither until asked.
     func bringForward() {
@@ -531,11 +675,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     // MARK: windows
 
-    /// Home, in the main window, in front; with something to say on it if `status` is given.
-    func showHome(status text: String? = nil) {
+    /// Home, in the main window, in front.
+    @objc func showHome() {
         bringForward()
         home.reload()
-        if let text { home.setStatus(text) }
         main.showHome()
     }
 
@@ -567,14 +710,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         switch choice {
         case .link(let link) where link.contains("://"):
             guard let parsed = MatrixClient.Options(link: link, name: clientName, kind: "native", identity: identity) else {
-                home.setStatus("That is not a complete Matrix pairing link."); return
+                home.showNote("That is not a complete Matrix pairing link."); return
             }
             o = parsed; name = o.host
         case .link(let address):
             // Typed by hand, for a server Bonjour cannot see (across a VPN). Its key is learnt in the
             // handshake and pinned once the code shown on that Mac is accepted. Servers usually have TLS
             // for browsers, so that is tried first and plain WebSocket after it.
-            guard let a = parseAddress(address) else { home.setStatus("Enter a pairing link, or an address such as eliots-mac-mini, 100.76.99.111 or host:7341."); return }
+            guard let a = parseAddress(address) else { home.showNote("Enter a pairing link, or an address such as eliots-mac-mini, 100.76.99.111 or host:7341."); return }
             o = .init(host: a.host, port: a.port, name: clientName, kind: "native", identity: identity, tls: true)
             o.pairRequest = true
             var plain = o; plain.tls = false
@@ -590,7 +733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     o.pairRequest = true; return o
                 }
                 guard let first = tries.first else { return }
-                open(first, fallbacks: Array(tries.dropFirst()), name: saved.name ?? saved.host)
+                open(first, fallbacks: Array(tries.dropFirst()), name: saved.name ?? saved.host, choice: choice)
                 return
             }
             if let live = home.found(key: saved.serverKey), var here = saved.options(name: clientName, identity: identity, host: live.host) {
@@ -604,36 +747,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             o.pairRequest = true
             name = f.name
         }
-        open(o, fallbacks: next, name: name)
+        open(o, fallbacks: next, name: name, choice: choice)
     }
 
-    func open(_ o: MatrixClient.Options, fallbacks: [MatrixClient.Options], name: String) {
+    /// - Parameter choice: what was asked for, kept so that Try Again can ask for it again.
+    func open(_ o: MatrixClient.Options, fallbacks: [MatrixClient.Options], name: String, choice: HomeView.Choice? = nil) {
         if let key = o.pinnedServerKey, let existing = sessions.first(where: { $0.serverKey == key }) {
             if existing.isIn || existing.workspace != nil { show(existing) }
-            else { pickerSession = existing; home.setStatus("Already connecting to \(existing.displayName)…") }
+            else { pickerSession = existing; home.showProgress("Connecting to \(existing.displayName)…") }
             return
         }
         let s = ViewerSession(app: self, options: o, fallbacks: fallbacks, name: name)
+        s.choice = choice
         sessions.append(s)
         pickerSession = s
-        home.hideCode()
-        home.setStatus("Connecting to \(name)…")
+        home.showProgress("Connecting to \(name)…")
+        if let key = o.pinnedServerKey?.hex { home.setAttempt(key, .connecting) }
         s.connect()
     }
 
     /// A Mac reached by address turned out to be one already open: keep the open one.
     func alreadyOpen(key: Data, except s: ViewerSession) -> Bool {
         guard let other = sessions.first(where: { $0 !== s && $0.serverKey == key }) else { return false }
+        let wasPicker = pickerSession === s
         remove(s); s.end()
-        if other.workspace != nil { show(other); home.setStatus("") }
-        if pickerSession === s { pickerSession = other.isIn ? nil : other }
+        if other.workspace != nil { show(other); home.clearBanner() }
+        if wasPicker { pickerSession = other.isIn ? nil : other }
         return true
     }
 
     private func remove(_ s: ViewerSession) {
         sessions.removeAll { $0 === s }
         s.workspace?.remove(s)
-        if pickerSession === s { pickerSession = nil; home.hideCode() }
+        if pickerSession === s { pickerSession = nil; home.clearBanner() }
+        if let key = s.serverKey?.hex, home.attempts[key] == .connecting { home.setAttempt(key, nil) }
         sessionsChanged()
     }
 
@@ -644,12 +791,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         rebuildTargetMenu()
     }
 
-    func pickerStatus(_ s: ViewerSession, _ text: String) { if pickerSession === s { home.setStatus(text) } }
+    /// Cancel, on Home: give up the connection being made there. A Mac that is already open and
+    /// only wants its code again keeps its place (the code can still be typed from its picture).
+    func cancelPending() {
+        guard let s = pickerSession else { home.clearBanner(); return }
+        if s.workspace == nil { close(s) } else { pickerSession = nil; home.clearBanner() }
+    }
 
+    /// How far a connection being made has got, for Home if that is where it is being watched.
+    func connecting(_ s: ViewerSession, _ text: String) { if pickerSession === s { home.showProgress(text) } }
+
+    /// The code was sent: the two Macs are now proving to each other that they hold the same one.
+    func pairing(_ s: ViewerSession) { if pickerSession === s { home.showPairing() } }
+
+    /// A Mac is showing a pairing code. One being connected to from Home asks for it there; one
+    /// already open only gets the question ready on Home, and says over its own picture that it
+    /// is waiting (see `enterCode`), so the person is not pulled away from what they are looking at.
     func askForCode(_ s: ViewerSession, server: String) {
         pickerSession = s
-        showHome()
         home.askForCode(server: server)
+        if s.workspace == nil { showHome(); home.focusCode() }
+    }
+
+    /// Enter Code…, over the picture of an open Mac that wants its code again.
+    func enterCode(for s: ViewerSession) {
+        pickerSession = s
+        home.askForCode(server: s.displayName)
+        showHome()
+        home.focusCode()
     }
 
     func pairingEnded(_ s: ViewerSession) { if pickerSession === s { home.hideCode() } }
@@ -659,9 +828,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func sessionAdmitted(_ s: ViewerSession) {
         if pickerSession === s {
             pickerSession = nil
-            home.hideCode()
-            home.setStatus("")
+            home.clearBanner()
         }
+        if let key = s.serverKey?.hex { home.setAttempt(key, nil) }
         if s.workspace == nil {
             let w: Workspace
             if ViewerSettings.current.layout == .windows {
@@ -683,13 +852,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         sessionsChanged()
     }
 
-    /// Refused, or never reached: back to Home, with the reason. The other Macs stay open.
-    func sessionFailed(_ s: ViewerSession, _ text: String) {
+    /// A Mac that never got in was refused, or not reached. The reason goes on Home, where the
+    /// attempt was started, and beside that Mac in its list; the other Macs stay open. Home is
+    /// only brought to the front when no Mac is being looked at: someone working on another Mac
+    /// is told over its picture instead, and can go and look when it suits them.
+    func sessionFailed(_ s: ViewerSession, _ f: ConnectionFailure) {
+        let key = s.serverKey?.hex, name = s.displayName
+        let retry = s.choice.map { choice in { [weak self] in self?.choose(choice); return } }
         remove(s); s.end()
         if opt("link") != nil && sessions.isEmpty && !main.window.isVisible {
-            let a = NSAlert(); a.messageText = "Cannot connect"; a.informativeText = text; a.runModal(); NSApp.terminate(nil); return
+            let a = NSAlert(); a.messageText = f.title; a.informativeText = f.text; a.runModal(); NSApp.terminate(nil); return
         }
-        showHome(status: text)
+        if let key { home.setAttempt(key, .failed(f.title)) }
+        home.showError(f, retry: retry)
+        if let front = keySession ?? main.selectedSession {
+            front.flash(HUDMessage(symbol: f.symbol, tint: f.tint, text: "Could not connect to \(name)", detail: "\(f.title). Home has the details."))
+        } else if case .favorite? = main.selected, main.window.isVisible {
+            // Chosen from the sidebar: its page there says what went wrong.
+        } else {
+            showHome()
+        }
+    }
+
+    /// A Mac that was open has failed for good. It keeps its place, with the reason over its
+    /// picture; if another Mac is the one being looked at, that one's picture mentions it.
+    func sessionFailedInPlace(_ s: ViewerSession, _ f: ConnectionFailure) {
+        if pickerSession === s { pickerSession = nil; home.clearBanner() }
+        sessionsChanged()
+        if keySession === s { rebuildTargetMenu() }
+        if let front = keySession ?? main.selectedSession, front !== s {
+            front.flash(HUDMessage(symbol: f.symbol, tint: f.tint, text: "\(s.displayName) disconnected", detail: f.title))
+        }
     }
 
     /// Home marks the Macs that are open; the menu bar icon reads the sessions when its menu opens.
@@ -703,7 +896,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func showStatus() { status.show() }
     @objc func showSettings() { settings.show() }
     /// Connect to a Mac… (⌘K): Home, with the address field ready.
-    @objc func showPicker() { sessionsChanged(); showHome(status: ""); home.focusAddress() }
+    @objc func showPicker() { sessionsChanged(); showHome(); home.focusAddress() }
 
     // MARK: system shortcuts
 
@@ -774,6 +967,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         app.submenu!.addItem(withTitle: "Share This Mac…", action: #selector(showSetup), keyEquivalent: "")
         app.submenu!.addItem(.separator())
         app.submenu!.addItem(withTitle: "Quit Matrix", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // Edit, for the text fields on Home (a pairing code or link is usually pasted). While a
+        // target has the keyboard these shortcuts never get this far: the picture sends them on.
+        let edit = NSMenuItem(); main.addItem(edit)
+        let em = NSMenu(title: "Edit"); edit.submenu = em
+        em.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = em.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        em.addItem(.separator())
+        em.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        em.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        em.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        em.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         let control = NSMenuItem(); main.addItem(control)
         let m = NSMenu(title: "Control"); control.submenu = m
         m.addItem(withTitle: "Take Control", action: #selector(ViewerSession.takeControl), keyEquivalent: "")
@@ -807,6 +1012,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let vm = NSMenu(title: "View"); view.submenu = vm
         let sidebar = vm.addItem(withTitle: "Show Sidebar", action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
         sidebar.keyEquivalentModifierMask = [.command, .control]
+        vm.addItem(.separator())
+        // How the picture of the Mac on show is scaled; remembered for each Mac.
+        vm.addItem(withTitle: "Scale to Fit", action: #selector(ViewerSession.scaleToFit), keyEquivalent: "")
+        vm.addItem(withTitle: "Actual Size", action: #selector(ViewerSession.scaleActualSize), keyEquivalent: "")
+        vm.addItem(withTitle: "Resize Window to Fit", action: #selector(ViewerSession.resizeWindowToFit), keyEquivalent: "")
+        vm.addItem(.separator())
         let full = vm.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         full.keyEquivalentModifierMask = [.command, .control]
         // The Window menu: Home and the open Macs by number, and the windows (macOS lists those).

@@ -18,6 +18,8 @@ struct ViewerSettings: Codable, Equatable {
     var fullScreenTabs: TabBar = .top
     /// Reopen the Macs that were open when Matrix quit.
     var reopenAtLaunch = true
+    /// Ask before quitting while Macs are open (⌘Q is easily pressed meaning the target's app).
+    var confirmQuit = true
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -26,6 +28,7 @@ struct ViewerSettings: Codable, Equatable {
         layout = (try? c.decodeIfPresent(Layout.self, forKey: .layout)) ?? .sidebar
         fullScreenTabs = (try? c.decodeIfPresent(TabBar.self, forKey: .fullScreenTabs)) ?? .top
         reopenAtLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .reopenAtLaunch)) ?? true
+        confirmQuit = (try? c.decodeIfPresent(Bool.self, forKey: .confirmQuit)) ?? true
     }
 
     static let changed = Notification.Name("ViewerSettingsChanged")
@@ -53,6 +56,7 @@ final class SettingsWindow: NSObject {
     private var layoutButtons = [NSButton]()
     private let tabsPopup = NSPopUpButton()
     private let reopen = NSButton(checkboxWithTitle: "Reopen the Macs that were open when Matrix quit", target: nil, action: nil)
+    private let confirmQuit = NSButton(checkboxWithTitle: "Ask before quitting while Macs are open", target: nil, action: nil)
 
     func show() {
         refresh()
@@ -62,7 +66,7 @@ final class SettingsWindow: NSObject {
     }
 
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 260), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 300), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "Settings"
         w.isReleasedWhenClosed = false
 
@@ -82,11 +86,13 @@ final class SettingsWindow: NSObject {
         tabsColumn.orientation = .vertical; tabsColumn.alignment = .leading; tabsColumn.spacing = 6
 
         reopen.target = self; reopen.action = #selector(reopenChanged)
+        confirmQuit.target = self; confirmQuit.action = #selector(confirmQuitChanged)
 
         let grid = NSGridView(views: [
             [label("Open Macs:"), layoutColumn],
             [label("In full screen:"), tabsColumn],
             [label("At launch:"), reopen],
+            [label("When quitting:"), confirmQuit],
         ])
         grid.rowSpacing = 18; grid.columnSpacing = 12
         grid.column(at: 0).xPlacement = .trailing
@@ -119,6 +125,7 @@ final class SettingsWindow: NSObject {
         for b in layoutButtons { b.state = (b.tag == 0) == (s.layout == .sidebar) ? .on : .off }
         tabsPopup.selectItem(at: ViewerSettings.TabBar.allCases.firstIndex(of: s.fullScreenTabs) ?? 0)
         reopen.state = s.reopenAtLaunch ? .on : .off
+        confirmQuit.state = s.confirmQuit ? .on : .off
     }
 
     @objc private func layoutChanged(_ sender: NSButton) {
@@ -129,4 +136,5 @@ final class SettingsWindow: NSObject {
         ViewerSettings.current.fullScreenTabs = ViewerSettings.TabBar.allCases[max(0, tabsPopup.indexOfSelectedItem)]
     }
     @objc private func reopenChanged() { ViewerSettings.current.reopenAtLaunch = reopen.state == .on }
+    @objc private func confirmQuitChanged() { ViewerSettings.current.confirmQuit = confirmQuit.state == .on }
 }

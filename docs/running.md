@@ -195,15 +195,30 @@ Open Matrix.app. Its window has a sidebar: **Home**, the Macs open now, and your
 Home lists **Favourites** (starred), **Recent** (every other Mac this one has paired with; they
 connect without a code, and are kept in `~/.matrix/viewer/servers.json`) and **On This Network**
 (Bonjour, `_matrix._tcp`, not paired yet). Star a Mac to make it a favourite, or take the star
-away; the × on a recent Mac (or Forget This Mac in its context menu) takes it off the list. That
+away; Forget This Mac in a saved Mac's context menu takes it off the list (Undo, at the bottom of
+Home, puts it back for a few seconds afterwards). That
 Mac still knows this one, so connecting to it by address later needs no code: to stop that, unpair
 this Mac in that Mac's Matrix Status. Pairing with a new Mac takes a 6-digit code shown on that Mac,
-once, typed into Home. A saved Mac remembers every address it was reached at (its `.local` name, a
+once, typed into the six boxes Home shows (a pasted code fills them, and the sixth digit sends it).
+A saved Mac remembers every address it was reached at (its `.local` name, a
 VPN address), and the viewer tries the one Bonjour sees right now first, then the others.
 
+While a Mac is being connected to, Home's banner and that Mac's row say how it is going, and
+Cancel gives it up. A failure stays there with Try Again. A warning with a red shield (the code
+did not match, or the Mac that answered could not prove it is the one showing the code) means
+something on the network may be impersonating that Mac or intercepting the connection: do not
+pair on that network. A Mac that fails or drops while you are looking at another is reported
+where you are; Home is only brought forward when no Mac is on show.
+
+Every row on Home can be reached with Tab and pressed with Return or Space. In the sidebar the
+arrow keys only move the selection: Return (or Tab) on an open Mac sends the keyboard into its
+picture, and a favourite that is not open shows a page with a Connect button (Return, or a double
+click on its row, connects).
+
 Several Macs can be open, and controlled, at once. Each one gets a row in the sidebar (its target,
-whether you are in control, and a dot: green in control, grey viewing, orange reconnecting, red no
-signal); click a row to switch to it. Choosing a Mac that is already open switches to it. The
+whether you are in control, and a mark: a green disc in control, an eye viewing, orange arrows
+reconnecting, a red triangle no signal, a red cross disconnected); click a row to switch to it.
+Choosing a Mac that is already open switches to it. The
 keyboard and pointer go to the Mac on show, and so do the Control, Power and Target menus and the
 toolbar; each keeps control of its own Mac while another is on show. ⌘` and ⇧⌘` (Window > Next Mac,
 Previous Mac) move between them, and like ⌘Q and ⇧⌘V they stay with the viewer instead of going to
@@ -214,8 +229,10 @@ window and every Mac in it), ⌃⌘S shows or hides the sidebar and ⌘K goes to
 In full screen the sidebar hides and tabs for Home and the open Macs take its place. **Settings**
 (⌘,, saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
 bottom, or not at all; whether a newly opened Mac goes into the main window's sidebar or a window
-of its own; and whether the Macs open when Matrix quits are opened again at the next launch
-(`~/.matrix/viewer/open.json`). The menu bar icon lists the open Macs, to bring one forward or
+of its own; whether the Macs open when Matrix quits are opened again at the next launch
+(`~/.matrix/viewer/open.json`); and whether quitting asks first. ⌘Q stays with the viewer even
+while a target has the keyboard, so with Macs open it asks before disconnecting them, and offers
+to send ⌘Q to the target instead. The menu bar icon lists the open Macs, to bring one forward or
 disconnect it, and its Also Connect to lists the saved ones. Servers across a VPN do not appear on
 their own: type their address once on Home.
 A pairing link still works, pasted into Home's address field or given on the
@@ -229,9 +246,23 @@ Matrix.app/Contents/MacOS/Matrix                         # later runs reuse the 
 Servers advertise unless started with `--no-advertise`, and show the pairing prompt unless
 started with `--no-pairing-prompt` (then only links pair).
 
-- Click the picture to take control; the title bar shows when you are view-only.
+- Click the picture to take control. The click that gives the picture the keyboard (or brings the
+  window forward) is not passed on to the target.
+- Messages appear over the picture. Along the bottom, for a few seconds: view only, in control,
+  control taken by another viewer, keyboard and pointer on this Mac or on the target, the target's
+  clipboard copied to this Mac, no sound. They stay up while they are true for a captured pointer
+  (with the way out) and for a paste being typed. In the middle: waiting for the picture, no
+  signal, and reconnecting. VoiceOver reads them out.
+- If the connection drops, the last picture is dimmed and Matrix reconnects by itself, after 2, 4,
+  8 and then every 15 seconds; Try Now does not wait, and Disconnect gives up. A Mac that refuses
+  for good keeps its place, with the reason and Try Again over its picture.
+- View > Scale to Fit shows the whole picture; Actual Size shows one picture pixel per screen pixel.
+  Where that is larger than the window, hold the pointer against an edge to scroll the picture
+  (or, with the keyboard on this Mac, scroll it). Resize Window to Fit makes the window fit the
+  picture exactly. The choice is remembered for each Mac.
 - Control > Type Clipboard on Target (⇧⌘V) types your clipboard's text using the target's layout,
-  after telling you which characters that layout cannot produce.
+  after telling you which characters that layout cannot produce, and asking first for more than
+  2,000 characters. Esc (or Control > Stop Typing) stops it part of the way.
 - Control > Send … has the key combinations macOS keeps for itself (Ctrl+Alt+Delete, Alt+Tab, the GUI key).
 - Control > Send System Shortcuts to Target also routes Command+Tab, Command+Space and the like to
   the target while the viewer is in front. macOS asks for the Accessibility permission the first time.
