@@ -40,7 +40,8 @@ await step('a session always pins a valid server key', async () => {
   assert.throws(() => new MatrixSession({ url, identity, serverKey: 'zz' }), /96 hex/);
   assert.throws(() => new MatrixSession({ url, identity, allowUnpinned: true, pairToken: 't' }), /server key/);   // never a token to an unchecked server
   assert.throws(() => new MatrixSession({ url: `ws://${host}:${port}/v1/client/room`, identity, allowUnpinned: true }), /server key/);
-  new MatrixSession({ url, identity, allowUnpinned: true });       // explicit, direct, no token: allowed
+  // Explicit, direct, no token: allowed. (When this test itself runs through a relay, `url` is a relay's, and it is not.)
+  if (!path.startsWith('/v1/client/')) new MatrixSession({ url, identity, allowUnpinned: true });
 });
 
 await step('a wrong pinned server key is rejected before hello', async () => {
@@ -82,6 +83,19 @@ await step('receives contiguous video starting with a keyframe', async () => {
   }
   session.sendControl({ t: 'unsubscribe', tid });
   await until(() => control.some((m) => m.t === 'stream.end'), 'stream.end');
+});
+
+await step('targets list their displays, and a display can be asked for by id', async () => {
+  const t = welcome.targets[0];
+  assert.equal(t.displays.length, 1);
+  assert.deepEqual(t.displays[0].video, t.video);
+  assert.equal(t.recording, false);
+  const before = control.length;
+  session.sendControl({ t: 'subscribe', tid, codecs: ['h264'], display: t.displays[0].id });
+  await until(() => control.slice(before).some((m) => m.t === 'stream' && m.display === t.displays[0].id), 'a stream for the display');
+  const ended = control.filter((m) => m.t === 'stream.end').length;
+  session.sendControl({ t: 'unsubscribe', tid });
+  await until(() => control.filter((m) => m.t === 'stream.end').length > ended, 'stream.end');
 });
 
 await step('receives Opus audio packets when subscribed', async () => {
