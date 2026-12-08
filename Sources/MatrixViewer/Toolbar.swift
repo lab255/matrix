@@ -174,13 +174,16 @@ final class WorkspaceToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
         let s = session, live = s?.isIn == true
         let t = live ? s?.target : nil
         let name = t?.name ?? "the target"
-        let canControl = t?.hid == true
+        // A target without a HID bridge, or one this Mac may only watch.
+        let canControl = t?.hid == true && t?.viewOnly != true
 
         if let item = items[ID.control] {
             let have = s?.haveControl == true && live
-            let title = live ? (s?.controlTitle ?? "Take Control") : "Take Control"
-            set(item, label: have ? "Release Control" : "Take Control", symbol: have ? "hand.point.up.left.fill" : "hand.point.up.left",
-                tip: have ? "Release control of \(name)" : !canControl && t != nil ? "\(name) can only be watched" : "\(title) of \(name)'s keyboard and pointer",
+            // Another viewer has control: the button says that pressing it takes over from them (and it asks first).
+            let other = live && !have && s?.otherInControl == true
+            set(item, label: have ? "Release Control" : other ? "Take Over" : "Take Control", symbol: have ? "hand.point.up.left.fill" : "hand.point.up.left",
+                tip: have ? "Release control of \(name)" : !canControl && t != nil ? "\(name) can only be watched"
+                    : other ? "Another viewer is in control of \(name). Take over its keyboard and pointer…" : "Take control of \(name)'s keyboard and pointer",
                 tint: have ? .controlAccentColor : nil)
             item.isEnabled = canControl
         }
@@ -212,7 +215,8 @@ final class WorkspaceToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
         }
         if let item = items[ID.capture] { item.isEnabled = s?.canCapture == true }
         if let item = items[ID.power] {
-            item.isHidden = !(t?.power == true || t?.wake == true)
+            // Nothing in it is for a viewer that may only watch.
+            item.isHidden = !(t?.power == true || t?.wake == true) || t?.viewOnly == true
             item.isEnabled = !item.isHidden
         }
         if let item = items[ID.target] as? NSMenuToolbarItem {
@@ -344,17 +348,22 @@ enum ViewerMenus {
     ///   bar) lists everything, and what the target in front cannot do is disabled.
     static func power(into menu: NSMenu, target: AnyObject?, for info: TargetInfo? = nil) {
         let buttons = info?.power ?? true, wake = info?.wake ?? true
-        if buttons { add(menu, "Press Power Button", #selector(ViewerSession.powerPress), target: target) }
+        // Wake first and on its own: it harms nothing, and must not be one slip of the pointer
+        // away from the commands that switch a machine off.
         if wake { add(menu, "Wake (Wake-on-LAN)", #selector(ViewerSession.powerWake), target: target) }
         guard buttons else { return }
-        menu.addItem(.separator())
-        // The three that cut power ask first (see `ViewerSession.confirmPower`), hence the ellipses.
+        if wake { menu.addItem(.separator()) }
+        // The buttons on the machine itself. Each may ask first (see `ViewerSession.confirmPower`),
+        // hence the ellipses: the three that cut power always, the short press when the machine is
+        // running or someone else is in control of it.
+        add(menu, "Press Power Button…", #selector(ViewerSession.powerPress), target: target)
         add(menu, "Force Off…", #selector(ViewerSession.powerHold), target: target)
         add(menu, "Reset…", #selector(ViewerSession.powerReset), target: target)
         add(menu, "Power Cycle…", #selector(ViewerSession.powerCycle), target: target)
         if info == nil || info?.powerStep != nil {
             menu.addItem(.separator())
-            add(menu, "Cancel Power Cycle", #selector(ViewerSession.powerCancel), target: target)
+            // Not "Cancel": what has been switched off stays off (see `PowerCycle.stopTitle`).
+            add(menu, "Stop Power Cycle and Leave Off", #selector(ViewerSession.powerCancel), target: target)
         }
     }
 

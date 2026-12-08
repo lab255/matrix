@@ -99,6 +99,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     private var announcedPowerStep: String?
     /// A rectangle is being dragged over the picture, to copy the text in it.
     private var selection: SelectionOverlay?
+    /// What the subtitle says about the stream on show (its size and speed, or that there is no signal).
+    private var streamLine = ""
 
     /// The server's key: known from the start for a saved or found server, learnt in the handshake otherwise.
     var serverKey: Data? { options.pinnedServerKey }
@@ -157,6 +159,18 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         return t.name
     }
 
+    /// The window's subtitle while this Mac is in: "Recording" first while that is true, so that it
+    /// is always said somewhere that does not cover the picture, then the stream's figures.
+    private func showStreamLine(_ line: String) {
+        streamLine = line
+        subtitle = [isRecording ? "Recording" : "", line].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// The person may do more than watch the target on show, as far as the server has said.
+    var mayControl: Bool { target?.hid == true && target?.viewOnly != true }
+    /// Another viewer has the target's keyboard and pointer, and would lose them to this one.
+    var otherInControl: Bool { heldByOther && !haveControl }
+
     private func subscribe(_ t: TargetInfo) {
         // A display is only named once one was chosen: without, the server shows the first.
         let display = t.displays?.first { $0.id == chosenDisplay[t.id] }?.id
@@ -171,6 +185,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         client?.queue.async {
             // Nothing of the old display stays up: a pointer position means something else on the new one.
             self.streamInfo = nil; self.builder = nil
+            self.dropGrab()                                                     // a still of the display being left
             self.framesAtSelect = self.frames
             self.view.display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
@@ -201,6 +216,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     private func noteRecording(arriving: Bool = false) {
         let on = isRecording
         view.hud.setBadge(on ? "Recording" : nil)
+        if isIn { showStreamLine(streamLine) }
         if arriving { announcedRecording = false }
         guard on != announcedRecording else { return }
         announcedRecording = on
@@ -221,7 +237,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         announcedPowerStep = step
         updateSticky()
         guard workspace?.selectedSession === self else { return }
-        if let step, was != nil { HUD.announce(PowerCycle.describe(step: step), in: view) }
+        // Every step is read out from here (the pill itself stays silent, however often it is put back up).
+        if let step, let t = target { HUD.announce((was == nil ? "Power cycling \(t.name). " : "") + PowerCycle.announcement(step: step, canStop: canStopCycle), in: view) }
         if step == nil { flash(HUDMessage(symbol: "power", text: "Power cycle ended")) }
     }
     /// The state as a small mark beside the name: each has its own shape as well as its own colour.
@@ -247,7 +264,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         let old = client, player = audio
         audio = nil
         old?.close(); client = nil
-        old?.queue.async { self.audioForNetworkQueue = nil; self.audioStream = nil; player?.stop() }
+        old?.queue.async { self.audioForNetworkQueue = nil; self.audioStream = nil; player?.stop(); self.dropGrab() }
         target = nil; haveControl = false; heldByOther = false; serverName = ""
         stats = StreamStats(); view.hud.setBadge(nil); endSelection()
         setPointerCapture(false); view.resetInputState()
@@ -343,11 +360,12 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         target = t; haveControl = false; heldByOther = t.controller != nil
         noSignal = watchedVideo == nil; noSignalText = nil
         pendingPaste = nil; typing = nil; pictureSeen = false; announcedState = nil
-        stats = StreamStats(); announcedPowerStep = t.powerStep
+        stats = StreamStats(); announcedPowerStep = t.powerStep; streamLine = ""
         endSelection()
         updateSticky()
         client?.queue.async {
             self.streamInfo = nil; self.builder = nil                           // the old target's stream is gone
+            self.dropGrab()                                                     // and a still being taken of it
             self.framesAtSelect = self.frames
             // And its last picture with it: showing one machine while typing into another would be dangerous.
             self.view.display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
@@ -363,7 +381,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         setPointerCapture(false); haveControl = false; view.hidesCursor = false; view.resetInputState()
         // The player stops with the connection; `wantedAudio` keeps the person's choice for the reconnect.
         let old = audio; audio = nil
-        client?.queue.async { self.audioForNetworkQueue = nil; self.audioStream = nil; old?.stop() }
+        client?.queue.async { self.audioForNetworkQueue = nil; self.audioStream = nil; old?.stop(); self.dropGrab() }
         let wasIn = isIn
         serverName = ""
         heldByOther = false; stats = StreamStats(); view.hud.setBadge(nil); endSelection()
@@ -547,7 +565,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             if t.tid == target?.tid {
                 target = t
                 noSignal = watchedVideo == nil
-                if noSignal { subtitle = "No signal" }
+                if noSignal { showStreamLine("No signal") }
                 refreshStatus()
                 noteRecording()
                 notePowerStep()
@@ -578,13 +596,17 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             case "no_wake":
                 flash(HUDMessage(symbol: "exclamationmark.triangle.fill", tint: .systemOrange, text: "\(target?.name ?? displayName) could not be woken", detail: e.message.capitalizingFirst))
             case "no_recording":
-                flash(HUDMessage(symbol: "record.circle", text: "The recording was not changed", detail: e.message.capitalizingFirst))
+                flash(HUDMessage(symbol: "record.circle", text: "The recording was not changed", detail: e.message.capitalizingFirst), for: 6)
+            case "recording_stopped":
+                // The server gave it up (its disk is full, or will not be written). Said to everyone
+                // watching, and left up long enough to read: a recording that ends unnoticed is worse than none.
+                flash(HUDMessage(symbol: "exclamationmark.triangle.fill", tint: .systemOrange, text: "Recording stopped", detail: e.message.capitalizingFirst), for: 10)
             case "no_signal":
                 // No picture yet (no signal, or the server is still waiting for camera access): keep asking,
                 // for as long as this is still the target on show and it has produced nothing.
                 guard let asked = target else { break }
                 noSignal = true; noSignalText = e.message
-                subtitle = e.message
+                showStreamLine(e.message)
                 refreshStatus()
                 workspace?.sessionChanged(self)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -593,9 +615,17 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 }
             default:
                 // Everything else is the answer to something the person just did, so say it where they will see it.
-                pendingPaste = nil
-                if typing != nil { typing = nil; updateSticky() }      // the paste it was typing (or about to) is over
-                let a = NSAlert(); a.messageText = "\(displayName) could not do that"; a.informativeText = e.message.capitalizingFirst
+                // Only an answer about a paste ends one: an error about something else (a power
+                // button, say) arriving while text is being typed leaves it typing, and its Stop with it.
+                if PasteErrors.endsPaste(e.code) {
+                    pendingPaste = nil
+                    if typing != nil { typing = nil; updateSticky() }  // the paste it was typing (or about to) is over
+                }
+                let a = NSAlert(); a.messageText = "\(displayName) could not do that"
+                // The server's words say what to do; who has control instead is known here.
+                a.informativeText = e.code == "no_control" && otherInControl
+                    ? "Another viewer is in control of \(target?.name ?? displayName). Take control from them first (Control > \(controlTitle))."
+                    : e.message.capitalizingFirst
                 sheet(a)          // a sheet, not a modal loop: the picture keeps running behind it
             }
         default: break
@@ -649,7 +679,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         view.onFocusLost = { [weak self] in self?.setPointerCapture(false); self?.releaseEverything(); self?.updateTitle() }
         view.onFocusGained = { [weak self] in self?.updateTitle() }
         view.onClick = { [weak self] in
-            guard let self, let t = self.target, !self.haveControl else { return }
+            guard let self, let t = self.target, !self.haveControl, t.viewOnly != true else { return }
             self.client?.send(.controlRequest(ControlRequest(tid: t.tid, force: false)))
         }
     }
@@ -749,14 +779,15 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             return isIn && target?.audio == true
         case #selector(toggleControl):
             item.title = controlTitle
-            return isIn && target?.hid != false
+            return isIn && target?.hid != false && target?.viewOnly != true
+        case #selector(pasteClipboard), #selector(sendClipboard): return isIn && target?.viewOnly != true
         case #selector(pickTarget(_:)): item.state = (item.representedObject as? Int) == target?.tid ? .on : .off
         case #selector(pickDisplay(_:)): item.state = (item.representedObject as? String) == currentDisplay?.id ? .on : .off
         case #selector(sendKeys(_:)): return isIn && haveControl
         case #selector(powerPress), #selector(powerHold), #selector(powerReset), #selector(powerCycle):
-            return isIn && target?.power == true && target?.powerStep == nil
-        case #selector(powerWake): return isIn && target?.wake == true
-        case #selector(powerCancel): return isIn && target?.powerStep != nil
+            return isIn && target?.power == true && target?.powerStep == nil && target?.viewOnly != true
+        case #selector(powerWake): return isIn && target?.wake == true && target?.viewOnly != true
+        case #selector(powerCancel): return canStopCycle
         case #selector(toggleRecording):
             item.title = isRecording ? "Stop Recording" : "Start Recording"
             return isIn && target?.canRecord == true
@@ -815,52 +846,63 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     // MARK: power
 
     /// Press one of the target's buttons, or start or stop a power cycle. The buttons belong to
-    /// whoever is in control, so control is taken first, as the person asking has just said what they want.
-    private func sendPower(_ action: String, to t: TargetInfo, confirmed: Bool = false) {
+    /// whoever is in control, so control that nobody holds is taken with them, as the person
+    /// asking has just said what they want. Control that another viewer holds is taken only if
+    /// the person was asked, in the sheet that confirmed the action.
+    /// - Parameter takingOver: the person was told another viewer is in control, and went ahead.
+    private func sendPower(_ action: String, to t: TargetInfo, confirmed: Bool = false, takingOver: Bool = false) {
         guard target?.tid == t.tid else { return }              // the target was switched while the question was up
-        if !haveControl { client?.send(.controlRequest(ControlRequest(tid: t.tid, force: true))) }
+        if !haveControl { client?.send(.controlRequest(ControlRequest(tid: t.tid, force: takingOver))) }
         client?.send(.power(PowerAction(tid: t.tid, action: action, confirm: confirmed ? true : nil)))
     }
 
-    /// Ask before anything that cuts the target's power: it loses what it has not saved. The
-    /// button that does it is marked destructive and is not the default, so neither Return nor a
-    /// stray click on the menu item is enough.
-    private func confirmPower(_ action: String, title: String, text: String, button: String) {
+    /// Ask before anything that cuts the target's power, or may: it loses what it has not saved.
+    /// The button that does it is marked destructive and is not the default, so neither Return nor
+    /// a stray click on the menu item is enough.
+    /// - Parameter question: what to ask, given whether another viewer is in control; nil from it
+    ///   means there is nothing to ask and the button is pressed at once.
+    private func confirmPower(_ action: String, _ question: (TargetInfo, Bool) -> PowerQuestion.Sheet?) {
         guard let t = target else { return }
         guard t.power else {
             let a = NSAlert(); a.messageText = "This target's power buttons are not connected"
             a.informativeText = "Wire the HID bridge's power and reset lines to the target's front-panel header and set \"power\": true for it in the server's configuration."
             sheet(a); return
         }
+        let other = otherInControl
+        guard let q = question(t, other) else { sendPower(action, to: t); return }
         let a = NSAlert(); a.alertStyle = .critical
-        a.messageText = title; a.informativeText = text
-        let go = a.addButton(withTitle: button)
+        a.messageText = q.title; a.informativeText = q.text
+        let go = a.addButton(withTitle: q.button)
         go.hasDestructiveAction = true; go.keyEquivalent = ""
         a.addButton(withTitle: "Cancel")
-        sheet(a) { [weak self] in if $0 == .alertFirstButtonReturn { self?.sendPower(action, to: t, confirmed: action == "cycle") } }
+        sheet(a) { [weak self] in if $0 == .alertFirstButtonReturn { self?.sendPower(action, to: t, confirmed: action == "cycle", takingOver: other) } }
     }
 
-    /// A short press: what a person at the machine does to start it, wake it or ask it to shut down.
-    @objc func powerPress() { if let t = target, t.power { sendPower("press", to: t) } }
-    @objc func powerHold() {
-        guard let t = target else { return }
-        confirmPower("hold", title: "Force \(t.name) off?",
-                     text: "The power button is held for six seconds, until the machine cuts its power. Anything not saved on \(t.name) is lost.", button: "Force Off")
+    /// The target on show is sending a picture, so the machine is running.
+    private var showsPicture: Bool { watchedVideo != nil && !noSignal }
+
+    /// A short press: what a person at the machine does to start it, wake it or ask it to shut
+    /// down. Starting and waking need no question; a press on a machine that is running does.
+    @objc func powerPress() {
+        let running = showsPicture
+        confirmPower("press") { t, other in PowerQuestion.press(target: t.name, showingPicture: running, heldByOther: other) }
     }
-    @objc func powerReset() {
-        guard let t = target else { return }
-        confirmPower("reset", title: "Reset \(t.name)?",
-                     text: "The reset button is pressed and the machine restarts at once. Anything not saved on \(t.name) is lost.", button: "Reset")
+    @objc func powerHold() { confirmPower("hold") { t, other in PowerQuestion.hold(target: t.name, heldByOther: other) } }
+    @objc func powerReset() { confirmPower("reset") { t, other in PowerQuestion.reset(target: t.name, heldByOther: other) } }
+    @objc func powerCycle() { confirmPower("cycle") { t, other in PowerQuestion.cycle(target: t.name, heldByOther: other) } }
+
+    /// A running cycle can be stopped from here: there is something left to stop, and this viewer
+    /// may press the target's buttons without taking them from someone else.
+    var canStopCycle: Bool {
+        guard isIn, let t = target, let step = t.powerStep else { return false }
+        return PowerCycle.stopTitle(step: step) != nil && t.viewOnly != true && !otherInControl
     }
-    @objc func powerCycle() {
-        guard let t = target else { return }
-        confirmPower("cycle", title: "Power cycle \(t.name)?",
-                     text: "The power button is held until the machine switches off, and pressed again a few seconds later to start it. Anything not saved on \(t.name) is lost. The server finishes the cycle even if this Mac disconnects.", button: "Power Cycle")
-    }
-    @objc func powerCancel() { if let t = target, t.powerStep != nil { sendPower("cancel", to: t) } }
+    /// Stop a power cycle before it switches the machine on again, which leaves the machine off
+    /// (see `PowerCycle.stopTitle`).
+    @objc func powerCancel() { if let t = target, canStopCycle { sendPower("cancel", to: t) } }
     /// Wake-on-LAN, sent by the server on its own network. It needs no control of the target, and harms nothing.
     @objc func powerWake() {
-        guard let t = target, t.wake == true else { return }
+        guard let t = target, t.wake == true, t.viewOnly != true else { return }
         client?.send(.power(PowerAction(tid: t.tid, action: "wake")))
         flash(HUDMessage(symbol: "sunrise", text: "Wake signal sent to \(t.name)", detail: "A machine that was asleep or off can take a minute to show a picture."))
     }
@@ -868,11 +910,36 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     // MARK: control
 
     /// What the control command does now, which is also what it is called.
-    var controlTitle: String { haveControl ? "Release Control" : heldByOther ? "Take Control from Another Viewer" : "Take Control" }
+    var controlTitle: String { haveControl ? "Release Control" : heldByOther ? "Take Control from Another Viewer…" : "Take Control" }
     /// Take control, or give it up. Taking it from another viewer is said in the command's name
-    /// (`controlTitle`), so choosing it is asking for exactly that.
+    /// (`controlTitle`) and asked about first (`takeControl`).
     @objc func toggleControl() { if haveControl { releaseControl() } else { takeControl() } }
-    @objc func takeControl() { if let t = target { client?.send(.controlRequest(ControlRequest(tid: t.tid, force: true))) } }
+    /// Take control of the target on show. Control nobody holds is simply taken. From another
+    /// viewer it is taken only once the person has said so: the other loses the keyboard and
+    /// pointer in the middle of whatever they were doing.
+    @objc func takeControl() {
+        guard let t = target, t.viewOnly != true else { return }
+        guard heldByOther else { client?.send(.controlRequest(ControlRequest(tid: t.tid, force: false))); return }
+        let a = NSAlert()
+        a.messageText = "Take control of \(t.name) from another viewer?"
+        a.informativeText = "Someone else is using its keyboard and pointer. They lose both at once, part-way through whatever they are doing, and are told that another viewer took control."
+        a.addButton(withTitle: "Take Control"); a.addButton(withTitle: "Cancel")
+        sheet(a) { [weak self] in
+            guard let self else { return }
+            guard $0 == .alertFirstButtonReturn, self.target?.tid == t.tid, !self.haveControl else { self.wantsCapture = false; return }
+            self.client?.send(.controlRequest(ControlRequest(tid: t.tid, force: true)))
+        }
+    }
+
+    /// Something that needs control was asked for while another viewer has it. Control is not
+    /// taken from them for it on the quiet: say who has it, and offer the question.
+    /// - Returns: true if that is so, and the thing asked for should not go ahead.
+    private func heldBack(from what: String) -> Bool {
+        guard otherInControl, let t = target else { return false }
+        flash(HUDMessage(symbol: "person.2", text: "Another viewer is in control of \(t.name)", detail: "Take control to \(what).",
+                         buttons: [.init(title: "Take Control…") { [weak self] in self?.view.hud.endFlash(); self?.takeControl() }]), for: 8)
+        return true
+    }
     @objc func releaseControl() { if let t = target { setPointerCapture(false); releaseEverything(); client?.send(.controlRelease(TargetRef(tid: t.tid))) } }
 
     /// The Send Keys menu: combinations macOS keeps for itself or that would be dangerous to press
@@ -889,9 +956,9 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     }
     /// Exact transfer, any characters, but only where matrix-clipd runs on the target.
     @objc func sendClipboard() {
-        guard let t = target else { return }
+        guard let t = target, !heldBack(from: "send it the clipboard") else { return }
         guard let text = clipboardText() else { return }
-        if !haveControl { client?.send(.controlRequest(ControlRequest(tid: t.tid, force: true))) }
+        if !haveControl { client?.send(.controlRequest(ControlRequest(tid: t.tid, force: false))) }
         client?.send(.clipboardSet(ClipboardText(tid: t.tid, text: text)))
     }
 
@@ -916,7 +983,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
 
     /// Check first what the target's layout cannot type, and only then type.
     @objc func pasteClipboard() {
-        guard let t = target, let text = clipboardText() else { return }
+        guard let t = target, !heldBack(from: "type the clipboard"), let text = clipboardText() else { return }
         guard pendingPaste == nil, typing == nil else { return }               // one at a time: the answer must match its question
         let ask = { [weak self] in
             guard let self, self.target?.tid == t.tid, self.pendingPaste == nil else { return }
@@ -946,7 +1013,9 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         let text = pending.text
         let go = { [weak self] in
             guard let self, self.target?.tid == t.tid else { return }
-            if !self.haveControl { self.client?.send(.controlRequest(ControlRequest(tid: t.tid, force: true))) }
+            // Control nobody holds is taken with it. If another viewer took it meanwhile the server
+            // refuses the paste, which is said, rather than typing into the middle of their work.
+            if !self.haveControl { self.client?.send(.controlRequest(ControlRequest(tid: t.tid, force: false))) }
             self.client?.send(.paste(Paste(tid: t.tid, text: text, dryRun: false)))
             self.typing = (t.tid, r.typed); self.updateSticky()
         }
@@ -973,8 +1042,11 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             guard let self, let client else { DispatchQueue.main.async { done(nil) }; return }
             if let g = self.grab { g.add(done); return }
             guard let info = self.streamInfo, info.tid == t.tid else { DispatchQueue.main.async { done(nil) }; return }
-            let g = FrameGrab(codec: info.codec, done: done) { [weak self, weak client] g in
-                client?.queue.async { if self?.grab === g { self?.grab = nil } }
+            // Let go of on the queue it is kept on, which outlives the connection: a still that ends
+            // after the connection has gone must not stay behind and answer for every later one.
+            let queue = client.queue
+            let g = FrameGrab(codec: info.codec, done: done) { [weak self] g in
+                queue.async { if self?.grab === g { self?.grab = nil } }
             }
             self.grab = g
             // The server answers keyframe requests only every so often: ask again until one has come.
@@ -985,6 +1057,14 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 }
             }
         }
+    }
+
+    /// Give up the still being taken (network queue): the stream it was to come from is gone, with
+    /// the connection, the target or the display. Whoever asked for it is told there is none.
+    private func dropGrab() {
+        let g = grab
+        grab = nil
+        g?.cancel()
     }
 
     private func noPicture() {
@@ -1167,8 +1247,10 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                                           buttons: [.init(title: "Stop") { [weak self] in self?.cancelPaste() }],
                                           announcement: "Typing \(typing.count) characters. Press Escape to stop."))
         } else if isIn, let t = target, let step = t.powerStep {
-            view.hud.setSticky(HUDMessage(spinner: true, text: "Power cycling \(t.name)", detail: PowerCycle.describe(step: step),
-                                          buttons: [.init(title: "Cancel") { [weak self] in self?.powerCancel() }]))
+            // The way out is named for what it does, and offered only to whoever may press the
+            // target's buttons without taking them from someone: stopping leaves the machine off.
+            let stop = canStopCycle ? PowerCycle.stopTitle(step: step).map { [HUDMessage.Button(title: $0) { [weak self] in self?.powerCancel() }] } : nil
+            view.hud.setSticky(HUDMessage(spinner: true, text: "Power cycling \(t.name)", detail: PowerCycle.describe(step: step), buttons: stop ?? [], announcement: ""))
         } else if pointerCaptured {
             view.hud.setSticky(HUDMessage(symbol: "cursorarrow.motionlines", text: "Pointer captured", detail: "Press and release ⌃⌥⌘ to release it.",
                                           announcement: "Pointer captured. Press and release Control, Option and Command together to release it."))
@@ -1246,12 +1328,12 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 self.pictureSeen = seen
                 self.refreshStatus()
                 // "No signal" stays up for as long as it is true; a still screen (0 fps) is something else.
-                if self.noSignal { self.stats = StreamStats(); self.subtitle = self.noSignalText ?? "No signal"; return }
+                if self.noSignal { self.stats = StreamStats(); self.showStreamLine(self.noSignalText ?? "No signal"); return }
                 self.stats = stats
                 // The codec and the rest are a click away, behind the signal bars.
                 var parts = self.displays.count > 1 ? [self.currentDisplay?.name ?? ""] : []
                 if info != nil { parts += ["\(stats.width) × \(stats.height)", "\(fps) fps"] + (stats.p50.map { [StreamStats.milliseconds($0)] } ?? []) }
-                self.subtitle = parts.filter { !$0.isEmpty }.joined(separator: " · ")
+                self.showStreamLine(parts.filter { !$0.isEmpty }.joined(separator: " · "))
             }
             self.ticks += 1
             // Often at first, to find a clean exchange quickly; then now and then to keep the clock offset fresh.

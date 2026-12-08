@@ -341,3 +341,76 @@ import CoreGraphics
         #expect(RecognisedText.lines([]).isEmpty)
     }
 }
+
+@Suite struct PowerQuestionTests {
+    @Test func aShortPressIsAskedAboutOnlyWhereItCouldSwitchAMachineOffOrTakeControl() {
+        // Off or asleep, and nobody's: it is what starts the machine, and needs no question.
+        #expect(PowerQuestion.press(target: "Build server", showingPicture: false, heldByOther: false) == nil)
+        // Showing a picture: it is running, and a press begins a shutdown.
+        let running = PowerQuestion.press(target: "Build server", showingPicture: true, heldByOther: false)
+        #expect(running?.title == "Press the power button of Build server?" && running?.button == "Press Power Button")
+        #expect(running?.text.contains("shut down or sleep") == true && running?.text.contains("Another viewer") == false)
+        // Somebody else is working on it: it says so, whatever the machine is doing.
+        for showing in [false, true] {
+            let taken = PowerQuestion.press(target: "Build server", showingPicture: showing, heldByOther: true)
+            #expect(taken?.text.hasSuffix("\n\nAnother viewer is in control of Build server. This takes control from them.") == true)
+            #expect(taken?.text.contains("is running") == showing)
+        }
+    }
+    @Test func theOnesThatCutPowerAlwaysAskAndSayWhenControlIsTaken() {
+        let sheets = [PowerQuestion.hold, PowerQuestion.reset, PowerQuestion.cycle]
+        for make in sheets {
+            let free = make("Lab", false), taken = make("Lab", true)
+            #expect(free.text.contains("Anything not saved on Lab is lost") && !free.text.contains("Another viewer"))
+            #expect(taken.title == free.title && taken.button == free.button && taken.text == free.text + "\n\n" + PowerQuestion.takeover("Lab"))
+        }
+        #expect(sheets.map { $0("Lab", false).button } == ["Force Off", "Reset", "Power Cycle"])
+        #expect(PowerQuestion.cycle(target: "Lab", heldByOther: false).text.contains("stopping it part-way leaves Lab switched off"))
+    }
+    @Test func stoppingACycleIsCalledWhatItDoes() {
+        // The hold cannot be taken back: stopping leaves the machine off, and is named for that.
+        #expect(PowerCycle.stopTitle(step: "off") == "Leave Off" && PowerCycle.stopTitle(step: "wait") == "Leave Off")
+        #expect(PowerCycle.stopTitle(step: "on") == nil)                    // the press that starts it is already under way
+        #expect(PowerCycle.announcement(step: "off", canStop: true) == "Holding the power button to switch off. Leave Off stops here and leaves it switched off.")
+        #expect(PowerCycle.announcement(step: "off", canStop: false) == "Holding the power button to switch off.")
+        #expect(PowerCycle.announcement(step: "on", canStop: true) == "Pressing the power button to switch on.")
+    }
+}
+
+@Suite struct PasteErrorTests {
+    @Test func onlyAnswersAboutAPasteEndOne() {
+        for code in ["layout", "too_large", "hid_unavailable", "no_control", "no_target", "busy"] { #expect(PasteErrors.endsPaste(code), "\(code)") }
+        // Something else went wrong while the text is still being typed: it goes on, and so does its Stop button.
+        for code in ["no_power", "confirm", "no_daemon", "no_codec", "bad_message", "unexpected", "server_error", "no_wake", "no_recording", "recording_stopped", "no_display", ""] {
+            #expect(!PasteErrors.endsPaste(code), "\(code)")
+        }
+    }
+}
+
+@Suite struct HUDPlacementTests {
+    @Test func marksGoBesideThePictureWhereThereIsRoom() {
+        // A 24-point badge in a 60-point strip above the picture: in the middle of the strip, off the picture.
+        #expect(HUDPlacement.edgeOffset(item: 24, band: 60, inset: 10) == (18, false))
+        #expect(HUDPlacement.edgeOffset(item: 24, band: 36, inset: 10) == (6, false))             // it just fits, with its margins
+        #expect(HUDPlacement.edgeOffset(item: 24, band: 35, inset: 10) == (6, false))             // a little less than it would like, but still off the picture
+        #expect(HUDPlacement.edgeOffset(item: 40, band: 80, inset: 24) == (20, false))
+        #expect(HUDPlacement.edgeOffset(item: 52, band: 60, inset: 24) == (6, false))             // a two-line pill
+        // A strip too narrow for it: as far into the strip as it goes, and over the picture by the rest,
+        // where it will have to make way for the pointer.
+        #expect(HUDPlacement.edgeOffset(item: 24, band: 20, inset: 10) == (6, true))
+        #expect(HUDPlacement.edgeOffset(item: 52, band: 10, inset: 24) == (14, true))
+        // The picture fills the view (or is larger, at actual size): where it always was.
+        #expect(HUDPlacement.edgeOffset(item: 24, band: 0, inset: 10) == (10, true))
+        #expect(HUDPlacement.edgeOffset(item: 24, band: -200, inset: 10) == (10, true))
+        #expect(HUDPlacement.edgeOffset(item: 52, band: 0, inset: 24) == (24, true))
+    }
+    @Test func aMarkOverThePictureMakesWayForThePointer() {
+        let badge = CGRect(x: 400, y: 566, width: 110, height: 24)
+        #expect(HUDPlacement.yields(to: CGPoint(x: 450, y: 580), frame: badge))                   // on it
+        #expect(HUDPlacement.yields(to: CGPoint(x: 380, y: 545), frame: badge))                   // coming up to it
+        #expect(!HUDPlacement.yields(to: CGPoint(x: 450, y: 500), frame: badge))
+        #expect(!HUDPlacement.yields(to: CGPoint(x: 100, y: 580), frame: badge))
+        #expect(!HUDPlacement.yields(to: nil, frame: badge))                                      // captured, or over another window
+        #expect(!HUDPlacement.yields(to: .zero, frame: .zero))                                    // not laid out yet
+    }
+}

@@ -366,7 +366,10 @@ started with `--no-pairing-prompt` (then only links pair).
   control taken by another viewer, keyboard and pointer on this Mac or on the target, the target's
   clipboard copied to this Mac, no sound. They stay up while they are true for a captured pointer
   (with the way out) and for a paste being typed. In the middle: waiting for the picture, no
-  signal, and reconnecting. VoiceOver reads them out.
+  signal, and reconnecting. VoiceOver reads them out. They sit in the black bars beside the
+  picture where the window leaves room for them; where the picture fills the window, the ones
+  that stay up fade while the pointer is near them, so that they never hide the target's menu
+  bar or Dock from the hand that is reaching for it.
 - If the connection drops, the last picture is dimmed and Matrix reconnects by itself, after 2, 4,
   8 and then every 15 seconds; Try Now does not wait, and Disconnect gives up. A Mac that refuses
   for good keeps its place, with the reason and Try Again over its picture.
@@ -402,15 +405,15 @@ target does not have is not shown for it. From the left:
 | **+** | Home, with the address field ready | Matrix > Connect to a Mac… (⌘K) |
 | **Target** | The Mac's other targets, where it has several | Target |
 | **Display** | The target's other displays, where it has several: two or three side by side, more in a pop-up. The choice is kept for as long as the Mac stays open. | Target > Displays (⌥⌘1…⌥⌘9) |
-| **Recording** | A red dot and "Recording" while the server records the screen on show | |
+| **Recording** | A red dot and "Recording" while the server records the screen on show; the window's subtitle says so too | |
 | **Signal bars** | Connection quality (below); click for the figures | View > Connection Quality (⌥⌘I) |
-| **Hand** | Take Control, or Release Control once you have it (the hand is then filled, in the accent colour). While another viewer has control it reads Take Control from Another Viewer, and does that. | Control > Take Control (⇧⌘C) |
+| **Hand** | Take Control, or Release Control once you have it (the hand is then filled, in the accent colour). While another viewer has control it reads Take Over (Take Control from Another Viewer… in the menu), and asks before it takes control from them. Dimmed for a view-only client. | Control > Take Control (⇧⌘C) |
 | **Clipboard** | Type Clipboard on Target | Control (⇧⌘V) |
 | **Keyboard** | Send Keys | Control > Send Keys |
 | **Speaker** | Sound on or off: crossed out while off | Control > Play Target Audio (⇧⌘A) |
-| **Record** | Start or stop a recording on the server (see Recording), where the server allows it | Control > Start Recording (⇧⌘R) |
+| **Record** | Start or stop a recording on the server (see Recording), where the server allows this client to | Control > Start Recording (⇧⌘R) |
 | **Camera** | Save Screenshot, Copy Screenshot, Copy Text from Screen | View (⇧⌘S, ⌃⇧⌘S, ⇧⌘T) |
-| **Power** | The power menu (below), where the target has power buttons or Wake-on-LAN | Power |
+| **Power** | The power menu (below), where the target has power buttons or Wake-on-LAN and this client may use them | Power |
 
 View > Customize Toolbar… rearranges it. Apart from ⇧⌘V, these shortcuts are the viewer's only
 while the keyboard is on this Mac (on Home, or after the ⌃⌥⌘ escape): while a target has the
@@ -423,14 +426,28 @@ work either way.
   lists the latency (median and 95th percentile), frame rate, resolution, codec, bitrate as
   received, missed frames and decode errors, and follows the stream while it is open.
 - **Recording.** While the screen on show is being recorded, whoever started it, a red dot with
-  "Recording" stays at the top of the picture and in the toolbar, and a dot marks the Mac in the
-  sidebar and the full-screen tabs. A message (read out by VoiceOver) says when a recording
-  starts or stops. With several displays, Record acts on the display on show.
-- **Power.** Press Power Button is a short press, and Wake sends the Wake-on-LAN packet; neither
-  asks. Force Off (the button held for six seconds), Reset and Power Cycle cut the machine's
-  power, so each asks first, in a sheet where Return does nothing and Esc cancels. A power cycle shows its steps
-  along the bottom of the picture, to everyone watching, with Cancel; Power > Cancel Power Cycle
-  does the same. The buttons belong to whoever is in control, so using them takes control.
+  "Recording" stays in the toolbar and at the top of the window (above the picture where there
+  is room, and otherwise over it, fading while the pointer is near), the window's subtitle begins
+  with "Recording", and a dot marks the Mac in the sidebar and the full-screen tabs. A message
+  (read out by VoiceOver) says when a recording starts or stops, and when the server had to stop
+  one (a full disk, say) it says why. With several displays, Record acts on the display on show.
+  Record is offered only where the server lets this client record (see Recording).
+- **Power.** Wake, first in the menu and apart from the rest, sends the Wake-on-LAN packet; it
+  harms nothing and does not ask. Press Power Button is a short press: on a target that shows no
+  picture it starts or wakes the machine at once, and on one that shows a picture, where it
+  would begin a shutdown, it asks first. Force Off (the button held for six seconds), Reset and
+  Power Cycle cut the machine's power, so each always asks, in a sheet where Return does nothing
+  and Esc cancels. The buttons belong to whoever is in control, so using them takes control; if
+  another viewer has it, the sheet says that it will be taken from them, and nothing is ever
+  taken without that question. A power cycle shows its steps along the bottom of the picture, to
+  everyone watching. While the machine is still to be switched on again the message has Leave
+  Off, as does Power > Stop Power Cycle and Leave Off: stopping a cycle does not undo it, the
+  machine stays off until someone presses its power button. Once the last press has begun there
+  is nothing left to stop.
+- **Control.** Nothing takes control from another viewer without asking. Typing the clipboard or
+  sending keys while someone else is in control says so, with Take Control… beside it. A client
+  the server lets look only (`"access": "view"` in its `clients.json`) has no Record or Power
+  items, and its Hand is dimmed.
 - **Screenshots.** Save Screenshot writes the picture as a PNG, at the size it has on the target,
   to the Desktop (or the folder chosen in Settings), named like `Studio Mac Build server
   2026-12-09 at 10.15.30.png`; the message that follows has Show in Finder. Copy Screenshot puts

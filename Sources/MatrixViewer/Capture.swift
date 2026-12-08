@@ -68,6 +68,10 @@ final class FrameGrab {
         }
     }
 
+    /// The stream is gone (the connection dropped, or another target or display is on show): settle
+    /// now, without a picture. One half decoded would be of what is no longer on show.
+    func cancel() { queue.async { self.last = nil; self.finish() } }
+
     private func finish() {
         guard !finished else { return }
         finished = true

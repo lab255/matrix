@@ -254,7 +254,7 @@ final class VideoView: NSView {
     var onRelative: ((Int16, Int16) -> Void)?
     /// Pointer captured: movement is sent as relative deltas and the local pointer stays put.
     /// Needed for targets that ignore absolute pointing devices, such as many firmware setup screens.
-    var relativeMode = false
+    var relativeMode = false { didSet { if relativeMode { hud.pointer = nil } } }
     /// The escape: ⌃⌥⌘ pressed together and released with no other key in between. Always handled
     /// here, never sent on as a shortcut: it gives the keyboard and pointer back to this Mac.
     var onEscape: (() -> Void)?
@@ -313,6 +313,7 @@ final class VideoView: NSView {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         display.frame = geometry.videoRect
         CATransaction.commit()
+        hud.pictureRect = geometry.videoRect
         window?.invalidateCursorRects(for: self)
     }
     override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); needsLayout = true }
@@ -337,9 +338,15 @@ final class VideoView: NSView {
 
     override func updateTrackingAreas() {
         if let tracking { removeTrackingArea(tracking) }
-        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self)
+        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
         addTrackingArea(t); tracking = t
     }
+
+    /// The marks over the picture make way for the pointer, whoever it belongs to just now. A
+    /// captured pointer is parked and hidden, and is nowhere as far as they are concerned.
+    private func track(_ e: NSEvent?) { hud.pointer = relativeMode ? nil : e.map { convert($0.locationInWindow, from: nil) } }
+    override func mouseEntered(with e: NSEvent) { track(e) }
+    override func mouseExited(with e: NSEvent) { track(nil) }
 
     // Keyboard: physical keys, never characters.
     override func keyDown(with e: NSEvent) {
@@ -438,8 +445,8 @@ final class VideoView: NSView {
         if down { buttons |= bit } else { buttons &= ~bit }
         pointer(e); onButtons?(buttons)
     }
-    override func mouseMoved(with e: NSEvent) { if hasFocus { pointer(e) } }
-    override func mouseDragged(with e: NSEvent) { if hasFocus { pointer(e) } }
+    override func mouseMoved(with e: NSEvent) { track(e); if hasFocus { pointer(e) } }
+    override func mouseDragged(with e: NSEvent) { track(e); if hasFocus { pointer(e) } }
     override func rightMouseDragged(with e: NSEvent) { if hasFocus { pointer(e) } }
     override func otherMouseDragged(with e: NSEvent) { if hasFocus { pointer(e) } }
     override func mouseDown(with e: NSEvent) {
@@ -605,7 +612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Test hooks that act on the first open Mac once it shows a picture, to look at (or check) what
     /// otherwise takes a hand on the mouse: `--preview live-quality|live-control|live-record|live-display|live-cycle|
-    /// live-force-off|live-select|live-screenshot|live-ocr`. The last two print what they did.
+    /// live-force-off|live-press|live-select|live-screenshot|live-ocr`. The last two print what they did.
     private func previewLive(_ state: String, _ s: ViewerSession) {
         switch state {
         case "tabs": s.workspace?.savedChanged()
@@ -615,6 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case "live-display": if s.displays.count > 1 { s.showDisplay(s.displays[1].id) }
         case "live-cycle": s.powerCycle()
         case "live-force-off": s.powerHold()
+        case "live-press": s.powerPress()
         case "live-select": s.copyTextFromScreen()
         case "live-screenshot":
             s.saveScreenshotFile { url in print("screenshot: \(url?.path ?? "none")") }

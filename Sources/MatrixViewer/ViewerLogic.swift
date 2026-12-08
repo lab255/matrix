@@ -319,6 +319,93 @@ enum PowerCycle {
         default: return "In progress…"
         }
     }
+
+    /// What stopping the cycle at this step is called, or nil where there is nothing left to stop.
+    /// It is not "Cancel": the hold that switches the machine off cannot be taken back once it has
+    /// begun, so stopping only skips the press that would start it again, and the machine stays off.
+    /// During the last step that press is already under way.
+    static func stopTitle(step: String) -> String? { step == "on" ? nil : "Leave Off" }
+
+    /// The same for VoiceOver, which reads the step and has no button to look at.
+    static func announcement(step: String, canStop: Bool) -> String {
+        let said = describe(step: step).replacingOccurrences(of: "…", with: ".")
+        return canStop && stopTitle(step: step) != nil ? "\(said) Leave Off stops here and leaves it switched off." : said
+    }
+}
+
+/// What the sheet asks before a power button is pressed, and whether it needs asking at all.
+enum PowerQuestion {
+    struct Sheet: Equatable {
+        var title: String, text: String, button: String
+    }
+
+    /// The buttons belong to whoever is in control. Taking control from somebody is never done
+    /// on the quiet: the sheet says so, and what it asks is then also "and take control from them?".
+    static func takeover(_ target: String) -> String { "Another viewer is in control of \(target). This takes control from them." }
+
+    private static func sheet(_ title: String, _ text: String, _ button: String, target: String, heldByOther: Bool) -> Sheet {
+        Sheet(title: title, text: heldByOther ? "\(text)\n\n\(takeover(target))" : text, button: button)
+    }
+
+    /// A short press. On a machine that is off or asleep it is what starts it, and nobody is asked.
+    /// On one that is showing a picture it begins a shutdown (or sleep), which is worth a question;
+    /// so is taking control from someone to do it. Nil: press without asking.
+    static func press(target: String, showingPicture: Bool, heldByOther: Bool) -> Sheet? {
+        guard showingPicture || heldByOther else { return nil }
+        let text = showingPicture
+            ? "\(target) is showing a picture, so it is running. A short press of the power button asks its system to shut down or sleep, as it would for someone standing at the machine."
+            : "A short press of the power button starts a machine that is off, or wakes one that is asleep."
+        return sheet("Press the power button of \(target)?", text, "Press Power Button", target: target, heldByOther: heldByOther)
+    }
+
+    static func hold(target: String, heldByOther: Bool) -> Sheet {
+        sheet("Force \(target) off?", "The power button is held for six seconds, until the machine cuts its power. Anything not saved on \(target) is lost.", "Force Off",
+              target: target, heldByOther: heldByOther)
+    }
+
+    static func reset(target: String, heldByOther: Bool) -> Sheet {
+        sheet("Reset \(target)?", "The reset button is pressed and the machine restarts at once. Anything not saved on \(target) is lost.", "Reset",
+              target: target, heldByOther: heldByOther)
+    }
+
+    static func cycle(target: String, heldByOther: Bool) -> Sheet {
+        sheet("Power cycle \(target)?", "The power button is held until the machine switches off, and pressed again a few seconds later to start it. Anything not saved on \(target) is lost. The server finishes the cycle even if this Mac disconnects; stopping it part-way leaves \(target) switched off.", "Power Cycle",
+              target: target, heldByOther: heldByOther)
+    }
+}
+
+/// Which of the server's error codes are about a paste: the answer to a dry run, or to the typing
+/// itself. Only those end a paste that is waiting or under way. Any other error (the power
+/// buttons are not wired, a display is gone) leaves it typing, and its Stop button with it.
+enum PasteErrors {
+    static let codes: Set<String> = ["layout", "too_large", "hid_unavailable", "no_control", "no_target", "busy"]
+    static func endsPaste(_ code: String) -> Bool { codes.contains(code) }
+}
+
+/// Where the marks that sit over the picture go: the recording badge along the top, the pills
+/// along the bottom. A target's menu bar or taskbar is at one of those edges, so they keep off
+/// the picture where they can and get out of the pointer's way where they cannot.
+enum HUDPlacement {
+    /// How far from the edge of the view an item goes, and whether it then lies over the picture.
+    /// - Parameters:
+    ///   - item: the item's height.
+    ///   - band: the black strip between that edge of the view and the picture (none, or less, when the picture fills the view).
+    ///   - inset: how far from the edge it goes when the picture fills the view.
+    ///   - margin: the least room to leave between it and the edge of the view.
+    static func edgeOffset(item: CGFloat, band: CGFloat, inset: CGFloat, margin: CGFloat = 6) -> (offset: CGFloat, overPicture: Bool) {
+        let band = max(0, band)
+        // Room to spare: in the middle of the strip.
+        if band >= item + 2 * margin { return ((band - item) / 2, false) }
+        // Otherwise as far into the strip as it will go, so that it covers as little of the picture as it can.
+        let offset = max(margin, inset - band)
+        return (offset, offset + item > band)
+    }
+
+    /// The pointer is on the item or close to it, so the item should let what is under it show.
+    static func yields(to pointer: CGPoint?, frame: CGRect, reach: CGFloat = 28) -> Bool {
+        guard let pointer, !frame.isEmpty else { return false }
+        return frame.insetBy(dx: -reach, dy: -reach).contains(pointer)
+    }
 }
 
 /// Text found in a picture, put back into reading order.

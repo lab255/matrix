@@ -28,6 +28,9 @@ enum HUD {
     /// How long a passing message stays up.
     static let flash: TimeInterval = 2.5
 
+    /// How much of a mark stays when it has made way for the pointer: enough to see that it is there.
+    static let yielded: CGFloat = 0.18
+
     static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     static var reduceTransparency: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
     static var increaseContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
@@ -155,9 +158,12 @@ final class HUDPill: NSView {
     @objc private func pressed(_ sender: NSButton) { if actions.indices.contains(sender.tag) { actions[sender.tag]() } }
 }
 
-/// A small mark that stays at the top of the picture for as long as it is true: the screen is
-/// being recorded. Dark glass like the pills, and small enough to hide next to nothing.
+/// A small mark that stays at the top of the view for as long as it is true: the screen is being
+/// recorded. Dark glass like the pills. It sits above the picture where there is room, and
+/// otherwise at its top edge, where it fades when the pointer comes near (see `HUDOverlay`).
 final class HUDBadge: NSView {
+    static let height: CGFloat = 24
+
     init(text: String, dot: NSColor) {
         super.init(frame: .zero)
         appearance = NSAppearance(named: .darkAqua)
@@ -192,7 +198,7 @@ final class HUDBadge: NSView {
             backdrop.topAnchor.constraint(equalTo: topAnchor), backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
             backdrop.leadingAnchor.constraint(equalTo: leadingAnchor), backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10), row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor), heightAnchor.constraint(equalToConstant: 24),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor), heightAnchor.constraint(equalToConstant: HUDBadge.height),
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
@@ -224,7 +230,22 @@ final class RecordingDot: NSView {
 /// (control gained, clipboard copied) or is going on (pointer captured, typing).
 ///
 /// Clicks pass through to the view underneath, except on a pill's buttons.
+///
+/// The top and bottom edges of a picture are where the target keeps its menu bar, Dock or
+/// taskbar. What stays up there (the recording mark, a captured pointer's way out, a paste being
+/// typed) goes in the black strip beside the picture when the picture leaves one. Where it has to
+/// lie over the picture it fades almost away while the pointer is near, so that what is under it
+/// can be seen and clicked. A pill with buttons stays as it is: the pointer is on its way to them.
 final class HUDOverlay: NSView {
+    /// Where the picture is in the view; the rest is black. Kept up to date by the view.
+    var pictureRect = CGRect.zero { didSet { if pictureRect != oldValue { place() } } }
+    /// Where the pointer is over the view; nil when it is elsewhere, or captured and hidden.
+    var pointer: CGPoint? { didSet { if pointer != oldValue { yield() } } }
+    private var badgeTop: NSLayoutConstraint?, bottomEdge: NSLayoutConstraint?
+    private var badgeOverPicture = false, bottomOverPicture = false
+    /// The marks that have made way for the pointer.
+    private var yielding = Set<ObjectIdentifier>()
+
     private let dim = NSView()
     private var blur: NSVisualEffectView?
     private var centre: HUDPill?
@@ -305,10 +326,58 @@ final class HUDOverlay: NSView {
         guard let text else { return }
         let b = HUDBadge(text: text, dot: .systemRed)
         addSubview(b)
-        NSLayoutConstraint.activate([b.centerXAnchor.constraint(equalTo: centerXAnchor), b.topAnchor.constraint(equalTo: topAnchor, constant: 10)])
-        badge = b
+        let top = b.topAnchor.constraint(equalTo: topAnchor, constant: 10)
+        NSLayoutConstraint.activate([b.centerXAnchor.constraint(equalTo: centerXAnchor), top])
+        badge = b; badgeTop = top
+        place()
         b.alphaValue = 0
-        NSAnimationContext.runAnimationGroup { $0.duration = HUD.appear; b.animator().alphaValue = 1 }
+        NSAnimationContext.runAnimationGroup { $0.duration = HUD.appear; b.animator().alphaValue = alpha(for: b) }
+    }
+
+    // MARK: keeping off the picture
+
+    override func layout() {
+        super.layout()
+        place()
+    }
+
+    /// Put the badge and the bottom pill in the strips above and below the picture where they
+    /// fit, and over its edges where they do not.
+    private func place() {
+        // Over Home there is no picture to keep off: everything stays where it always was.
+        let picture = pictureRect.isEmpty ? bounds : pictureRect
+        if let badgeTop, badge != nil {
+            let p = HUDPlacement.edgeOffset(item: HUDBadge.height, band: bounds.maxY - picture.maxY, inset: 10)
+            if badgeTop.constant != p.offset { badgeTop.constant = p.offset }
+            badgeOverPicture = p.overPicture
+        }
+        if let bottomEdge, let bottom {
+            let p = HUDPlacement.edgeOffset(item: bottom.fittingSize.height, band: picture.minY - bounds.minY, inset: 24)
+            if bottomEdge.constant != -p.offset { bottomEdge.constant = -p.offset }
+            bottomOverPicture = p.overPicture
+        }
+        yield()
+    }
+
+    /// How visible a mark should be now: all there, or nearly gone because it lies over the
+    /// picture and the pointer is at it.
+    private func alpha(for mark: NSView) -> CGFloat {
+        let over = mark === badge ? badgeOverPicture : bottomOverPicture
+        let wanted = (mark as? HUDPill)?.message.buttons.isEmpty == false
+        return over && !wanted && !pictureRect.isEmpty && HUDPlacement.yields(to: pointer, frame: mark.frame) ? HUD.yielded : 1
+    }
+
+    /// Fade the marks the pointer has come to, and bring back the ones it has left.
+    private func yield() {
+        for mark in [badge, bottom].compactMap({ $0 as NSView? }) {
+            let id = ObjectIdentifier(mark), away = alpha(for: mark) < 1
+            guard away != yielding.contains(id) else { continue }
+            if away { yielding.insert(id) } else { yielding.remove(id) }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = HUD.reduceMotion ? 0 : 0.15
+                mark.animator().alphaValue = away ? HUD.yielded : 1
+            }
+        }
     }
 
     // MARK: the bottom
@@ -344,12 +413,13 @@ final class HUDOverlay: NSView {
         guard let message else { return }
         let pill = HUDPill(message)
         addSubview(pill)
+        let edge = pill.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -24)
         NSLayoutConstraint.activate([
-            pill.centerXAnchor.constraint(equalTo: centerXAnchor),
-            pill.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -24),
+            pill.centerXAnchor.constraint(equalTo: centerXAnchor), edge,
             pill.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32),
         ])
-        bottom = pill
+        bottom = pill; bottomEdge = edge
+        place()
         present(pill, rising: true)
         HUD.announce(message.announcement ?? message.text, in: self)
     }
@@ -369,12 +439,13 @@ final class HUDOverlay: NSView {
             context.duration = HUD.appear
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             context.allowsImplicitAnimation = true
-            pill.animator().alphaValue = 1
+            pill.animator().alphaValue = alpha(for: pill)
             if move { pill.layer?.setAffineTransform(.identity) }
         }
     }
 
     private func dismiss(_ pill: NSView) {
+        yielding.remove(ObjectIdentifier(pill))
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = HUD.leave
             pill.animator().alphaValue = 0
