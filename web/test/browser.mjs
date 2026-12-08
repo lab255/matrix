@@ -93,6 +93,16 @@ await page.click('#control');
 await page.waitForFunction(() => document.getElementById('control').textContent === 'Take control');
 ok('releases control');
 
+// Recording is the server's doing; the page starts and stops it, and shows it for as long as it runs.
+assert.ok(await page.isHidden('#rec'));
+await page.click('#keys summary'); await page.click('#record');
+await page.waitForSelector('#rec', { state: 'visible' });
+await page.click('#keys summary');
+assert.equal(await page.textContent('#record'), 'Stop recording');
+await page.click('#record');
+await page.waitForSelector('#rec', { state: 'hidden' });
+ok('recording: starts and stops from the menu, and is shown while it runs');
+
 await page.reload();
 await page.waitForFunction(() => /Test pattern/.test(document.getElementById('status').textContent), null, { timeout: 10000 });
 ok('reconnects after a reload using the stored pairing');

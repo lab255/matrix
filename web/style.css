@@ -5,6 +5,7 @@ body { display: flex; flex-direction: column; }
 header { display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: var(--bar); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 header .spacer { flex: 1; }
 #status { color: var(--dim); font-variant-numeric: tabular-nums; }
+#rec { color: #ff5c5c; font-weight: 600; }
 button, select, summary { font: inherit; color: var(--fg); background: #262d37; border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
 button:hover, summary:hover { border-color: var(--accent); }
 button.active { background: var(--accent); border-color: var(--accent); color: #06121f; }

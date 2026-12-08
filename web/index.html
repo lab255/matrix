@@ -10,6 +10,8 @@
 <header>
   <strong>Matrix</strong>
   <select id="targets" title="Target" hidden></select>
+  <select id="displays" title="Display" hidden></select>
+  <span id="rec" hidden title="The server is recording this target's picture, including anything typed on screen">● Recording</span>
   <span id="status">Starting…</span>
   <span class="spacer"></span>
   <button id="control" hidden>Take control</button>
@@ -31,6 +33,12 @@
       <li class="power" hidden><button data-power="press">Press power button</button></li>
       <li class="power" hidden><button data-power="hold">Hold power button (force off)…</button></li>
       <li class="power" hidden><button data-power="reset">Press reset button…</button></li>
+      <li class="power" hidden><button data-power="cycle">Power cycle (off, then on)…</button></li>
+      <li class="cycling" hidden><button data-power="cancel">Cancel power cycle</button></li>
+      <li class="wake" hidden><hr></li>
+      <li class="wake" hidden><button data-power="wake">Wake (Wake-on-LAN)</button></li>
+      <li class="record" hidden><hr></li>
+      <li class="record" hidden><button id="record">Start recording</button></li>
     </menu>
   </details>
   <button id="audio" hidden title="Play the target's sound">Sound</button>

@@ -12,6 +12,7 @@ const CODECS = {
   h264: 'avc1.64002A',              // H.264 High, level 4.2
 };
 
+let display = null;                                // id of the display being shown; null is the target's first
 let session = null, target = null, targets = [], stream = null, decoder = null, paired = false, buttonsDown = 0;
 let controlling = false, controlEpoch = 0 /* counts every change of control, reconnect and target switch */, needKeyframe = true, clockOffset = null, bestRtt = Infinity;
 let framesShown = 0, latencySum = 0, latencyCount = 0, pendingPaste = null, noVideo = false, noSignal = false, lastCodecs = [];
@@ -143,10 +144,9 @@ function select(t, codecs) {
   pendingPaste = null;
   // Its last picture goes too: showing one machine while typing into another would be dangerous.
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-  target = t; controlling = false; controlEpoch++; stream = null; noSignal = !t.video;
+  target = t; controlling = false; controlEpoch++; stream = null; display = null;
   for (const id of ['control', 'paste', 'keys', 'lock', 'fullscreen']) $(id).hidden = false;
-  $('clip').hidden = !t.daemon;                     // exact clipboard transfer only works with the daemon on the target
-  $('audio').hidden = !t.audio; showPower(t.power);
+  showTarget(t);
   updateButtons();
   if (!codecs.length) {
     // No usable decoder: keep the (black) screen so keyboard, pointer and paste still work.
@@ -155,12 +155,49 @@ function select(t, codecs) {
     return;
   }
   noVideo = false; lastCodecs = codecs;
-  session.sendControl({ t: 'subscribe', tid: t.tid, codecs });
+  subscribe();
 }
+
+/** Ask for the picture of the display chosen (the target's first, unless another was picked). */
+function subscribe() {
+  const m = { t: 'subscribe', tid: target.tid, codecs: lastCodecs };
+  if (display !== null) m.display = display;
+  session?.sendControl(m);
+}
+
+/** Show what the target offers and what state it is in: its displays, buttons that will work, whether it is recorded. */
+function showTarget(t) {
+  const displays = t.displays ?? [];
+  if (display !== null && !displays.some((d) => d.id === display)) display = null;
+  const shown = displays.find((d) => d.id === display) ?? displays[0] ?? t;
+  noSignal = !shown.video;
+  const sel = $('displays');
+  sel.replaceChildren(...displays.map((d) => new Option(d.recording ? `${d.name} ●` : d.name, d.id)));
+  if (displays.length) sel.value = shown.id;
+  sel.hidden = displays.length < 2;
+  $('clip').hidden = !t.daemon;                     // exact clipboard transfer only works with the daemon on the target
+  $('audio').hidden = !t.audio;
+  const menu = (cls, on) => { for (const li of document.querySelectorAll(`#keys .${cls}`)) li.hidden = !on; };
+  menu('power', t.power); menu('cycling', !!t.powerStep); menu('wake', !!t.wake); menu('record', !!t.canRecord);
+  $('record').textContent = t.recording ? 'Stop recording' : 'Start recording';
+  $('rec').hidden = !t.recording;                   // everyone watching sees it, whoever started it
+  if (t.powerStep) setStatus(`${t.name}: power cycle, ${{ off: 'switching off', wait: 'waiting', on: 'switching on' }[t.powerStep] ?? t.powerStep}…`);
+  else if (noSignal) setStatus(`${t.name}: no signal`);
+}
+
+// Another display of the same target: the same as subscribing again, and its last picture must not linger.
+$('displays').onchange = () => {
+  display = $('displays').value;
+  stream = null;
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  showTarget(target);
+  if (!noVideo) subscribe();
+};
 
 function onControl(m) {
   switch (m.t) {
     case 'stream':
+      if (!target || m.tid !== target.tid) break;
       stream = m; needKeyframe = true;
       canvas.width = m.width; canvas.height = m.height;
       canvas.hidden = false; message.hidden = true;
@@ -173,10 +210,7 @@ function onControl(m) {
       const i = targets.findIndex((t) => t.tid === m.tid);
       if (i >= 0) targets[i] = m;
     }
-      if (target && m.tid === target.tid) {
-        target = m; noSignal = !m.video; $('clip').hidden = !m.daemon; $('audio').hidden = !m.audio; showPower(m.power);
-        if (noSignal) setStatus(`${m.name}: no signal`);
-      }
+      if (target && m.tid === target.tid) { target = m; showTarget(m); }
       break;
     case 'pong':
       // Server clock minus local clock, assuming the round trip is symmetric.
@@ -205,7 +239,7 @@ function onControl(m) {
       // No picture yet (no signal, or the server is waiting for camera access): keep asking.
       if (m.code === 'no_signal' && target) {
         const t = target;
-        setTimeout(() => { if (target?.tid === t.tid && !stream) session?.sendControl({ t: 'subscribe', tid: t.tid, codecs: lastCodecs }); }, 2000);
+        setTimeout(() => { if (target?.tid === t.tid && !stream) subscribe(); }, 2000);
       }
       break;
   }
@@ -399,16 +433,27 @@ $('fullscreen').onclick = async () => {
   canvas.focus();
 };
 
-const showPower = (on) => { for (const li of document.querySelectorAll('#keys .power')) li.hidden = !on; };
+const powerQuestions = {
+  hold: 'Hold the power button until the machine switches off',
+  reset: 'Press the reset button',
+  cycle: 'Switch the machine off with the power button, then on again',
+};
 for (const b of document.querySelectorAll('#keys button[data-power]')) {
   b.onclick = () => {
     const action = b.dataset.power;
     $('keys').open = false;
-    if (action !== 'press' && !confirm(`${action === 'hold' ? 'Hold the power button until the machine switches off' : 'Press the reset button'}?\n\n${target.name} will lose whatever it has not saved.`)) return;
+    // Waking sends nothing to the machine's keyboard, so it needs no control of it.
+    if (action === 'wake') { session.sendControl({ t: 'power', tid: target.tid, action }); toast(`Wake packet sent to ${target.name}`); return; }
+    if (powerQuestions[action] && !confirm(`${powerQuestions[action]}?\n\n${target.name} will lose whatever it has not saved.`)) return;
     if (!controlling) session.sendControl({ t: 'control.request', tid: target.tid, force: true });
-    session.sendControl({ t: 'power', tid: target.tid, action });
+    // The server runs a power cycle to its end by itself, and only once the person has said yes.
+    session.sendControl(action === 'cycle' ? { t: 'power', tid: target.tid, action, confirm: true } : { t: 'power', tid: target.tid, action });
   };
 }
+$('record').onclick = () => {
+  $('keys').open = false;
+  session.sendControl({ t: 'record', tid: target.tid, on: !target.recording });
+};
 
 for (const b of document.querySelectorAll('#keys button[data-keys]')) {
   b.onclick = () => {
