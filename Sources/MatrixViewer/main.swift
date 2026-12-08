@@ -16,7 +16,8 @@ import MatrixServerMain
 //   Matrix --link 'matrix://host:port?pk=..&token=..'          pair with a link (remembers the server)
 //   --audio                                                    start with the target's sound on
 // Test hooks: --exit-after <seconds> prints statistics as JSON and quits; --audio-volume 0 plays silently;
-//             --appearance light|dark overrides the system's; --preview <state> shows one of Home's banners.
+//             --appearance light|dark overrides the system's; --preview <state> shows one of Home's banners,
+//             or (live-…) does something to the first open Mac once it has a picture.
 
 if CommandLine.arguments.contains("--check-permissions") { checkPermissionsAndExit() }
 if CommandLine.arguments.contains("--serve") {
@@ -479,7 +480,7 @@ final class VideoView: NSView {
 /// The app: the main window (Home and the Macs open in it), any windows of their own for Macs
 /// (see Settings), Status, Share This Mac, the menu bar icon, the main menu, and the open
 /// connections, one `ViewerSession` per Mac.
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     /// Open connections, in the order they were opened (including ones not let in yet).
     private(set) var sessions = [ViewerSession]()
     /// The connection Home is speaking for: the last one chosen there that is not in yet
@@ -586,6 +587,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case "error": home.showError(.init(title: "Cannot reach \(name)", text: "Check that Matrix is running there, or try its address."), retry: {})
         case "security":
             home.showError(.init(title: "The code did not match", text: "If you typed the code exactly as \(name) showed it, another device may be intercepting the connection: do not pair on this network. If it was a slip of the fingers, try again for a new code.", security: true), retry: {})
+        case "tabs": Workspace.showsTabsInWindow = true
+        default: break
+        }
+        guard state.hasPrefix("live-") || state == "tabs" else { return }
+        // The rest need a Mac on show with a picture (`--link` to a test server): wait for it.
+        var waited = 0
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            waited += 1
+            guard let self, waited < 60 else { timer.invalidate(); return }
+            // A second or two more, for the first figures (a still picture never has all of them).
+            guard let s = self.sessions.first, s.isIn, s.hasPicture, s.stats.p50 != nil || waited > 8 else { return }
+            timer.invalidate()
+            self.previewLive(state, s)
+        }
+    }
+
+    /// Test hooks that act on the first open Mac once it shows a picture, to look at (or check) what
+    /// otherwise takes a hand on the mouse: `--preview live-quality|live-control|live-record|live-display|live-cycle|
+    /// live-force-off|live-select|live-screenshot|live-ocr`. The last two print what they did.
+    private func previewLive(_ state: String, _ s: ViewerSession) {
+        switch state {
+        case "tabs": s.workspace?.savedChanged()
+        case "live-quality": s.workspace?.showQuality(nil)
+        case "live-control": s.takeControl(); s.setAudio(true)
+        case "live-record": s.toggleRecording()
+        case "live-display": if s.displays.count > 1 { s.showDisplay(s.displays[1].id) }
+        case "live-cycle": s.powerCycle()
+        case "live-force-off": s.powerHold()
+        case "live-select": s.copyTextFromScreen()
+        case "live-screenshot":
+            s.saveScreenshotFile { url in print("screenshot: \(url?.path ?? "none")") }
+        case "live-ocr":
+            let size = s.view.videoSize, began = Date()
+            s.copyText(in: CGRect(origin: .zero, size: size), of: size) { text in
+                print("ocr (\(String(format: "%.1f", Date().timeIntervalSince(began))) s): \((text ?? "").replacingOccurrences(of: "\n", with: " | "))")
+            }
         default: break
         }
     }
@@ -979,35 +1016,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         em.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         em.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         em.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        // Control, Power, Target and the capture commands are also in the toolbar, built from the
+        // same lists (`ViewerMenus`). The shortcuts given here act while the keyboard is on this Mac
+        // (Home, or after the ⌃⌥⌘ escape): with it on a target they are the target's, bar ⇧⌘V.
         let control = NSMenuItem(); main.addItem(control)
         let m = NSMenu(title: "Control"); control.submenu = m
-        m.addItem(withTitle: "Take Control", action: #selector(ViewerSession.takeControl), keyEquivalent: "")
-        m.addItem(withTitle: "Release Control", action: #selector(ViewerSession.releaseControl), keyEquivalent: "")
+        // One command that says what it will do: Take Control, Take Control from Another Viewer, or Release Control.
+        let take = m.addItem(withTitle: "Take Control", action: #selector(ViewerSession.toggleControl), keyEquivalent: "c")
+        take.keyEquivalentModifierMask = [.command, .shift]
         m.addItem(withTitle: "Capture Pointer (Relative Mouse)", action: #selector(ViewerSession.togglePointerCapture), keyEquivalent: "")
         m.addItem(withTitle: "Send System Shortcuts to Target", action: #selector(toggleSystemShortcuts), keyEquivalent: "")
-        m.addItem(withTitle: "Play Target Audio", action: #selector(ViewerSession.toggleAudio), keyEquivalent: "")
         m.addItem(.separator())
         let paste = m.addItem(withTitle: "Type Clipboard on Target", action: #selector(ViewerSession.pasteClipboard), keyEquivalent: "v")
         paste.keyEquivalentModifierMask = [.command, .shift]
         m.addItem(withTitle: "Stop Typing", action: #selector(ViewerSession.cancelPaste), keyEquivalent: "")
         m.addItem(withTitle: "Put Clipboard on Target's Clipboard (needs the daemon)", action: #selector(ViewerSession.sendClipboard), keyEquivalent: "")
         m.addItem(.separator())
-        // Combinations macOS keeps for itself, or that would be dangerous to press locally.
-        m.addItem(withTitle: "Send Ctrl+Alt+Delete", action: #selector(ViewerSession.sendCtrlAltDel), keyEquivalent: "")
-        m.addItem(withTitle: "Send Alt+Tab", action: #selector(ViewerSession.sendAltTab), keyEquivalent: "")
-        m.addItem(withTitle: "Send GUI (Windows/Command) Key", action: #selector(ViewerSession.sendGui), keyEquivalent: "")
-        m.addItem(withTitle: "Send GUI+Tab", action: #selector(ViewerSession.sendGuiTab), keyEquivalent: "")
-        m.addItem(withTitle: "Send GUI+Space", action: #selector(ViewerSession.sendGuiSpace), keyEquivalent: "")
-        m.addItem(withTitle: "Send Print Screen", action: #selector(ViewerSession.sendPrintScreen), keyEquivalent: "")
+        // Combinations macOS keeps for itself, or that would be dangerous to press locally, and the keys firmware asks for.
+        let keys = m.addItem(withTitle: "Send Keys", action: nil, keyEquivalent: "")
+        keys.submenu = NSMenu(title: "Send Keys")
+        if let sub = keys.submenu { ViewerMenus.sendKeys(into: sub, target: nil) }
+        m.addItem(.separator())
+        let sound = m.addItem(withTitle: "Play Target Audio", action: #selector(ViewerSession.toggleAudio), keyEquivalent: "a")
+        sound.keyEquivalentModifierMask = [.command, .shift]
+        let record = m.addItem(withTitle: "Start Recording", action: #selector(ViewerSession.toggleRecording), keyEquivalent: "r")
+        record.keyEquivalentModifierMask = [.command, .shift]
         m.addItem(.separator())
         m.addItem(withTitle: "Disconnect", action: #selector(ViewerSession.disconnect), keyEquivalent: "")
         let power = NSMenuItem(); main.addItem(power)
         let pm = NSMenu(title: "Power"); power.submenu = pm
-        pm.addItem(withTitle: "Press Power Button", action: #selector(ViewerSession.powerPress), keyEquivalent: "")
-        pm.addItem(withTitle: "Hold Power Button (Force Off)…", action: #selector(ViewerSession.powerHold), keyEquivalent: "")
-        pm.addItem(withTitle: "Press Reset Button…", action: #selector(ViewerSession.powerReset), keyEquivalent: "")
+        ViewerMenus.power(into: pm, target: nil)
         let targets = NSMenuItem(); main.addItem(targets)
         targetMenu = NSMenu(title: "Target"); targets.submenu = targetMenu
+        targetMenu?.delegate = self             // filled in as it opens: the targets and displays of the Mac in front
         let view = NSMenuItem(); main.addItem(view)
         let vm = NSMenu(title: "View"); view.submenu = vm
         let sidebar = vm.addItem(withTitle: "Show Sidebar", action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
@@ -1017,6 +1058,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         vm.addItem(withTitle: "Scale to Fit", action: #selector(ViewerSession.scaleToFit), keyEquivalent: "")
         vm.addItem(withTitle: "Actual Size", action: #selector(ViewerSession.scaleActualSize), keyEquivalent: "")
         vm.addItem(withTitle: "Resize Window to Fit", action: #selector(ViewerSession.resizeWindowToFit), keyEquivalent: "")
+        vm.addItem(.separator())
+        ViewerMenus.capture(into: vm, target: nil, shortcuts: true)
+        vm.addItem(.separator())
+        let quality = vm.addItem(withTitle: "Connection Quality", action: #selector(Workspace.showQuality(_:)), keyEquivalent: "i")
+        quality.keyEquivalentModifierMask = [.command, .option]
+        vm.addItem(withTitle: "Customize Toolbar…", action: #selector(NSWindow.runToolbarCustomizationPalette(_:)), keyEquivalent: "")
         vm.addItem(.separator())
         let full = vm.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         full.keyEquivalentModifierMask = [.command, .control]
@@ -1070,15 +1117,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         group.notify(queue: .main) { exit(ok ? 0 : 1) }
     }
 
-    /// The Target menu lists the targets of the Mac in front.
+    /// The Target menu lists the targets of the Mac in front and, where the one on show has
+    /// several, its displays (⌥⌘1…⌥⌘9).
     func rebuildTargetMenu() {
         guard let menu = targetMenu else { return }
         menu.removeAllItems()
-        for t in keySession?.knownTargets ?? [] {
-            let item = menu.addItem(withTitle: t.name, action: #selector(ViewerSession.pickTarget(_:)), keyEquivalent: "")
-            item.representedObject = t.tid
+        guard let s = keySession, s.isIn else {
+            menu.addItem(withTitle: "No Mac in Front", action: nil, keyEquivalent: "").isEnabled = false
+            return
         }
+        ViewerMenus.targets(into: menu, of: s)
+        guard s.displays.count > 1 else { return }
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Displays"))
+        ViewerMenus.displays(into: menu, of: s, shortcuts: true)
     }
+    func menuNeedsUpdate(_ menu: NSMenu) { if menu === targetMenu { rebuildTargetMenu() } }
 }
 
 let app = NSApplication.shared

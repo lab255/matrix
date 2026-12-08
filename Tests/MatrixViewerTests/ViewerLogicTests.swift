@@ -191,3 +191,153 @@ import CoreGraphics
         #expect(String(decoding: data, as: UTF8.self) == "[\"actual\",\"fit\"]")
     }
 }
+
+@Suite struct SelectionMappingTests {
+    @Test func fitMapsADraggedRectangleToPicturePixelsFromTheTop() {
+        // 1920x1080 in a 960x640 view: the picture is 960x540, centred, 50 points up from the bottom.
+        let g = VideoGeometry(mode: .fit, videoSize: CGSize(width: 1920, height: 1080), viewSize: CGSize(width: 960, height: 640), backingScale: 2)
+        #expect(g.videoRect == CGRect(x: 0, y: 50, width: 960, height: 540))
+        // The top left quarter of the picture.
+        #expect(g.pixelRect(for: CGRect(x: 0, y: 320, width: 480, height: 270)) == CGRect(x: 0, y: 0, width: 960, height: 540))
+        // Dragged from bottom right to top left: the same rectangle with negative sizes.
+        #expect(g.pixelRect(for: CGRect(x: 480, y: 590, width: -480, height: -270)) == CGRect(x: 0, y: 0, width: 960, height: 540))
+    }
+    @Test func whateverLiesOutsideThePictureIsCutOff() {
+        let g = VideoGeometry(mode: .fit, videoSize: CGSize(width: 1920, height: 1080), viewSize: CGSize(width: 960, height: 640), backingScale: 2)
+        // The whole view, bars included, is the whole picture.
+        #expect(g.pixelRect(for: CGRect(x: -20, y: -20, width: 1000, height: 700)) == CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        // Only in the bar under the picture: nothing.
+        #expect(g.pixelRect(for: CGRect(x: 100, y: 0, width: 200, height: 40)) == nil)
+        #expect(g.pixelRect(for: CGRect(x: 100, y: 100, width: 0, height: 0)) == nil)
+    }
+    @Test func partPixelsAreTakenWhole() {
+        let g = VideoGeometry(mode: .fit, videoSize: CGSize(width: 1920, height: 1080), viewSize: CGSize(width: 960, height: 540), backingScale: 2)
+        // 10.25…20.25 points across is 20.5…40.5 pixels: 20…41.
+        #expect(g.pixelRect(for: CGRect(x: 10.25, y: 0, width: 10, height: 540)) == CGRect(x: 20, y: 0, width: 21, height: 1080))
+    }
+    @Test func actualSizeMapsThroughThePan() {
+        // 1920x1080 at 2x is 960x540 points in a 400x300 view, scrolled 100 right and 50 down.
+        let g = VideoGeometry(mode: .actual, videoSize: CGSize(width: 1920, height: 1080), viewSize: CGSize(width: 400, height: 300), backingScale: 2, pan: CGPoint(x: 100, y: 50))
+        // The whole view shows pixels 200…1000 across and 100…700 down.
+        #expect(g.pixelRect(for: CGRect(x: 0, y: 0, width: 400, height: 300)) == CGRect(x: 200, y: 100, width: 800, height: 600))
+        // The top left 10 points of the view.
+        #expect(g.pixelRect(for: CGRect(x: 0, y: 290, width: 10, height: 10)) == CGRect(x: 200, y: 100, width: 20, height: 20))
+    }
+    @Test func actualSizeSmallerThanTheViewIsCentred() {
+        let g = VideoGeometry(mode: .actual, videoSize: CGSize(width: 200, height: 100), viewSize: CGSize(width: 400, height: 300), backingScale: 1)
+        #expect(g.pixelRect(for: CGRect(x: 100, y: 100, width: 200, height: 100)) == CGRect(x: 0, y: 0, width: 200, height: 100))
+        #expect(g.pixelRect(for: CGRect(x: 0, y: 0, width: 50, height: 50)) == nil)
+    }
+}
+
+@Suite struct ConnectionQualityTests {
+    @Test func latencyAndGapsBothCount() {
+        #expect(ConnectionQuality.rate(latencyMs: 12, recentGaps: 0) == .good)
+        #expect(ConnectionQuality.rate(latencyMs: 60, recentGaps: 0) == .good)
+        #expect(ConnectionQuality.rate(latencyMs: 61, recentGaps: 0) == .fair)
+        #expect(ConnectionQuality.rate(latencyMs: 12, recentGaps: 1) == .fair)
+        #expect(ConnectionQuality.rate(latencyMs: 150, recentGaps: 3) == .fair)
+        #expect(ConnectionQuality.rate(latencyMs: 151, recentGaps: 0) == .poor)
+        #expect(ConnectionQuality.rate(latencyMs: 12, recentGaps: 4) == .poor)
+    }
+    @Test func nothingMeasuredIsUnknown() {
+        #expect(ConnectionQuality.rate(latencyMs: nil, recentGaps: 0) == .unknown)
+        #expect(StreamStats().quality == .unknown)
+        #expect(StreamStats().summary == "Connection not measured yet")
+    }
+    @Test func eachStateFillsTheBarsDifferently() {
+        let bars = ConnectionQuality.allCases.map(\.bars)
+        #expect(bars == bars.sorted())
+        #expect(Set(bars).count == bars.count)
+    }
+    @Test func theSummaryIsWhatVoiceOverReads() {
+        var s = StreamStats(); s.p50 = 12.4
+        #expect(s.summary == "Connection good, 12 ms")
+        s.recentGaps = 9
+        #expect(s.summary == "Connection poor, 12 ms")
+    }
+    @Test func percentiles() {
+        let samples = (1...100).map(Double.init)
+        #expect(StreamStats.percentile(samples, 0.5) == 51)
+        #expect(StreamStats.percentile(samples, 0.95) == 96)
+        #expect(StreamStats.percentile(samples, 1) == 100)
+        #expect(StreamStats.percentile([7], 0.95) == 7)
+        #expect(StreamStats.percentile([], 0.5) == nil)
+    }
+    @Test func bitratesReadNaturally() {
+        #expect(StreamStats.bitrate(850_000) == "850 kbit/s")
+        #expect(StreamStats.bitrate(12_440_000) == "12.4 Mbit/s")
+        #expect(StreamStats.bitrate(20_000_000) == "20 Mbit/s")
+    }
+}
+
+@Suite struct ScreenshotNameTests {
+    private let utc = TimeZone(identifier: "UTC")!
+    // 2026-12-09 10:15:30 UTC.
+    private let date = Date(timeIntervalSince1970: 1_796_811_330)
+
+    @Test func theMacTheTargetAndTheTime() {
+        #expect(ScreenshotName.stem(server: "Studio Mac", target: "Build server", date: date, timeZone: utc) == "Studio Mac Build server 2026-12-09 at 10.15.30")
+    }
+    @Test func aTargetNamedLikeItsMacIsNotSaidTwice() {
+        #expect(ScreenshotName.stem(server: "Studio Mac", target: "Studio Mac", date: date, timeZone: utc) == "Studio Mac 2026-12-09 at 10.15.30")
+        #expect(ScreenshotName.stem(server: "Studio Mac", target: nil, date: date, timeZone: utc) == "Studio Mac 2026-12-09 at 10.15.30")
+    }
+    @Test func theTimeIsLocal() {
+        let singapore = TimeZone(identifier: "Asia/Singapore")!
+        #expect(ScreenshotName.stem(server: "A", target: nil, date: date, timeZone: singapore) == "A 2026-12-09 at 18.15.30")
+    }
+    @Test func namesCannotLeaveTheFolderOrHideTheFile() {
+        #expect(ScreenshotName.stem(server: "../../etc", target: "a/b:c", date: date, timeZone: utc) == "-..-etc a-b-c 2026-12-09 at 10.15.30")
+        #expect(ScreenshotName.stem(server: ".hidden", target: "x\ny", date: date, timeZone: utc) == "hidden x-y 2026-12-09 at 10.15.30")
+        #expect(ScreenshotName.stem(server: "", target: "", date: date, timeZone: utc) == "2026-12-09 at 10.15.30")
+    }
+    @Test func aTakenNameGetsANumber() {
+        let taken: Set = ["A.png", "A 2.png"]
+        #expect(ScreenshotName.unused(stem: "A", exists: taken.contains) == "A 3.png")
+        #expect(ScreenshotName.unused(stem: "B", exists: taken.contains) == "B.png")
+    }
+}
+
+@Suite struct DisplaySwitcherTests {
+    @Test func twoOrThreeDisplaysAreSegments() {
+        #expect([1, 2, 3, 4, 8].map(DisplaySwitcher.usesSegments) == [false, true, true, false, false])
+    }
+    @Test func shortNamesAreShownAndLongOnesNumbered() {
+        #expect(DisplaySwitcher.segmentTitles(["Left", "Right"]) == ["Left", "Right"])
+        #expect(DisplaySwitcher.segmentTitles(["Left monitor in the lab", "Right"]) == ["1", "2"])
+        #expect(DisplaySwitcher.segmentTitles(["Display", "Display"]) == ["1", "2"])
+    }
+}
+
+@Suite struct PowerCycleTests {
+    @Test func everyStepTheServerSendsHasItsOwnWords() {
+        let said = ["off", "wait", "on"].map(PowerCycle.describe)
+        #expect(Set(said).count == 3)
+        #expect(PowerCycle.describe(step: "later") == "In progress…")
+    }
+}
+
+@Suite struct RecognisedTextTests {
+    private func piece(_ text: String, x: CGFloat, y: CGFloat) -> RecognisedText.Piece {
+        .init(box: CGRect(x: x, y: y, width: 0.2, height: 0.04), text: text)
+    }
+    @Test func linesRunTopToBottomAndLeftToRight() {
+        // Vision's boxes count from the bottom: the greatest y is the top line.
+        let found = [piece("Enabled", x: 0.6, y: 0.805), piece("Exit", x: 0.1, y: 0.2), piece("Secure Boot", x: 0.1, y: 0.8), piece("Main", x: 0.1, y: 0.9)]
+        #expect(RecognisedText.lines(found) == ["Main", "Secure Boot  Enabled", "Exit"])
+    }
+    @Test func cyrillicLookalikesInLatinWordsArePutBack() {
+        // "[АНСІ]" here is written with Cyrillic А, Н, С and І.
+        #expect(RecognisedText.withoutLookalikes("SATA Mode  [\u{0410}\u{041D}\u{0421}\u{0406}]\nnext") == "SATA Mode  [AHCI]\nnext")
+        #expect(RecognisedText.withoutLookalikes("B\u{043E}\u{043E}t") == "Boot")
+    }
+    @Test func realCyrillicWordsAreLeftAlone() {
+        #expect(RecognisedText.withoutLookalikes("Загрузка системы") == "Загрузка системы")
+        #expect(RecognisedText.withoutLookalikes("plain ASCII, ünïcödé") == "plain ASCII, ünïcödé")
+        #expect(RecognisedText.withoutLookalikes("") == "")
+    }
+    @Test func nothingFoundIsNoLines() {
+        #expect(RecognisedText.lines([]).isEmpty)
+    }
+}

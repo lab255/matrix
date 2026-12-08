@@ -155,6 +155,70 @@ final class HUDPill: NSView {
     @objc private func pressed(_ sender: NSButton) { if actions.indices.contains(sender.tag) { actions[sender.tag]() } }
 }
 
+/// A small mark that stays at the top of the picture for as long as it is true: the screen is
+/// being recorded. Dark glass like the pills, and small enough to hide next to nothing.
+final class HUDBadge: NSView {
+    init(text: String, dot: NSColor) {
+        super.init(frame: .zero)
+        appearance = NSAppearance(named: .darkAqua)
+        translatesAutoresizingMaskIntoConstraints = false
+        let mark = RecordingDot(color: dot, size: 8)
+        let label = NSTextField(labelWithString: text)
+        label.font = .preferredFont(forTextStyle: .subheadline).withWeight(.semibold)
+        label.textColor = .labelColor
+        let row = NSStackView(views: [mark, label]); row.spacing = 6; row.alignment = .centerY
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let backdrop: NSView
+        if HUD.reduceTransparency {
+            backdrop = NSView(); backdrop.wantsLayer = true
+            backdrop.layer?.backgroundColor = NSColor(white: 0.13, alpha: 1).cgColor
+            backdrop.layer?.cornerRadius = 12; backdrop.layer?.cornerCurve = .continuous
+            backdrop.addSubview(row)
+        } else {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = 12
+            glass.tintColor = NSColor(white: 0.08, alpha: 0.82)
+            glass.contentView = row
+            backdrop = glass
+        }
+        if HUD.increaseContrast || HUD.reduceTransparency {
+            wantsLayer = true
+            layer?.cornerRadius = 12; layer?.cornerCurve = .continuous
+            layer?.borderWidth = 1; layer?.borderColor = NSColor(white: 1, alpha: HUD.increaseContrast ? 0.9 : 0.25).cgColor
+        }
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(backdrop)
+        NSLayoutConstraint.activate([
+            backdrop.topAnchor.constraint(equalTo: topAnchor), backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+            backdrop.leadingAnchor.constraint(equalTo: leadingAnchor), backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10), row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor), heightAnchor.constraint(equalToConstant: 24),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel(text)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+/// The red disc that means "recording", wherever it is shown.
+final class RecordingDot: NSView {
+    private let color: NSColor
+    init(color: NSColor = .systemRed, size: CGFloat) {
+        self.color = color
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: size).isActive = true
+        heightAnchor.constraint(equalToConstant: size).isActive = true
+        setAccessibilityElement(false)          // the word beside it says it
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func draw(_ dirtyRect: NSRect) {
+        color.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+    }
+}
+
 /// The messages over a picture (or over Home): one in the middle for what the picture itself is
 /// doing (waiting, no signal, reconnecting), and one along the bottom for what just changed
 /// (control gained, clipboard copied) or is going on (pointer captured, typing).
@@ -168,6 +232,8 @@ final class HUDOverlay: NSView {
     private var sticky: HUDMessage?
     private var passing: HUDMessage?
     private var passingTimer: Timer?
+    private var badge: HUDBadge?
+    private var badgeText: String?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -226,6 +292,23 @@ final class HUDOverlay: NSView {
                 self.dim.isHidden = true
             }
         }
+    }
+
+    // MARK: the top
+
+    /// A mark at the top of the picture for as long as it is true (being recorded); nil takes it away.
+    func setBadge(_ text: String?) {
+        guard text != badgeText else { return }
+        badgeText = text
+        if let old = badge { dismiss(old) }
+        badge = nil
+        guard let text else { return }
+        let b = HUDBadge(text: text, dot: .systemRed)
+        addSubview(b)
+        NSLayoutConstraint.activate([b.centerXAnchor.constraint(equalTo: centerXAnchor), b.topAnchor.constraint(equalTo: topAnchor, constant: 10)])
+        badge = b
+        b.alphaValue = 0
+        NSAnimationContext.runAnimationGroup { $0.duration = HUD.appear; b.animator().alphaValue = 1 }
     }
 
     // MARK: the bottom
@@ -291,7 +374,7 @@ final class HUDOverlay: NSView {
         }
     }
 
-    private func dismiss(_ pill: HUDPill) {
+    private func dismiss(_ pill: NSView) {
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = HUD.leave
             pill.animator().alphaValue = 0

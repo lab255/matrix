@@ -84,6 +84,21 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     private var typing: (tid: Int, count: Int)?
     /// What the bottom of the picture last said about who has the keyboard and pointer.
     private var announcedState: InputState?
+    /// The display of each target last chosen here, by the target's id, for as long as this Mac stays open.
+    private var chosenDisplay = [String: String]()
+    /// Another viewer holds control of the target on show.
+    private(set) var heldByOther = false
+    /// The stream on show as last measured (once a second); empty while there is none.
+    private(set) var stats = StreamStats() { didSet { if stats != oldValue { workspace?.sessionChanged(self) } } }
+    // Network-queue state behind `stats`.
+    var bytesThisSecond = 0, lastP50: Double?, lastP95: Double?, gapHistory = [Int]()
+    /// A still being taken of the picture (network queue); nil nearly always.
+    var grab: FrameGrab?
+    /// Whether the picture was last said to be recorded, and which step of a power cycle was last read out.
+    private var announcedRecording = false
+    private var announcedPowerStep: String?
+    /// A rectangle is being dragged over the picture, to copy the text in it.
+    private var selection: SelectionOverlay?
 
     /// The server's key: known from the start for a saved or found server, learnt in the handshake otherwise.
     var serverKey: Data? { options.pinnedServerKey }
@@ -113,7 +128,101 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         if awaitingCode { return "Needs a pairing code" }
         if !isIn { return "Reconnecting…" }
         if noSignal { return what + "No signal" }
-        return what + (haveControl ? "In control" : "Viewing")
+        return what + (haveControl ? "In control" : "Viewing") + (isRecording ? " · Recording" : "")
+    }
+
+    // MARK: displays
+
+    var displays: [DisplayInfo] { target?.displays ?? [] }
+    /// The display on show: the one chosen here if the target still has it, otherwise its first.
+    /// Nil for a target that does not list its displays (an older server).
+    var currentDisplay: DisplayInfo? {
+        guard let t = target, let all = t.displays, !all.isEmpty else { return nil }
+        return all.first { $0.id == chosenDisplay[t.id] } ?? all[0]
+    }
+    /// The signal of what is on show; nil when it has none.
+    private var watchedVideo: VideoInfo? {
+        if let d = currentDisplay { return d.video }
+        return target?.video
+    }
+    /// What is on show is being recorded on the server, by whoever started it.
+    var isRecording: Bool {
+        if let d = currentDisplay { return d.recording == true }
+        return target?.recording == true
+    }
+    /// What the person is looking at, in words: "Build server", or "Left monitor of Build server".
+    private var watchedName: String {
+        guard let t = target else { return displayName }
+        if displays.count > 1, let d = currentDisplay { return "\(d.name) of \(t.name)" }
+        return t.name
+    }
+
+    private func subscribe(_ t: TargetInfo) {
+        // A display is only named once one was chosen: without, the server shows the first.
+        let display = t.displays?.first { $0.id == chosenDisplay[t.id] }?.id
+        client?.send(.subscribe(Subscribe(tid: t.tid, codecs: [.hevc422, .hevc, .h264], display: display)))
+    }
+
+    /// Show another display of the target on show.
+    func showDisplay(_ id: String) {
+        guard let t = target, let d = t.displays?.first(where: { $0.id == id }), d.id != currentDisplay?.id else { return }
+        chosenDisplay[t.id] = id
+        noSignal = d.video == nil; noSignalText = nil; pictureSeen = false
+        client?.queue.async {
+            // Nothing of the old display stays up: a pointer position means something else on the new one.
+            self.streamInfo = nil; self.builder = nil
+            self.framesAtSelect = self.frames
+            self.view.display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        }
+        subscribe(t)
+        stats = StreamStats()
+        updateTitle()
+        refreshStatus()
+        noteRecording(arriving: true)
+        flash(HUDMessage(symbol: "display.2", text: "Showing \(d.name)"))
+    }
+    @objc func pickDisplay(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { showDisplay(id) }
+    }
+
+    // MARK: recording
+
+    /// Start or stop the server's recording of what is on show. Everyone watching is told by the
+    /// server (see `noteRecording`), this viewer included: nothing is assumed here.
+    @objc func toggleRecording() {
+        guard let t = target, t.canRecord == true else { return }
+        client?.send(.record(RecordRequest(tid: t.tid, on: !isRecording, display: displays.count > 1 ? currentDisplay?.id : nil)))
+    }
+
+    /// Keep the mark over the picture in step with the server, and say when recording starts or
+    /// stops. Whoever started it, everyone watching is to know.
+    /// - Parameter arriving: the picture has just been switched to (a target or display that may
+    ///   have been recorded for hours), rather than a recording starting under the person's eyes.
+    private func noteRecording(arriving: Bool = false) {
+        let on = isRecording
+        view.hud.setBadge(on ? "Recording" : nil)
+        if arriving { announcedRecording = false }
+        guard on != announcedRecording else { return }
+        announcedRecording = on
+        if on {
+            flash(HUDMessage(symbol: "record.circle.fill", tint: .systemRed, text: arriving ? "\(watchedName) is being recorded" : "Recording started",
+                             detail: "The server keeps a recording of everything this screen shows.",
+                             announcement: arriving ? "\(watchedName) is being recorded." : "Recording of \(watchedName) started."))
+        } else {
+            flash(HUDMessage(symbol: "stop.circle", text: "Recording stopped", announcement: "Recording of \(watchedName) stopped."))
+        }
+    }
+
+    /// Read out each step of a power cycle (the pill along the bottom shows it), and say when it is over.
+    private func notePowerStep() {
+        let step = target?.powerStep
+        guard step != announcedPowerStep else { return }
+        let was = announcedPowerStep
+        announcedPowerStep = step
+        updateSticky()
+        guard workspace?.selectedSession === self else { return }
+        if let step, was != nil { HUD.announce(PowerCycle.describe(step: step), in: view) }
+        if step == nil { flash(HUDMessage(symbol: "power", text: "Power cycle ended")) }
     }
     /// The state as a small mark beside the name: each has its own shape as well as its own colour.
     var indicator: StatusIndicator {
@@ -139,7 +248,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         audio = nil
         old?.close(); client = nil
         old?.queue.async { self.audioForNetworkQueue = nil; self.audioStream = nil; player?.stop() }
-        target = nil; haveControl = false; serverName = ""
+        target = nil; haveControl = false; heldByOther = false; serverName = ""
+        stats = StreamStats(); view.hud.setBadge(nil); endSelection()
         setPointerCapture(false); view.resetInputState()
     }
 
@@ -230,20 +340,23 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         // Sound belongs to the target it was started for; `target` still names that one here.
         setAudio(false, byUser: false)
         setPointerCapture(false); view.resetInputState(); view.hidesCursor = false
-        target = t; haveControl = false
-        noSignal = t.video == nil; noSignalText = nil
+        target = t; haveControl = false; heldByOther = t.controller != nil
+        noSignal = watchedVideo == nil; noSignalText = nil
         pendingPaste = nil; typing = nil; pictureSeen = false; announcedState = nil
-        view.hud.setSticky(nil)
+        stats = StreamStats(); announcedPowerStep = t.powerStep
+        endSelection()
+        updateSticky()
         client?.queue.async {
             self.streamInfo = nil; self.builder = nil                           // the old target's stream is gone
             self.framesAtSelect = self.frames
             // And its last picture with it: showing one machine while typing into another would be dangerous.
             self.view.display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
-        client?.send(.subscribe(Subscribe(tid: t.tid, codecs: [.hevc422, .hevc, .h264])))
+        subscribe(t)
         client?.send(.ping(Ping(id: 1, ts: Double(hostMicros()))))
         updateTitle()
         refreshStatus()
+        noteRecording(arriving: true)
     }
 
     func disconnected(_ reason: String) {
@@ -253,6 +366,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         client?.queue.async { self.audioForNetworkQueue = nil; self.audioStream = nil; old?.stop() }
         let wasIn = isIn
         serverName = ""
+        heldByOther = false; stats = StreamStats(); view.hud.setBadge(nil); endSelection()
         app.pairingEnded(self)
         if !handshook && !wasIn, !fallbacks.isEmpty {
             var o = fallbacks.removeFirst()
@@ -391,6 +505,12 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             view.display.sampleBufferRenderer.flush()
             DispatchQueue.main.async {
                 self.view.videoSize = CGSize(width: s.width, height: s.height)
+                // What the server shows is what counts: it may not have had the display asked for.
+                if let t = self.target, t.tid == s.tid, let d = s.display, d != self.currentDisplay?.id, t.displays?.contains(where: { $0.id == d }) == true {
+                    self.chosenDisplay[t.id] = d
+                    self.noteRecording(arriving: true)
+                    self.workspace?.sessionChanged(self)
+                }
             }
         case .audio(let a):
             audioStream = a.stream
@@ -419,15 +539,18 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             if !c.you { setPointerCapture(false); view.resetInputState() }   // someone else took over: give the pointer back
             // Control went to another viewer (the server names who holds it), rather than being given up here.
             takenByOther = !c.you && c.holder != nil
+            heldByOther = takenByOther
             updateTitle()
             app.sessionsChanged()
         case .target(let t):
             if let i = knownTargets.firstIndex(where: { $0.tid == t.tid }) { knownTargets[i] = t }
             if t.tid == target?.tid {
                 target = t
-                noSignal = t.video == nil
+                noSignal = watchedVideo == nil
                 if noSignal { subtitle = "No signal" }
                 refreshStatus()
+                noteRecording()
+                notePowerStep()
                 workspace?.sessionChanged(self)
             }
         case .pasteResult(let r):
@@ -447,6 +570,15 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             case "no_audio":
                 setAudio(false)                         // it will not start: do not leave the menu saying it is on
                 flash(HUDMessage(symbol: "speaker.slash", text: "No sound from \(target?.name ?? displayName)", detail: e.message.capitalizingFirst))
+            case "no_display":
+                // The display asked for is gone (the server's configuration changed): back to the one on show.
+                if let t = target { chosenDisplay[t.id] = nil }
+                flash(HUDMessage(symbol: "display.trianglebadge.exclamationmark", text: "That display is not available", detail: e.message.capitalizingFirst))
+                workspace?.sessionChanged(self)
+            case "no_wake":
+                flash(HUDMessage(symbol: "exclamationmark.triangle.fill", tint: .systemOrange, text: "\(target?.name ?? displayName) could not be woken", detail: e.message.capitalizingFirst))
+            case "no_recording":
+                flash(HUDMessage(symbol: "record.circle", text: "The recording was not changed", detail: e.message.capitalizingFirst))
             case "no_signal":
                 // No picture yet (no signal, or the server is still waiting for camera access): keep asking,
                 // for as long as this is still the target on show and it has produced nothing.
@@ -457,7 +589,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 workspace?.sessionChanged(self)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                     guard let self, let t = self.target, t.tid == asked.tid, self.noSignal else { return }
-                    self.client?.send(.subscribe(Subscribe(tid: t.tid, codecs: [.hevc422, .hevc, .h264])))
+                    self.subscribe(t)
                 }
             default:
                 // Everything else is the answer to something the person just did, so say it where they will see it.
@@ -474,6 +606,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         guard let builder, let info = streamInfo, f.stream == UInt16(info.stream) else { return }
         if let l = lastSeq, f.seq != l &+ 1 { gaps += 1 }
         lastSeq = f.seq
+        bytesThisSecond += f.payload.count
+        grab?.offer(f)
         let renderer = view.display.sampleBufferRenderer
         if renderer.status == .failed {
             // The decoder gave up (for example after a corrupt frame): start again from a keyframe.
@@ -595,11 +729,13 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             audio = player
             client?.queue.async { self.audioForNetworkQueue = player; self.audioStream = nil }
             client?.send(.audioSubscribe(TargetRef(tid: t.tid)))
+            workspace?.sessionChanged(self)
         } else {
             guard let old = audio else { return }
             client?.send(.audioUnsubscribe(TargetRef(tid: t.tid)))        // for the target it was subscribed on: call before switching
             audio = nil
             client?.queue.async { self.audioForNetworkQueue = nil; self.audioStream = nil; old.stop() }
+            workspace?.sessionChanged(self)
         }
     }
 
@@ -608,8 +744,23 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(togglePointerCapture): item.state = pointerCaptured ? .on : .off
-        case #selector(toggleAudio): item.state = audio != nil ? .on : .off
+        case #selector(toggleAudio):
+            item.state = audio != nil ? .on : .off
+            return isIn && target?.audio == true
+        case #selector(toggleControl):
+            item.title = controlTitle
+            return isIn && target?.hid != false
         case #selector(pickTarget(_:)): item.state = (item.representedObject as? Int) == target?.tid ? .on : .off
+        case #selector(pickDisplay(_:)): item.state = (item.representedObject as? String) == currentDisplay?.id ? .on : .off
+        case #selector(sendKeys(_:)): return isIn && haveControl
+        case #selector(powerPress), #selector(powerHold), #selector(powerReset), #selector(powerCycle):
+            return isIn && target?.power == true && target?.powerStep == nil
+        case #selector(powerWake): return isIn && target?.wake == true
+        case #selector(powerCancel): return isIn && target?.powerStep != nil
+        case #selector(toggleRecording):
+            item.title = isRecording ? "Stop Recording" : "Start Recording"
+            return isIn && target?.canRecord == true
+        case #selector(saveScreenshot), #selector(copyScreenshot), #selector(copyTextFromScreen): return canCapture
         case #selector(scaleToFit): item.state = view.scaling == .fit ? .on : .off
         case #selector(scaleActualSize): item.state = view.scaling == .actual ? .on : .off
         case #selector(resizeWindowToFit): return isIn && window?.styleMask.contains(.fullScreen) == false
@@ -661,35 +812,81 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         if let window { a.beginSheetModal(for: window) { done?($0) } } else { done?(a.runModal()) }
     }
 
-    func power(_ action: String, confirm: String?) {
+    // MARK: power
+
+    /// Press one of the target's buttons, or start or stop a power cycle. The buttons belong to
+    /// whoever is in control, so control is taken first, as the person asking has just said what they want.
+    private func sendPower(_ action: String, to t: TargetInfo, confirmed: Bool = false) {
+        guard target?.tid == t.tid else { return }              // the target was switched while the question was up
+        if !haveControl { client?.send(.controlRequest(ControlRequest(tid: t.tid, force: true))) }
+        client?.send(.power(PowerAction(tid: t.tid, action: action, confirm: confirmed ? true : nil)))
+    }
+
+    /// Ask before anything that cuts the target's power: it loses what it has not saved. The
+    /// button that does it is marked destructive and is not the default, so neither Return nor a
+    /// stray click on the menu item is enough.
+    private func confirmPower(_ action: String, title: String, text: String, button: String) {
         guard let t = target else { return }
         guard t.power else {
             let a = NSAlert(); a.messageText = "This target's power buttons are not connected"
             a.informativeText = "Wire the HID bridge's power and reset lines to the target's front-panel header and set \"power\": true for it in the server's configuration."
             sheet(a); return
         }
-        let go = { [weak self] in
-            guard let self else { return }
-            if !self.haveControl { self.client?.send(.controlRequest(ControlRequest(tid: t.tid, force: true))) }
-            self.client?.send(.power(PowerAction(tid: t.tid, action: action)))
-        }
-        guard let confirm else { go(); return }
-        let a = NSAlert(); a.alertStyle = .warning
-        a.messageText = confirm; a.informativeText = "\(t.name) will lose whatever it has not saved."
-        a.addButton(withTitle: "Cancel"); a.addButton(withTitle: action == "hold" ? "Force Off" : "Reset")
-        sheet(a) { if $0 == .alertSecondButtonReturn { go() } }
+        let a = NSAlert(); a.alertStyle = .critical
+        a.messageText = title; a.informativeText = text
+        let go = a.addButton(withTitle: button)
+        go.hasDestructiveAction = true; go.keyEquivalent = ""
+        a.addButton(withTitle: "Cancel")
+        sheet(a) { [weak self] in if $0 == .alertFirstButtonReturn { self?.sendPower(action, to: t, confirmed: action == "cycle") } }
     }
-    @objc func powerPress() { power("press", confirm: nil) }
-    @objc func powerHold() { power("hold", confirm: "Hold the power button until the machine switches off?") }
-    @objc func powerReset() { power("reset", confirm: "Press the reset button?") }
+
+    /// A short press: what a person at the machine does to start it, wake it or ask it to shut down.
+    @objc func powerPress() { if let t = target, t.power { sendPower("press", to: t) } }
+    @objc func powerHold() {
+        guard let t = target else { return }
+        confirmPower("hold", title: "Force \(t.name) off?",
+                     text: "The power button is held for six seconds, until the machine cuts its power. Anything not saved on \(t.name) is lost.", button: "Force Off")
+    }
+    @objc func powerReset() {
+        guard let t = target else { return }
+        confirmPower("reset", title: "Reset \(t.name)?",
+                     text: "The reset button is pressed and the machine restarts at once. Anything not saved on \(t.name) is lost.", button: "Reset")
+    }
+    @objc func powerCycle() {
+        guard let t = target else { return }
+        confirmPower("cycle", title: "Power cycle \(t.name)?",
+                     text: "The power button is held until the machine switches off, and pressed again a few seconds later to start it. Anything not saved on \(t.name) is lost. The server finishes the cycle even if this Mac disconnects.", button: "Power Cycle")
+    }
+    @objc func powerCancel() { if let t = target, t.powerStep != nil { sendPower("cancel", to: t) } }
+    /// Wake-on-LAN, sent by the server on its own network. It needs no control of the target, and harms nothing.
+    @objc func powerWake() {
+        guard let t = target, t.wake == true else { return }
+        client?.send(.power(PowerAction(tid: t.tid, action: "wake")))
+        flash(HUDMessage(symbol: "sunrise", text: "Wake signal sent to \(t.name)", detail: "A machine that was asleep or off can take a minute to show a picture."))
+    }
+
+    // MARK: control
+
+    /// What the control command does now, which is also what it is called.
+    var controlTitle: String { haveControl ? "Release Control" : heldByOther ? "Take Control from Another Viewer" : "Take Control" }
+    /// Take control, or give it up. Taking it from another viewer is said in the command's name
+    /// (`controlTitle`), so choosing it is asking for exactly that.
+    @objc func toggleControl() { if haveControl { releaseControl() } else { takeControl() } }
     @objc func takeControl() { if let t = target { client?.send(.controlRequest(ControlRequest(tid: t.tid, force: true))) } }
-    @objc func releaseControl() { if let t = target { releaseEverything(); client?.send(.controlRelease(TargetRef(tid: t.tid))) } }
-    @objc func sendCtrlAltDel() { tap([0xE0, 0xE2, 0x4C]) }
-    @objc func sendAltTab() { tap([0xE2, 0x2B]) }
-    @objc func sendGui() { tap([0xE3]) }
-    @objc func sendGuiTab() { tap([0xE3, 0x2B]) }
-    @objc func sendGuiSpace() { tap([0xE3, 0x2C]) }
-    @objc func sendPrintScreen() { tap([0x46]) }
+    @objc func releaseControl() { if let t = target { setPointerCapture(false); releaseEverything(); client?.send(.controlRelease(TargetRef(tid: t.tid))) } }
+
+    /// The Send Keys menu: combinations macOS keeps for itself or that would be dangerous to press
+    /// here, and the keys firmware wants during start-up, when there is no time to find them.
+    /// HID usages, pressed in order and released in reverse; nil is a separator.
+    static let keysToSend: [(title: String, usages: [UInt16])?] = [
+        ("Ctrl+Alt+Delete", [0xE0, 0xE2, 0x4C]), ("Alt+Tab", [0xE2, 0x2B]), ("GUI (Windows/Command) Key", [0xE3]),
+        ("GUI+Tab", [0xE3, 0x2B]), ("GUI+Space", [0xE3, 0x2C]), ("Print Screen", [0x46]), nil,
+        ("Esc", [0x29]), ("Delete", [0x4C]), ("F2", [0x3B]), ("F12", [0x45]),
+    ]
+    @objc func sendKeys(_ sender: NSMenuItem) {
+        guard Self.keysToSend.indices.contains(sender.tag), let keys = Self.keysToSend[sender.tag] else { return }
+        tap(keys.usages)
+    }
     /// Exact transfer, any characters, but only where matrix-clipd runs on the target.
     @objc func sendClipboard() {
         guard let t = target else { return }
@@ -761,6 +958,151 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         sheet(a) { if $0 == .alertFirstButtonReturn { go() } }
     }
 
+    // MARK: screenshots and text
+
+    /// There is a picture to take a still of.
+    var canCapture: Bool { isIn && target != nil && !noSignal && pictureSeen }
+    /// For the test hooks: the picture has arrived.
+    var hasPicture: Bool { pictureSeen }
+
+    /// A still of the picture on show, at the size it has on the target; nil if none could be had.
+    /// The server is asked for a keyframe, which is decoded here a second time (see `FrameGrab`).
+    func grabFrame(_ done: @escaping (CGImage?) -> Void) {
+        guard canCapture, let client, let t = target else { done(nil); return }
+        client.queue.async { [weak self, weak client] in
+            guard let self, let client else { DispatchQueue.main.async { done(nil) }; return }
+            if let g = self.grab { g.add(done); return }
+            guard let info = self.streamInfo, info.tid == t.tid else { DispatchQueue.main.async { done(nil) }; return }
+            let g = FrameGrab(codec: info.codec, done: done) { [weak self, weak client] g in
+                client?.queue.async { if self?.grab === g { self?.grab = nil } }
+            }
+            self.grab = g
+            // The server answers keyframe requests only every so often: ask again until one has come.
+            for delay in [0, 0.4, 0.8, 1.6] {
+                client.queue.asyncAfter(deadline: .now() + delay) { [weak self, weak client, weak g] in
+                    guard let self, let g, self.grab === g, !g.sawKeyframe else { return }
+                    client?.send(.keyframe(TargetRef(tid: t.tid)))
+                }
+            }
+        }
+    }
+
+    private func noPicture() {
+        flash(HUDMessage(symbol: "exclamationmark.triangle.fill", tint: .systemOrange, text: "No picture to capture", detail: "Try again once \(target?.name ?? displayName) shows one."))
+    }
+
+    /// The names a screenshot's file carries: the Mac, and what of it is in the picture.
+    private var captureNames: (server: String, target: String?) {
+        guard let t = target else { return (displayName, nil) }
+        let display = displays.count > 1 ? currentDisplay?.name : nil
+        let what = [knownTargets.count > 1 || t.name != serverName ? t.name : nil, display].compactMap { $0 }.joined(separator: " ")
+        return (serverName, what.isEmpty ? nil : what)
+    }
+
+    /// Save the picture as a PNG on the Desktop (or the folder chosen in Settings).
+    @objc func saveScreenshot() { saveScreenshotFile(then: nil) }
+    /// - Parameter done: for the test hook: where it went.
+    func saveScreenshotFile(then done: ((URL?) -> Void)?) {
+        let names = captureNames
+        grabFrame { [weak self] image in
+            guard let self else { return }
+            guard let image else { self.noPicture(); done?(nil); return }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = Result { try Screenshot.save(image, server: names.server, target: names.target) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    switch result {
+                    case .success(let url):
+                        self.flash(HUDMessage(symbol: "camera.viewfinder", text: "Screenshot saved", detail: url.lastPathComponent,
+                                              buttons: [.init(title: "Show in Finder") { [weak self] in
+                                                  NSWorkspace.shared.activateFileViewerSelecting([url]); self?.view.hud.endFlash()
+                                              }], announcement: "Screenshot saved."), for: 6)
+                        done?(url)
+                    case .failure(let error):
+                        let a = NSAlert(); a.messageText = "The screenshot could not be saved"
+                        a.informativeText = "\(error.localizedDescription) Choose another folder in Settings, or copy the screenshot instead."
+                        if done == nil { self.sheet(a) }
+                        done?(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    @objc func copyScreenshot() {
+        grabFrame { [weak self] image in
+            guard let self else { return }
+            guard let image, Screenshot.copy(image) else { self.noPicture(); return }
+            self.flash(HUDMessage(symbol: "doc.on.clipboard", text: "Screenshot copied", detail: "\(image.width) × \(image.height)", announcement: "Screenshot copied."))
+        }
+    }
+
+    /// Copy Text from Screen: drag a rectangle over the picture (or Return for all of it), and the
+    /// text found in it goes to this Mac's clipboard.
+    @objc func copyTextFromScreen() {
+        guard canCapture, selection == nil else { return }
+        TextRecognition.warmUp()
+        let overlay = SelectionOverlay(frame: view.bounds)
+        overlay.picture = { [weak self] in self?.view.videoRect ?? .zero }
+        let hadKeyboard = view.hasFocus
+        overlay.onFinish = { [weak self, weak overlay] rect in
+            guard let self, let overlay, self.selection === overlay else { return }
+            let stillHere = overlay.window?.firstResponder === overlay
+            let pixels = rect.flatMap { self.view.geometry.pixelRect(for: $0) }
+            self.endSelection()
+            // Back to how it was: typing into the target, or not.
+            if stillHere { self.window?.makeFirstResponder(hadKeyboard ? self.view : nil) }
+            if let pixels { self.copyText(in: pixels, of: self.view.videoSize) }
+        }
+        // Under the HUD, which says what to do; clicks pass through that to the overlay.
+        view.addSubview(overlay, positioned: .below, relativeTo: view.hud)
+        selection = overlay
+        setPointerCapture(false)
+        window?.makeFirstResponder(overlay)
+        updateSticky()
+    }
+
+    private func endSelection() {
+        guard let overlay = selection else { return }
+        selection = nil
+        overlay.onFinish = nil
+        overlay.removeFromSuperview()
+        updateSticky()
+    }
+
+    /// Recognise the text in part of the picture and put it on the clipboard.
+    /// - Parameters:
+    ///   - pixels: the part, in picture pixels from the top left.
+    ///   - size: the picture's size when the part was chosen (the still may come at another).
+    ///   - done: for the test hook, which gets the text found instead of the clipboard getting it.
+    func copyText(in pixels: CGRect, of size: CGSize, then done: ((String?) -> Void)? = nil) {
+        view.hud.flash(HUDMessage(spinner: true, text: "Reading text…", announcement: ""), for: 60)
+        grabFrame { [weak self] image in
+            guard let self else { return }
+            guard let image else { self.view.hud.endFlash(); self.noPicture(); done?(nil); return }
+            var part = pixels
+            if size.width > 0, size.height > 0, CGSize(width: image.width, height: image.height) != size {
+                let sx = CGFloat(image.width) / size.width, sy = CGFloat(image.height) / size.height
+                part = CGRect(x: pixels.minX * sx, y: pixels.minY * sy, width: pixels.width * sx, height: pixels.height * sy).integral
+            }
+            guard let cropped = image.cropping(to: part) else { self.view.hud.endFlash(); self.noPicture(); done?(nil); return }
+            TextRecognition.recognise(cropped) { [weak self] text in
+                guard let self else { return }
+                self.view.hud.endFlash()
+                if let done { done(text); return }
+                guard !text.isEmpty else {
+                    self.flash(HUDMessage(symbol: "text.viewfinder", text: "No text found", detail: "Try a larger selection, or Actual Size for small text."))
+                    return
+                }
+                NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
+                let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+                let first = lines.first.map { $0.count > 60 ? String($0.prefix(60)) + "…" : String($0) } ?? ""
+                self.flash(HUDMessage(symbol: "text.viewfinder", text: lines.count == 1 ? "Text copied" : "\(lines.count) lines of text copied", detail: first,
+                                      announcement: lines.count == 1 ? "Text copied: \(first)" : "\(lines.count) lines of text copied."), for: 4)
+            }
+        }
+    }
+
     // MARK: status
 
     func updateTitle() {
@@ -786,7 +1128,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         guard isIn, let t = target else { return }
         let state: InputState = pointerCaptured ? .captured : !haveControl ? .viewOnly : !view.hasFocus ? .keyboardHere : .controlling
         updateSticky()
-        guard state != announcedState else { return }
+        // Dragging a selection borrows the keyboard for a moment: that is not news.
+        guard selection == nil, state != announcedState else { return }
         let was = announcedState
         announcedState = state
         switch state {
@@ -810,14 +1153,22 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     func cameOnShow() {
         announcedState = nil
         announceInputState()
+        // The mark at the top of the picture says it to the eye; say it to VoiceOver too.
+        if isRecording { HUD.announce("\(watchedName) is being recorded.", in: view) }
     }
 
     /// What stays along the bottom of the picture while it is true.
     private func updateSticky() {
-        if let typing {
+        if selection != nil {
+            view.hud.setSticky(HUDMessage(symbol: "text.viewfinder", text: "Drag over the text to copy", detail: "Return for the whole screen · Esc to cancel",
+                                          announcement: "Drag over the text to copy. Press Return to copy all the text on the screen, or Escape to cancel."))
+        } else if let typing {
             view.hud.setSticky(HUDMessage(spinner: true, text: "Typing \(typing.count.formatted()) character\(typing.count == 1 ? "" : "s")…", detail: "Esc to stop",
                                           buttons: [.init(title: "Stop") { [weak self] in self?.cancelPaste() }],
                                           announcement: "Typing \(typing.count) characters. Press Escape to stop."))
+        } else if isIn, let t = target, let step = t.powerStep {
+            view.hud.setSticky(HUDMessage(spinner: true, text: "Power cycling \(t.name)", detail: PowerCycle.describe(step: step),
+                                          buttons: [.init(title: "Cancel") { [weak self] in self?.powerCancel() }]))
         } else if pointerCaptured {
             view.hud.setSticky(HUDMessage(symbol: "cursorarrow.motionlines", text: "Pointer captured", detail: "Press and release ⌃⌥⌘ to release it.",
                                           announcement: "Pointer captured. Press and release Control, Option and Command together to release it."))
@@ -828,9 +1179,9 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
 
     /// A passing message along the bottom of the picture. One for a Mac that is not on show is
     /// dropped: it would be gone before the person looked.
-    func flash(_ message: HUDMessage) {
+    func flash(_ message: HUDMessage, for seconds: TimeInterval = HUD.flash) {
         guard workspace?.selectedSession === self else { return }
-        view.hud.flash(message)
+        view.hud.flash(message, for: seconds)
     }
 
     /// The message in the middle of the picture: why there is none, or why it has stopped.
@@ -875,16 +1226,32 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             let fps = self.framesThisSecond; self.framesThisSecond = 0
             let seen = self.frames > self.framesAtSelect
             let sorted = self.latency.sorted(); self.latency.removeAll(keepingCapacity: true)
-            let p50 = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
+            // A picture that stands still sends no frames, so there is nothing to time: the last figures stand.
+            if let p50 = StreamStats.percentile(sorted, 0.5) { self.lastP50 = p50; self.lastP95 = StreamStats.percentile(sorted, 0.95) }
+            self.gapHistory.append(self.gaps)
+            if self.gapHistory.count > StreamStats.gapWindow + 1 { self.gapHistory.removeFirst() }
             let info = self.streamInfo
+            var stats = StreamStats()
+            if let info {
+                stats.codec = info.codec.rawValue; stats.width = info.width; stats.height = info.height
+                stats.fps = fps; stats.p50 = self.lastP50; stats.p95 = self.lastP95
+                stats.bitsPerSecond = self.bytesThisSecond * 8
+                stats.gaps = self.gaps; stats.recentGaps = self.gaps - (self.gapHistory.first ?? self.gaps)
+                stats.decodeErrors = self.enqueueErrors
+            }
+            self.bytesThisSecond = 0
             DispatchQueue.main.async {
                 if fps > 0 { self.noSignal = false; self.noSignalText = nil }
                 guard self.isIn else { return }             // dropped since this second's count was taken
                 self.pictureSeen = seen
                 self.refreshStatus()
                 // "No signal" stays up for as long as it is true; a still screen (0 fps) is something else.
-                if self.noSignal { self.subtitle = self.noSignalText ?? "No signal"; return }
-                self.subtitle = info.map { "\($0.codec.rawValue) \($0.width)x\($0.height)  \(fps) fps  \(String(format: "%.1f", p50)) ms" } ?? ""
+                if self.noSignal { self.stats = StreamStats(); self.subtitle = self.noSignalText ?? "No signal"; return }
+                self.stats = stats
+                // The codec and the rest are a click away, behind the signal bars.
+                var parts = self.displays.count > 1 ? [self.currentDisplay?.name ?? ""] : []
+                if info != nil { parts += ["\(stats.width) × \(stats.height)", "\(fps) fps"] + (stats.p50.map { [StreamStats.milliseconds($0)] } ?? []) }
+                self.subtitle = parts.filter { !$0.isEmpty }.joined(separator: " · ")
             }
             self.ticks += 1
             // Often at first, to find a clean exchange quickly; then now and then to keep the clock offset fresh.

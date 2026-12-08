@@ -161,3 +161,210 @@ struct VideoGeometry: Equatable {
         return CGSize(width: size.width.rounded(), height: size.height.rounded())
     }
 }
+
+extension VideoGeometry {
+    /// A rectangle dragged in the view (AppKit's bottom-left origin) as the part of the picture it
+    /// covers, in picture pixels counted from the top left, as an image is cropped. Whatever lies
+    /// outside the picture is cut off; nil if nothing of the picture is left, or it is under a pixel.
+    func pixelRect(for selection: CGRect) -> CGRect? {
+        let r = videoRect
+        guard r.width > 0, r.height > 0, videoSize.width > 0, videoSize.height > 0 else { return nil }
+        let inside = selection.standardized.intersection(r)
+        guard !inside.isNull, inside.width > 0, inside.height > 0 else { return nil }
+        let sx = videoSize.width / r.width, sy = videoSize.height / r.height
+        // Outwards to whole pixels: a letter cut through at the edge reads worse than a little margin.
+        let left = ((inside.minX - r.minX) * sx).rounded(.down), right = ((inside.maxX - r.minX) * sx).rounded(.up)
+        let top = ((r.maxY - inside.maxY) * sy).rounded(.down), bottom = ((r.maxY - inside.minY) * sy).rounded(.up)
+        let pixels = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+            .intersection(CGRect(origin: .zero, size: videoSize))
+        guard !pixels.isNull, pixels.width >= 1, pixels.height >= 1 else { return nil }
+        return pixels
+    }
+}
+
+/// How well the picture is getting here, as the signal bars say it.
+enum ConnectionQuality: Int, Equatable, CaseIterable {
+    /// Not connected, or nothing measured yet.
+    case unknown, poor, fair, good
+
+    /// Up to these the connection is good: the pointer feels attached to the hand, and no frame
+    /// went missing lately.
+    static let goodLatencyMs = 60.0, goodGaps = 0
+    /// Up to these it is fair: usable, with a lag that can be felt. Beyond, poor.
+    static let fairLatencyMs = 150.0, fairGaps = 3
+
+    /// - Parameters:
+    ///   - latencyMs: the median delay from the target's screen to this one; nil if not measured yet.
+    ///   - recentGaps: frames that went missing over the last few seconds (`StreamStats.gapWindow`).
+    static func rate(latencyMs: Double?, recentGaps: Int) -> ConnectionQuality {
+        guard let latencyMs else { return .unknown }
+        if latencyMs <= goodLatencyMs && recentGaps <= goodGaps { return .good }
+        if latencyMs <= fairLatencyMs && recentGaps <= fairGaps { return .fair }
+        return .poor
+    }
+
+    /// How much of the bars symbol is filled in: the states differ in shape, not only in colour.
+    var bars: Double {
+        switch self { case .unknown: return 0; case .poor: return 0.3; case .fair: return 0.65; case .good: return 1 }
+    }
+
+    var word: String {
+        switch self { case .unknown: return "unknown"; case .poor: return "poor"; case .fair: return "fair"; case .good: return "good" }
+    }
+}
+
+/// What the viewer knows about the stream on show, refreshed once a second.
+struct StreamStats: Equatable {
+    /// How many seconds "recent" gaps are counted over.
+    static let gapWindow = 10
+
+    var codec = ""
+    var width = 0, height = 0
+    var fps = 0
+    /// Median and 95th-percentile delay from the target's screen to this one, in milliseconds.
+    /// They keep their last values while the picture stands still (no frames, nothing to measure).
+    var p50: Double?, p95: Double?
+    /// Video received over the last second, in bits; nil before the first second is up.
+    var bitsPerSecond: Int?
+    /// Frames that went missing: since connecting, and over the last `gapWindow` seconds.
+    var gaps = 0, recentGaps = 0
+    var decodeErrors = 0
+
+    var quality: ConnectionQuality { ConnectionQuality.rate(latencyMs: p50, recentGaps: recentGaps) }
+
+    /// For VoiceOver and tooltips: "Connection good, 12 ms".
+    var summary: String {
+        guard quality != .unknown, let p50 else { return "Connection not measured yet" }
+        return "Connection \(quality.word), \(Self.milliseconds(p50))"
+    }
+
+    /// The value at a fraction of the way through sorted samples (0.5 for the median); nil if there are none.
+    static func percentile(_ sorted: [Double], _ fraction: Double) -> Double? {
+        guard !sorted.isEmpty else { return nil }
+        return sorted[min(sorted.count - 1, max(0, Int(Double(sorted.count) * fraction)))]
+    }
+
+    static func milliseconds(_ ms: Double) -> String { "\(Int(max(0, ms).rounded())) ms" }
+
+    /// A codec as the protocol names it, in the words people know it by.
+    static func codecName(_ raw: String) -> String {
+        switch raw {
+        case "hevc422": return "HEVC 4:2:2"
+        case "hevc": return "HEVC"
+        case "h264": return "H.264"
+        default: return raw
+        }
+    }
+
+    /// "850 kbit/s", "12.4 Mbit/s", "20 Mbit/s".
+    static func bitrate(_ bitsPerSecond: Int) -> String {
+        let mbit = Double(bitsPerSecond) / 1_000_000
+        if mbit < 1 { return "\(Int((Double(bitsPerSecond) / 1000).rounded())) kbit/s" }
+        return mbit < 19.95 ? String(format: "%.1f Mbit/s", mbit) : "\(Int(mbit.rounded())) Mbit/s"
+    }
+}
+
+/// Naming a screenshot's file the way macOS names its own.
+enum ScreenshotName {
+    /// "Studio Mac Build server 2026-12-09 at 10.15.30": the Mac, its target where that says more
+    /// than the Mac's own name, and the time. Characters a file name cannot hold are replaced.
+    static func stem(server: String, target: String?, date: Date, timeZone: TimeZone = .current) -> String {
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
+        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let stamp = String(format: "%04d-%02d-%02d at %02d.%02d.%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+        var names = [tidy(server)]
+        if let target, !tidy(target).isEmpty, tidy(target) != names[0] { names.append(tidy(target)) }
+        return (names.filter { !$0.isEmpty } + [stamp]).joined(separator: " ")
+    }
+
+    /// The first name that is free: the stem itself, then "… 2", "… 3".
+    static func unused(stem: String, ext: String = "png", exists: (String) -> Bool) -> String {
+        var name = "\(stem).\(ext)", n = 1
+        while exists(name), n < 1000 { n += 1; name = "\(stem) \(n).\(ext)" }
+        return name
+    }
+
+    /// A name as part of a file name: no path separators or control characters, no leading dot
+    /// (that would hide the file), and not so long that the time would not fit after it.
+    private static func tidy(_ name: String) -> String {
+        let cleaned = String(name.map { c -> Character in
+            c == "/" || c == ":" || c == "\\" || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) ? "-" : c
+        }).trimmingCharacters(in: .whitespaces)
+        let visible = cleaned.drop { $0 == "." }
+        return String(visible.prefix(80)).trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// How the displays of a target are offered in the toolbar.
+enum DisplaySwitcher {
+    /// Two or three are a segmented control; more than that, a pop-up.
+    static func usesSegments(count: Int) -> Bool { (2...3).contains(count) }
+
+    /// What each segment says: the displays' own names where those are short, their numbers otherwise
+    /// (the names then go in the tooltips).
+    static func segmentTitles(_ names: [String], longest: Int = 14) -> [String] {
+        let unique = Set(names).count == names.count
+        if unique, names.allSatisfy({ !$0.isEmpty && $0.count <= longest }) { return names }
+        return names.indices.map { String($0 + 1) }
+    }
+}
+
+/// A power cycle the server is running on a target (`TargetInfo.powerStep`), in words.
+enum PowerCycle {
+    static func describe(step: String) -> String {
+        switch step {
+        case "off": return "Holding the power button to switch off…"
+        case "wait": return "Switched off. Waiting before switching on…"
+        case "on": return "Pressing the power button to switch on…"
+        default: return "In progress…"
+        }
+    }
+}
+
+/// Text found in a picture, put back into reading order.
+enum RecognisedText {
+    /// One run of words, with its box as a fraction of the picture, origin at the bottom left.
+    struct Piece: Equatable {
+        var box: CGRect
+        var text: String
+    }
+
+    /// Cyrillic letters that look exactly like Latin ones. Read without a dictionary, a screen's
+    /// Latin capitals come back as these now and then ("AHCI" as "АНСІ"): the same to the eye, and
+    /// useless to paste into a search or a shell.
+    private static let lookalikes: [Character: Character] = [
+        "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X", "І": "I", "Ј": "J", "Ѕ": "S",
+        "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    ]
+
+    /// The text with such look-alikes put back to Latin, word by word, and only in words whose
+    /// Cyrillic letters are all look-alikes: a word with any other Cyrillic letter is Cyrillic and stays.
+    /// For readers who do not use a Cyrillic language; the caller decides that.
+    static func withoutLookalikes(_ text: String) -> String {
+        var out = "", word = ""
+        func flush() {
+            let foreign = word.filter { $0.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) } }
+            out += !foreign.isEmpty && foreign.allSatisfy({ lookalikes[$0] != nil }) ? String(word.map { lookalikes[$0] ?? $0 }) : word
+            word = ""
+        }
+        for c in text {
+            if c.isWhitespace { flush(); out.append(c) } else { word.append(c) }
+        }
+        flush()
+        return out
+    }
+
+    /// Pieces at about the same height are one line, read left to right; lines run top to bottom.
+    /// Columns side by side (a settings screen's names and values) so stay on their lines.
+    static func lines(_ pieces: [Piece]) -> [String] {
+        var rows = [[Piece]]()
+        for piece in pieces.sorted(by: { $0.box.midY > $1.box.midY }) {
+            if let first = rows.last?.first, abs(first.box.midY - piece.box.midY) < min(first.box.height, piece.box.height) * 0.5 {
+                rows[rows.count - 1].append(piece)
+            } else {
+                rows.append([piece])
+            }
+        }
+        return rows.map { $0.sorted { $0.box.minX < $1.box.minX }.map(\.text).joined(separator: "  ") }
+    }
+}

@@ -7,7 +7,7 @@ import AppKit
 ///
 /// Menu commands reach the selected Mac's session through the window (`supplementalTarget`), so
 /// the menu bar always acts on the machine being looked at.
-final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSToolbarDelegate {
+final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     enum Item: Equatable {
         /// `favorite` is a starred Mac that is not open, by its key: selecting it shows a page
         /// that offers to connect, rather than connecting.
@@ -40,6 +40,9 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
     private var syncingSelection = false
     private(set) var inFullScreen = false
     private var sidebarCollapsedBeforeFullScreen = false
+    private(set) lazy var bar = WorkspaceToolbar(workspace: self)
+    /// Test hook (`--preview tabs`): show the full-screen tabs in a window, to look at them.
+    static var showsTabsInWindow = false
 
     private enum Row { case header(String), home, session(ViewerSession), favorite(SavedServer) }
 
@@ -94,11 +97,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         window.contentViewController = split
         window.setContentSize(NSSize(width: 1240, height: 760))
 
-        let toolbar = NSToolbar(identifier: "matrix.workspace")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        toolbar.allowsUserCustomization = false
-        window.toolbar = toolbar
+        window.toolbar = bar.toolbar
         window.toolbarStyle = .unified
 
         if home != nil {
@@ -136,6 +135,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
             else if home != nil { select(.home) }
         }
         reloadSidebar()
+        bar.update()
         if sessions.isEmpty && home == nil { window.close() }
     }
 
@@ -155,6 +155,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         syncSidebarSelection()
         updateTitle()
         updateTabs()
+        bar.update()
         if focus { focusSelected() }
         app.selectionChanged(self)
         // Once the keyboard has settled where it is going (the picture hears of it a moment later).
@@ -204,7 +205,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
 
     /// A session's title, status or picture details changed.
     func sessionChanged(_ s: ViewerSession) {
-        if selectedSession === s { updateTitle() }
+        if selectedSession === s { updateTitle(); bar.update() }
         if let row = rows.firstIndex(where: { if case .session(let x) = $0 { return x === s }; return false }) {
             table.reloadData(forRowIndexes: [row], columnIndexes: [0])
         }
@@ -232,7 +233,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
     private func updateTabs() {
         let pos = ViewerSettings.current.fullScreenTabs
         detail.tabBar.set(items: items, selected: selected)
-        detail.tabPosition = inFullScreen && pos != .hidden && items.count > 1 ? pos : nil
+        detail.tabPosition = (inFullScreen || Self.showsTabsInWindow) && pos != .hidden && items.count > 1 ? pos : nil
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
@@ -265,6 +266,8 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         if let s = selectedSession { app.close(s) } else { window.performClose(sender) }
     }
     @objc func showHomeItem(_ sender: Any?) { if home != nil { select(.home) } else { app.showHome() } }
+    /// View > Connection Quality, and the signal bars in the toolbar.
+    @objc func showQuality(_ sender: Any?) { bar.showQuality() }
     /// ⌘1…⌘9: the open Macs in sidebar order.
     @objc func selectNumbered(_ sender: NSMenuItem) {
         if sessions.indices.contains(sender.tag - 1) { select(.session(sessions[sender.tag - 1])) }
@@ -280,6 +283,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         case #selector(showHomeItem(_:)):
             item.state = selected == .home ? .on : .off
             return true
+        case #selector(showQuality(_:)): return selectedSession != nil
         default: return true
         }
     }
@@ -346,7 +350,8 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         case .home:
             return SidebarCell(symbol: "house", name: "Home", detail: nil, indicator: .none)
         case .session(let s):
-            return SidebarCell(symbol: "display", name: s.displayName, detail: s.sidebarStatus, indicator: s.indicator)
+            return SidebarCell(symbol: "display", name: s.displayName, detail: s.sidebarStatus, indicator: s.indicator,
+                               stats: s.isIn && !s.noSignal ? s.stats : nil, recording: s.isIn && s.isRecording)
         case .favorite(let f):
             let online = home?.isOnline(f) == true
             let detail: String
@@ -390,37 +395,6 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
             menu.addItem(MenuAction("Remove from Favourites") { [weak self] in self?.home?.favorite(f, false) })
         default: break
         }
-    }
-
-    // MARK: toolbar
-
-    private static let connectItem = NSToolbarItem.Identifier("connect")
-    private static let controlItem = NSToolbarItem.Identifier("control")
-    private static let pasteItem = NSToolbarItem.Identifier("paste")
-    private static let audioItem = NSToolbarItem.Identifier("audio")
-    private static let fullScreenItem = NSToolbarItem.Identifier("fullscreen")
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, Self.connectItem, .flexibleSpace, Self.controlItem, Self.pasteItem, Self.audioItem]
-    }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(toolbar) }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        let spec: (String, String, Selector)
-        switch id {
-        case Self.connectItem: spec = ("Connect to a Mac", "plus", #selector(AppDelegate.showPicker))
-        case Self.controlItem: spec = ("Take Control", "hand.point.up.left", #selector(ViewerSession.takeControl))
-        case Self.pasteItem: spec = ("Type Clipboard on Target", "doc.on.clipboard", #selector(ViewerSession.pasteClipboard))
-        case Self.audioItem: spec = ("Play Target Audio", "speaker.wave.2", #selector(ViewerSession.toggleAudio))
-        case Self.fullScreenItem: spec = ("Full Screen", "arrow.up.left.and.arrow.down.right", #selector(NSWindow.toggleFullScreen(_:)))
-        default: return nil
-        }
-        let item = NSToolbarItem(itemIdentifier: id)
-        item.label = spec.0; item.toolTip = spec.0
-        item.image = NSImage(systemSymbolName: spec.1, accessibilityDescription: spec.0)
-        item.action = spec.2
-        item.isBordered = true
-        return item
     }
 }
 
@@ -549,7 +523,7 @@ final class DetailView: NSView {
         super.layout()
         var r = bounds
         r.size.height -= safeAreaInsets.top                 // below the title bar and toolbar
-        let h: CGFloat = 34
+        let h = TabBar.height
         switch tabPosition {
         case .top?:
             tabBar.frame = NSRect(x: r.minX, y: r.maxY - h, width: r.width, height: h)
@@ -564,29 +538,58 @@ final class DetailView: NSView {
     }
 }
 
-/// Tabs for Home and each open Mac, shown in full screen in place of the sidebar.
-final class TabBar: NSVisualEffectView {
+/// Tabs for Home and each open Mac, shown in full screen in place of the sidebar: a capsule of
+/// glass holding the tabs, or a solid one where transparency is to be reduced.
+final class TabBar: NSView {
+    static let height: CGFloat = 40
     var onSelect: ((Workspace.Item) -> Void)?
     var onClose: ((ViewerSession) -> Void)?
     private let stack = NSStackView()
+    private var backdrop: NSView?
     private var tabs = [(item: Workspace.Item, view: Tab)]()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        material = .headerView; blendingMode = .withinWindow; state = .active
-        stack.orientation = .horizontal; stack.spacing = 4; stack.alignment = .centerY
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+        stack.orientation = .horizontal; stack.spacing = 2; stack.alignment = .centerY
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 3, bottom: 0, right: 3)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor), stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor), stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+        buildBackdrop()
         setAccessibilityElement(true)
         setAccessibilityRole(.tabGroup)
         setAccessibilityLabel("Open Macs")
+        // Reduce Transparency and Increase Contrast can be switched while the tabs are up.
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(buildBackdrop),
+                                                          name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
+    deinit { NSWorkspace.shared.notificationCenter.removeObserver(self) }
+
+    @objc private func buildBackdrop() {
+        backdrop?.removeFromSuperview()
+        stack.removeFromSuperview()
+        let radius = (Self.height - 8) / 2
+        let holder: NSView
+        if HUD.reduceTransparency {
+            // No glass: a solid capsule with an edge, which is what the system's own bars turn into.
+            let solid = TabBackdrop(radius: radius)
+            solid.addSubview(stack)
+            holder = solid
+        } else {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = radius
+            glass.contentView = stack
+            holder = glass
+        }
+        holder.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(holder)
+        NSLayoutConstraint.activate([
+            holder.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), holder.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+            holder.topAnchor.constraint(equalTo: topAnchor, constant: 4), holder.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            stack.leadingAnchor.constraint(equalTo: holder.leadingAnchor), stack.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: holder.topAnchor), stack.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+        ])
+        backdrop = holder
+    }
 
     func set(items: [Workspace.Item], selected: Workspace.Item?) {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -597,6 +600,7 @@ final class TabBar: NSVisualEffectView {
             case .session(let s):
                 t = Tab(symbol: nil, title: s.displayName, indicator: s.indicator)
                 t.onClose = { [weak self] in self?.onClose?(s) }
+                t.update(title: s.displayName, indicator: s.indicator, stats: s.isIn && !s.noSignal ? s.stats : nil, recording: s.isIn && s.isRecording)
             case .favorite: return nil              // not open: it has no tab
             }
             t.selected = item == selected
@@ -608,29 +612,56 @@ final class TabBar: NSVisualEffectView {
     }
 
     func refresh(_ s: ViewerSession) {
-        for t in tabs where t.item == .session(s) { t.view.update(title: s.displayName, indicator: s.indicator) }
+        for t in tabs where t.item == .session(s) {
+            t.view.update(title: s.displayName, indicator: s.indicator, stats: s.isIn && !s.noSignal ? s.stats : nil, recording: s.isIn && s.isRecording)
+        }
     }
 }
 
-/// One tab: a dot or icon, the name, and (for a Mac, on hover) a close button.
+/// What the tabs sit on where there is to be no glass: the window's own colour, with an edge.
+private final class TabBackdrop: NSView {
+    private let radius: CGFloat
+    init(radius: CGFloat) {
+        self.radius = radius
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.cornerRadius = radius; layer?.cornerCurve = .continuous
+        layer?.borderWidth = HUD.increaseContrast ? 1.5 : 1
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.borderColor = (HUD.increaseContrast ? NSColor.labelColor : NSColor.separatorColor).cgColor
+        }
+    }
+}
+
+/// One tab: a dot or icon, the name, the Mac's signal bars and a red dot while it is recorded, and
+/// (for a Mac, on hover) a close button.
 final class Tab: NSView {
     var onClick: (() -> Void)?
     var onClose: (() -> Void)? { didSet { close.isHidden = onClose == nil || !hovering } }
     var selected = false { didSet { updateLook() } }
     private let label = NSTextField(labelWithString: "")
     private let dot = StatusDot(.none, size: 9)
+    private let bars = QualityIcon.view(StreamStats())
+    private let recording = RecordingDot(size: 7)
     private let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Disconnect") ?? NSImage(), target: nil, action: nil)
     private var hovering = false { didSet { updateLook() } }
 
     init(symbol: String?, title: String, indicator: StatusIndicator) {
         super.init(frame: .zero)
-        wantsLayer = true; layer?.cornerRadius = 6
+        wantsLayer = true; layer?.cornerRadius = 13; layer?.cornerCurve = .continuous
         label.font = .preferredFont(forTextStyle: .callout).withWeight(.medium)
         // To VoiceOver the tab is one thing: its name and state, selected or not, and a way to close it.
         setAccessibilityElement(true)
         setAccessibilityRole(.radioButton)
         setAccessibilityRoleDescription("tab")
         dot.setAccessibilityElement(false)
+        bars.setAccessibilityElement(false)
+        bars.isHidden = true; recording.isHidden = true
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         close.isBordered = false; close.symbolConfiguration = .init(pointSize: 9, weight: .bold)
@@ -643,27 +674,36 @@ final class Tab: NSView {
         } else {
             views.append(dot)
         }
-        views += [label, close]
+        views += [label, recording, bars, close]
         let s = NSStackView(views: views); s.spacing = 6; s.alignment = .centerY
-        s.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 8)
+        s.edgeInsets = NSEdgeInsets(top: 0, left: 11, bottom: 0, right: 9)
         s.translatesAutoresizingMaskIntoConstraints = false
         addSubview(s)
         NSLayoutConstraint.activate([
             s.leadingAnchor.constraint(equalTo: leadingAnchor), s.trailingAnchor.constraint(equalTo: trailingAnchor),
             s.centerYAnchor.constraint(equalTo: centerYAnchor), heightAnchor.constraint(equalToConstant: 26),
-            widthAnchor.constraint(lessThanOrEqualToConstant: 220), widthAnchor.constraint(greaterThanOrEqualToConstant: 90),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 240), widthAnchor.constraint(greaterThanOrEqualToConstant: 90),
         ])
         update(title: title, indicator: indicator)
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(title: String, indicator: StatusIndicator) {
+    /// - Parameters:
+    ///   - stats: the stream's figures, for the signal bars; nil where there is no picture to measure.
+    ///   - recording: the screen it shows is being recorded.
+    func update(title: String, indicator: StatusIndicator, stats: StreamStats? = nil, recording isRecording: Bool = false) {
         label.stringValue = title
         dot.indicator = indicator
         dot.setAccessibilityElement(false)
-        setAccessibilityLabel(indicator.label.isEmpty ? title : "\(title), \(indicator.label.lowercased())")
+        bars.isHidden = stats == nil
+        if let stats { QualityIcon.show(stats, in: bars) }
+        bars.setAccessibilityElement(false)
+        recording.isHidden = !isRecording
+        recording.toolTip = "Recording"
+        let said = [title, indicator.label.isEmpty ? nil : indicator.label.lowercased(), isRecording ? "recording" : nil, stats.map { $0.summary.lowercased() }]
+        setAccessibilityLabel(said.compactMap { $0 }.joined(separator: ", "))
         close.setAccessibilityLabel("Disconnect \(title)")
-        toolTip = indicator.label.isEmpty ? nil : "\(title): \(indicator.label.lowercased())"
+        toolTip = indicator.label.isEmpty ? nil : "\(title): " + ([indicator.label.lowercased()] + (isRecording ? ["recording"] : [])).joined(separator: ", ")
     }
 
     override func accessibilityPerformPress() -> Bool { onClick?(); return true }
@@ -672,11 +712,16 @@ final class Tab: NSView {
         setAccessibilityValue(selected)
         close.isHidden = onClose == nil || !hovering
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = selected ? NSColor.controlAccentColor.withAlphaComponent(0.25).cgColor
+            // Increase Contrast: the selected tab is told apart by more than a tint.
+            let strong = HUD.increaseContrast
+            layer?.backgroundColor = selected ? NSColor.controlAccentColor.withAlphaComponent(strong ? 0.45 : 0.25).cgColor
                 : hovering ? NSColor.labelColor.withAlphaComponent(0.08).cgColor : NSColor.clear.cgColor
+            layer?.borderWidth = selected && strong ? 1.5 : 0
+            layer?.borderColor = NSColor.labelColor.cgColor
         }
         label.textColor = selected ? .labelColor : .secondaryLabelColor
     }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateLook() }
 
     override func updateTrackingAreas() {
         trackingAreas.forEach(removeTrackingArea)
@@ -691,7 +736,10 @@ final class Tab: NSView {
 
 /// A sidebar row: icon, name, an optional line of status, and an optional dot.
 final class SidebarCell: NSTableCellView {
-    init(symbol: String, name: String, detail: String?, indicator: StatusIndicator, dimmed: Bool = false) {
+    /// - Parameters:
+    ///   - stats: an open Mac's stream, shown as small signal bars; nil for anything else.
+    ///   - recording: the screen it shows is being recorded (the line of status says so in words).
+    init(symbol: String, name: String, detail: String?, indicator: StatusIndicator, dimmed: Bool = false, stats: StreamStats? = nil, recording: Bool = false) {
         super.init(frame: .zero)
         let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         icon.symbolConfiguration = .init(textStyle: .body)
@@ -709,12 +757,31 @@ final class SidebarCell: NSTableCellView {
         }
         for v in text.arrangedSubviews { v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         var views: [NSView] = [icon, text]
+        // The marks keep to the trailing edge, in two rows like the text, so that the name keeps its room:
+        // the state beside the name, and beside the line of status the red dot and the signal bars.
+        var upper = [NSView](), lower = [NSView]()
         if indicator != .none {
             let dot = StatusDot(indicator, size: 9)
             dot.toolTip = indicator.label
             // The line under the name says the state in words; the mark would only repeat it to VoiceOver.
             dot.setAccessibilityElement(false)
-            views.append(NSView()); views.append(dot)
+            upper.append(dot)
+        }
+        if recording {
+            let dot = RecordingDot(size: 7)
+            dot.toolTip = "Recording"
+            lower.append(dot)
+        }
+        if let stats { lower.append(QualityIcon.view(stats, pointSize: 10)) }
+        if !upper.isEmpty || !lower.isEmpty {
+            let top = NSStackView(views: upper); top.spacing = 5; top.alignment = .centerY
+            let bottom = NSStackView(views: lower); bottom.spacing = 5; bottom.alignment = .centerY
+            let marks = NSStackView(views: [top, bottom].filter { !$0.arrangedSubviews.isEmpty })
+            marks.orientation = .vertical; marks.alignment = .trailing; marks.spacing = 3
+            marks.setContentHuggingPriority(.required, for: .horizontal)
+            marks.setContentCompressionResistancePriority(.required, for: .horizontal)
+            text.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            views.append(marks)
         }
         let s = NSStackView(views: views); s.spacing = 8; s.alignment = .centerY
         s.translatesAutoresizingMaskIntoConstraints = false

@@ -20,6 +20,8 @@ struct ViewerSettings: Codable, Equatable {
     var reopenAtLaunch = true
     /// Ask before quitting while Macs are open (⌘Q is easily pressed meaning the target's app).
     var confirmQuit = true
+    /// Where screenshots are saved; nil for the Desktop.
+    var screenshotFolder: String?
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -29,6 +31,7 @@ struct ViewerSettings: Codable, Equatable {
         fullScreenTabs = (try? c.decodeIfPresent(TabBar.self, forKey: .fullScreenTabs)) ?? .top
         reopenAtLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .reopenAtLaunch)) ?? true
         confirmQuit = (try? c.decodeIfPresent(Bool.self, forKey: .confirmQuit)) ?? true
+        screenshotFolder = try? c.decodeIfPresent(String.self, forKey: .screenshotFolder)
     }
 
     static let changed = Notification.Name("ViewerSettingsChanged")
@@ -57,6 +60,7 @@ final class SettingsWindow: NSObject {
     private let tabsPopup = NSPopUpButton()
     private let reopen = NSButton(checkboxWithTitle: "Reopen the Macs that were open when Matrix quit", target: nil, action: nil)
     private let confirmQuit = NSButton(checkboxWithTitle: "Ask before quitting while Macs are open", target: nil, action: nil)
+    private let screenshotsPopup = NSPopUpButton()
 
     func show() {
         refresh()
@@ -66,7 +70,7 @@ final class SettingsWindow: NSObject {
     }
 
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 300), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 340), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "Settings"
         w.isReleasedWhenClosed = false
 
@@ -88,11 +92,15 @@ final class SettingsWindow: NSObject {
         reopen.target = self; reopen.action = #selector(reopenChanged)
         confirmQuit.target = self; confirmQuit.action = #selector(confirmQuitChanged)
 
+        screenshotsPopup.target = self; screenshotsPopup.action = #selector(screenshotsChanged)
+        screenshotsPopup.setAccessibilityLabel("Save screenshots to")
+
         let grid = NSGridView(views: [
             [label("Open Macs:"), layoutColumn],
             [label("In full screen:"), tabsColumn],
             [label("At launch:"), reopen],
             [label("When quitting:"), confirmQuit],
+            [label("Save screenshots to:"), screenshotsPopup],
         ])
         grid.rowSpacing = 18; grid.columnSpacing = 12
         grid.column(at: 0).xPlacement = .trailing
@@ -126,6 +134,37 @@ final class SettingsWindow: NSObject {
         tabsPopup.selectItem(at: ViewerSettings.TabBar.allCases.firstIndex(of: s.fullScreenTabs) ?? 0)
         reopen.state = s.reopenAtLaunch ? .on : .off
         confirmQuit.state = s.confirmQuit ? .on : .off
+        // The folder in use, the Desktop if that is another, and a way to choose.
+        screenshotsPopup.removeAllItems()
+        let folder = Screenshot.folder
+        screenshotsPopup.addItem(withTitle: FileManager.default.displayName(atPath: folder.path))
+        screenshotsPopup.lastItem?.image = folderIcon(folder)
+        if s.screenshotFolder != nil { screenshotsPopup.addItem(withTitle: "Desktop"); screenshotsPopup.lastItem?.tag = 1 }
+        screenshotsPopup.menu?.addItem(.separator())
+        screenshotsPopup.addItem(withTitle: "Other…"); screenshotsPopup.lastItem?.tag = 2
+        screenshotsPopup.selectItem(at: 0)
+    }
+
+    private func folderIcon(_ url: URL) -> NSImage {
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        icon.size = NSSize(width: 16, height: 16)
+        return icon
+    }
+
+    @objc private func screenshotsChanged() {
+        switch screenshotsPopup.selectedItem?.tag {
+        case 1: ViewerSettings.current.screenshotFolder = nil; refresh()
+        case 2:
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+            panel.directoryURL = Screenshot.folder
+            panel.prompt = "Choose"; panel.message = "Choose where Matrix saves screenshots."
+            panel.beginSheetModal(for: window) { [weak self] response in
+                if response == .OK, let url = panel.url { ViewerSettings.current.screenshotFolder = url.path }
+                self?.refresh()
+            }
+        default: break
+        }
     }
 
     @objc private func layoutChanged(_ sender: NSButton) {
