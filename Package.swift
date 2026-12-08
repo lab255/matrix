@@ -18,6 +18,7 @@ let package = Package(
         .executableTarget(name: "matrix-server", dependencies: ["MatrixServerMain"]),
         .executableTarget(name: "matrix-probe", dependencies: ["MatrixClient", "MatrixMedia", "MatrixProtocol", "MatrixCrypto", "MatrixTransport"]),
         .executableTarget(name: "MatrixViewer", dependencies: ["MatrixServerMain", "MatrixServerCore", "MatrixClient", "MatrixMedia", "MatrixHID", "MatrixProtocol", "MatrixCrypto", "MatrixTransport"]),
+        .testTarget(name: "MatrixViewerTests", dependencies: ["MatrixViewer"]),
         .executableTarget(name: "matrix-vectors", dependencies: ["MatrixHID", "MatrixProtocol"]),
         .testTarget(name: "MatrixServerTests", dependencies: ["MatrixServerCore", "MatrixClient", "MatrixMedia", "MatrixHID"]),
         .testTarget(name: "MatrixHIDTests", dependencies: ["MatrixHID", "MatrixProtocol"]),

@@ -9,11 +9,14 @@ import AppKit
 /// the menu bar always acts on the machine being looked at.
 final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSToolbarDelegate {
     enum Item: Equatable {
-        case home, session(ViewerSession)
+        /// `favorite` is a starred Mac that is not open, by its key: selecting it shows a page
+        /// that offers to connect, rather than connecting.
+        case home, session(ViewerSession), favorite(String)
         static func == (a: Item, b: Item) -> Bool {
             switch (a, b) {
             case (.home, .home): return true
             case (.session(let x), .session(let y)): return x === y
+            case (.favorite(let x), .favorite(let y)): return x == y
             default: return false
             }
         }
@@ -29,8 +32,10 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
 
     let split = NSSplitViewController()
     private var sidebarItem: NSSplitViewItem!
-    private let table = NSTableView()
+    private let table = SidebarTable()
     private let detail = DetailView()
+    /// The page for a favourite that is selected but not open.
+    private let prompt = ConnectPrompt()
     private var rows = [Row]()
     private var syncingSelection = false
     private(set) var inFullScreen = false
@@ -60,6 +65,14 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         table.dataSource = self; table.delegate = self
         table.floatsGroupRows = false
         table.menu = NSMenu(); table.menu?.delegate = self
+        table.target = self; table.doubleAction = #selector(activateRow)
+        table.onReturn = { [weak self] in self?.activateRow() }
+        table.onTab = { [weak self] in
+            // Tab from a Mac's row goes into its picture; from any other row, wherever Tab goes next.
+            guard let self, self.selectedSession != nil else { return false }
+            self.focusSelected(); return true
+        }
+        table.setAccessibilityLabel("Macs")
         let sidebarScroll = NSScrollView()
         sidebarScroll.documentView = table
         sidebarScroll.hasVerticalScroller = true; sidebarScroll.drawsBackground = false
@@ -74,6 +87,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         detail.tabBar.onSelect = { [weak self] item in self?.select(item) }
         detail.tabBar.onClose = { [weak self] s in self?.app.close(s) }
         if let home { detail.addContent(home) }
+        detail.addContent(prompt)
         let detailItem = NSSplitViewItem(viewController: detailVC)
         detailItem.minimumThickness = 420
         split.addSplitViewItem(detailItem)
@@ -125,25 +139,56 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         if sessions.isEmpty && home == nil { window.close() }
     }
 
-    func select(_ item: Item) {
-        if item == selected { focusSelected(); return }
+    /// Put an item on show.
+    /// - Parameter focus: also give a Mac's picture the keyboard. False when the sidebar is being
+    ///   walked with the arrow keys: the keyboard stays there until Return or Tab sends it across.
+    func select(_ item: Item, focus: Bool = true) {
+        if item == selected { if focus { focusSelected() }; return }
         selectedSession?.leaveFront()
-        window.makeFirstResponder(nil)
+        if window.firstResponder !== table { window.makeFirstResponder(nil) }
         selected = item
         switch item {
         case .home: detail.show(home)
         case .session(let s): detail.show(s.view)
+        case .favorite: updatePrompt(); detail.show(prompt)
         }
         syncSidebarSelection()
         updateTitle()
         updateTabs()
-        focusSelected()
+        if focus { focusSelected() }
         app.selectionChanged(self)
+        // Once the keyboard has settled where it is going (the picture hears of it a moment later).
+        if case .session(let s) = item { DispatchQueue.main.async { if self.selectedSession === s { s.cameOnShow() } } }
     }
 
     /// The keyboard goes to the Mac on show (it can be got back with ⌃⌥⌘).
     func focusSelected() {
         if let s = selectedSession { window.makeFirstResponder(s.view) }
+    }
+
+    /// The favourite whose page is on show, if it is still one.
+    private var selectedFavorite: SavedServer? {
+        guard case .favorite(let key)? = selected else { return nil }
+        return home?.favorites.first { $0.serverKey == key }
+    }
+
+    /// Fill in the page of the selected favourite: who it is, and how connecting to it is going.
+    private func updatePrompt() {
+        guard let home, let f = selectedFavorite else { return }
+        prompt.show(name: f.name ?? f.host, detail: home.detail(f), attempt: home.attempts[f.serverKey])
+        prompt.onConnect = { [weak self] in self?.app.choose(.saved(f)) }
+    }
+
+    /// Return or a double click on a sidebar row: connect to a favourite, type into an open Mac.
+    @objc private func activateRow() {
+        let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
+        guard rows.indices.contains(row) else { return }
+        switch rows[row] {
+        case .favorite(let f): select(.favorite(f.serverKey), focus: false); app.choose(.saved(f))
+        case .session(let s): select(.session(s))
+        case .home: select(.home); home?.focusAddress()
+        case .header: break
+        }
     }
 
     func showHome() {
@@ -171,6 +216,9 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         case .session(let s):
             window.title = s.title.isEmpty ? s.displayName : s.title
             window.subtitle = s.subtitle
+        case .favorite:
+            window.title = selectedFavorite.map { $0.name ?? $0.host } ?? "Matrix"
+            window.subtitle = "Not connected"
         default:
             window.title = "Matrix"
             window.subtitle = sessions.isEmpty ? "" : "\(sessions.count) open"
@@ -252,6 +300,15 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         }
         rows = r
         table.reloadData()
+        if case .favorite(let key)? = selected {
+            if selectedFavorite != nil, !sessions.contains(where: { $0.serverKey?.hex == key }) {
+                updatePrompt()
+            } else if let s = sessions.first(where: { $0.serverKey?.hex == key }) {
+                select(.session(s), focus: false)       // it has just been opened
+            } else {
+                select(.home, focus: false)             // no longer a favourite
+            }
+        }
         syncSidebarSelection()
         updateTabs()
         updateTitle()
@@ -266,6 +323,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
             switch (row, selected) {
             case (.home, .home?): return true
             case (.session(let s), .session(let t)?): return s === t
+            case (.favorite(let f), .favorite(let key)?): return f.serverKey == key
             default: return false
             }
         }
@@ -283,28 +341,34 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         switch rows[row] {
         case .header(let title):
             let l = NSTextField(labelWithString: title)
-            l.font = .systemFont(ofSize: 11, weight: .semibold); l.textColor = .secondaryLabelColor
+            l.font = .preferredFont(forTextStyle: .subheadline).withWeight(.semibold); l.textColor = .secondaryLabelColor
             return l
         case .home:
-            return SidebarCell(symbol: "house", name: "Home", detail: nil, dot: nil)
+            return SidebarCell(symbol: "house", name: "Home", detail: nil, indicator: .none)
         case .session(let s):
-            return SidebarCell(symbol: "display", name: s.displayName, detail: s.sidebarStatus, dot: s.sidebarDot)
+            return SidebarCell(symbol: "display", name: s.displayName, detail: s.sidebarStatus, indicator: s.indicator)
         case .favorite(let f):
             let online = home?.isOnline(f) == true
-            return SidebarCell(symbol: "star", name: f.name ?? f.host, detail: online ? "Online" : "Not on this network",
-                               dot: online ? NSColor.systemGreen.withAlphaComponent(0.55) : nil, dimmed: true)
+            let detail: String
+            switch home?.attempts[f.serverKey] {
+            case .connecting?: detail = "Connecting…"
+            case .failed?: detail = "Could not connect"
+            case nil: detail = online ? "Online" : "Not on this network"
+            }
+            return SidebarCell(symbol: "star", name: f.name ?? f.host, detail: detail, indicator: online ? .online : .none, dimmed: true)
         }
     }
 
+    /// Selecting a row shows it, and no more: a favourite's page offers to connect (Return or a
+    /// double click does it), and a Mac picked with the arrow keys leaves the keyboard in the
+    /// sidebar. A Mac picked with the mouse gets the keyboard, as clicking its picture would give it.
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !syncingSelection, rows.indices.contains(table.selectedRow) else { return }
+        let byKeyboard = NSApp.currentEvent?.type == .keyDown
         switch rows[table.selectedRow] {
-        case .home: select(.home)
-        case .session(let s): select(.session(s))
-        case .favorite(let f):
-            // Not open yet: connect, and watch it happen on Home.
-            select(.home)
-            app.choose(.saved(f))
+        case .home: select(.home, focus: false)
+        case .session(let s): select(.session(s), focus: !byKeyboard)
+        case .favorite(let f): select(.favorite(f.serverKey), focus: false)
         case .header: break
         }
     }
@@ -322,7 +386,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
             menu.addItem(.separator())
             menu.addItem(MenuAction("Disconnect") { [weak self] in self?.app.close(s) })
         case .favorite(let f):
-            menu.addItem(MenuAction("Connect") { [weak self] in self?.select(.home); self?.app.choose(.saved(f)) })
+            menu.addItem(MenuAction("Connect") { [weak self] in self?.select(.favorite(f.serverKey), focus: false); self?.app.choose(.saved(f)) })
             menu.addItem(MenuAction("Remove from Favourites") { [weak self] in self?.home?.favorite(f, false) })
         default: break
         }
@@ -369,6 +433,89 @@ final class WorkspaceWindow: NSWindow {
         if let split = workspace?.split, split.responds(to: action) { return split }
         return super.supplementalTarget(forAction: action, sender: sender)
     }
+
+    /// Esc with the keyboard on this Mac (the picture gets it first when it has the keyboard):
+    /// it still stops a paste being typed on the Mac on show.
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 0x35, workspace?.selectedSession?.stopTyping() == true { return }
+        super.keyDown(with: event)
+    }
+}
+
+/// The sidebar's table: Return acts on the selected row, and Tab can be sent on into the picture.
+final class SidebarTable: NSTableView {
+    var onReturn: (() -> Void)?
+    /// True if Tab was used; false to let it move to the next control as usual.
+    var onTab: (() -> Bool)?
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 76: onReturn?()                                    // Return, Enter
+        case 48 where !event.modifierFlags.contains(.shift):        // Tab
+            if onTab?() != true { super.keyDown(with: event) }
+        default: super.keyDown(with: event)
+        }
+    }
+}
+
+/// The page for a favourite that is selected in the sidebar but not open: who it is, how
+/// connecting to it is going, and a button to connect.
+final class ConnectPrompt: NSView {
+    var onConnect: (() -> Void)?
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(wrappingLabelWithString: "")
+    private let statusIcon = NSImageView()
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let spinner = NSProgressIndicator()
+    private let connect = NSButton(title: "Connect", target: nil, action: nil)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let icon = NSImageView(image: NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil) ?? NSImage())
+        icon.symbolConfiguration = .init(pointSize: 56, weight: .light)
+        icon.contentTintColor = .secondaryLabelColor
+        nameLabel.font = .preferredFont(forTextStyle: .title1).withWeight(.semibold)
+        nameLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.font = .preferredFont(forTextStyle: .body); detailLabel.textColor = .secondaryLabelColor
+        detailLabel.alignment = .center
+        statusLabel.font = .preferredFont(forTextStyle: .body); statusLabel.alignment = .center
+        statusIcon.symbolConfiguration = .init(textStyle: .body)
+        statusIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Failed")
+        statusIcon.contentTintColor = .systemOrange
+        spinner.style = .spinning; spinner.controlSize = .small; spinner.isDisplayedWhenStopped = false
+        spinner.setAccessibilityElement(false)
+        let status = NSStackView(views: [spinner, statusIcon, statusLabel]); status.spacing = 6; status.alignment = .centerY
+        connect.target = self; connect.action = #selector(pressed)
+        connect.bezelStyle = .rounded; connect.controlSize = .large; connect.keyEquivalent = "\r"
+        let column = NSStackView(views: [icon, nameLabel, detailLabel, status, connect])
+        column.orientation = .vertical; column.alignment = .centerX; column.spacing = 8
+        column.setCustomSpacing(14, after: icon); column.setCustomSpacing(18, after: detailLabel); column.setCustomSpacing(18, after: status)
+        column.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(column)
+        NSLayoutConstraint.activate([
+            column.centerXAnchor.constraint(equalTo: centerXAnchor), column.centerYAnchor.constraint(equalTo: centerYAnchor),
+            column.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -64),
+            column.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(name: String, detail: String, attempt: HomeView.Attempt?) {
+        nameLabel.stringValue = name
+        detailLabel.stringValue = detail
+        let busy = attempt == .connecting
+        if busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        spinner.isHidden = !busy
+        switch attempt {
+        case .connecting?: statusLabel.stringValue = "Connecting…"; statusIcon.isHidden = true
+        case .failed(let why)?: statusLabel.stringValue = why; statusIcon.isHidden = false
+        case nil: statusLabel.stringValue = ""; statusIcon.isHidden = true
+        }
+        statusLabel.superview?.isHidden = attempt == nil
+        connect.title = attempt == nil || busy ? "Connect" : "Try Again"
+        connect.isEnabled = !busy
+    }
+
+    @objc private func pressed() { onConnect?() }
 }
 
 /// The right-hand side: the selected item's view, and in full screen the tabs above or below it.
@@ -435,28 +582,33 @@ final class TabBar: NSVisualEffectView {
             stack.leadingAnchor.constraint(equalTo: leadingAnchor), stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
             stack.topAnchor.constraint(equalTo: topAnchor), stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.tabGroup)
+        setAccessibilityLabel("Open Macs")
     }
     required init?(coder: NSCoder) { fatalError() }
 
     func set(items: [Workspace.Item], selected: Workspace.Item?) {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        tabs = items.map { item in
+        tabs = items.compactMap { item in
             let t: Tab
             switch item {
-            case .home: t = Tab(symbol: "house", title: "Home", dot: nil)
+            case .home: t = Tab(symbol: "house", title: "Home", indicator: .none)
             case .session(let s):
-                t = Tab(symbol: nil, title: s.displayName, dot: s.sidebarDot)
+                t = Tab(symbol: nil, title: s.displayName, indicator: s.indicator)
                 t.onClose = { [weak self] in self?.onClose?(s) }
+            case .favorite: return nil              // not open: it has no tab
             }
             t.selected = item == selected
             t.onClick = { [weak self] in self?.onSelect?(item) }
             stack.addArrangedSubview(t)
             return (item, t)
         }
+        setAccessibilityChildren(tabs.map(\.view))
     }
 
     func refresh(_ s: ViewerSession) {
-        for t in tabs where t.item == .session(s) { t.view.update(title: s.displayName, dot: s.sidebarDot) }
+        for t in tabs where t.item == .session(s) { t.view.update(title: s.displayName, indicator: s.indicator) }
     }
 }
 
@@ -466,14 +618,19 @@ final class Tab: NSView {
     var onClose: (() -> Void)? { didSet { close.isHidden = onClose == nil || !hovering } }
     var selected = false { didSet { updateLook() } }
     private let label = NSTextField(labelWithString: "")
-    private let dot = StatusDot(color: .clear, size: 7)
+    private let dot = StatusDot(.none, size: 9)
     private let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Disconnect") ?? NSImage(), target: nil, action: nil)
     private var hovering = false { didSet { updateLook() } }
 
-    init(symbol: String?, title: String, dot color: NSColor?) {
+    init(symbol: String?, title: String, indicator: StatusIndicator) {
         super.init(frame: .zero)
         wantsLayer = true; layer?.cornerRadius = 6
-        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.font = .preferredFont(forTextStyle: .callout).withWeight(.medium)
+        // To VoiceOver the tab is one thing: its name and state, selected or not, and a way to close it.
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioButton)
+        setAccessibilityRoleDescription("tab")
+        dot.setAccessibilityElement(false)
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         close.isBordered = false; close.symbolConfiguration = .init(pointSize: 9, weight: .bold)
@@ -496,16 +653,23 @@ final class Tab: NSView {
             s.centerYAnchor.constraint(equalTo: centerYAnchor), heightAnchor.constraint(equalToConstant: 26),
             widthAnchor.constraint(lessThanOrEqualToConstant: 220), widthAnchor.constraint(greaterThanOrEqualToConstant: 90),
         ])
-        update(title: title, dot: color)
+        update(title: title, indicator: indicator)
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(title: String, dot color: NSColor?) {
+    func update(title: String, indicator: StatusIndicator) {
         label.stringValue = title
-        dot.color = color ?? .clear
+        dot.indicator = indicator
+        dot.setAccessibilityElement(false)
+        setAccessibilityLabel(indicator.label.isEmpty ? title : "\(title), \(indicator.label.lowercased())")
+        close.setAccessibilityLabel("Disconnect \(title)")
+        toolTip = indicator.label.isEmpty ? nil : "\(title): \(indicator.label.lowercased())"
     }
 
+    override func accessibilityPerformPress() -> Bool { onClick?(); return true }
+
     private func updateLook() {
+        setAccessibilityValue(selected)
         close.isHidden = onClose == nil || !hovering
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = selected ? NSColor.controlAccentColor.withAlphaComponent(0.25).cgColor
@@ -527,25 +691,31 @@ final class Tab: NSView {
 
 /// A sidebar row: icon, name, an optional line of status, and an optional dot.
 final class SidebarCell: NSTableCellView {
-    init(symbol: String, name: String, detail: String?, dot: NSColor?, dimmed: Bool = false) {
+    init(symbol: String, name: String, detail: String?, indicator: StatusIndicator, dimmed: Bool = false) {
         super.init(frame: .zero)
         let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
-        icon.symbolConfiguration = .init(pointSize: 14, weight: .regular)
+        icon.symbolConfiguration = .init(textStyle: .body)
         icon.contentTintColor = dimmed ? .secondaryLabelColor : .controlAccentColor
         let nameLabel = NSTextField(labelWithString: name)
-        nameLabel.font = .systemFont(ofSize: 13, weight: detail == nil ? .regular : .medium)
+        nameLabel.font = .preferredFont(forTextStyle: .body).withWeight(detail == nil ? .regular : .medium)
         nameLabel.lineBreakMode = .byTruncatingTail
         nameLabel.textColor = dimmed ? .secondaryLabelColor : .labelColor
         textField = nameLabel; imageView = icon
         let text = NSStackView(views: [nameLabel]); text.orientation = .vertical; text.alignment = .leading; text.spacing = 1
         if let detail {
             let d = NSTextField(labelWithString: detail)
-            d.font = .systemFont(ofSize: 11); d.textColor = .secondaryLabelColor; d.lineBreakMode = .byTruncatingTail
+            d.font = .preferredFont(forTextStyle: .subheadline); d.textColor = .secondaryLabelColor; d.lineBreakMode = .byTruncatingTail
             text.addArrangedSubview(d)
         }
         for v in text.arrangedSubviews { v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         var views: [NSView] = [icon, text]
-        if let dot { views.append(NSView()); views.append(StatusDot(color: dot, size: 8)) }
+        if indicator != .none {
+            let dot = StatusDot(indicator, size: 9)
+            dot.toolTip = indicator.label
+            // The line under the name says the state in words; the mark would only repeat it to VoiceOver.
+            dot.setAccessibilityElement(false)
+            views.append(NSView()); views.append(dot)
+        }
         let s = NSStackView(views: views); s.spacing = 8; s.alignment = .centerY
         s.translatesAutoresizingMaskIntoConstraints = false
         icon.translatesAutoresizingMaskIntoConstraints = false
