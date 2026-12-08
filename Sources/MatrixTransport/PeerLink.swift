@@ -7,10 +7,10 @@ import MatrixCrypto
 public func hostMicros() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
 
 public enum Transport {
-    /// Bound into the Noise handshake so both ends must speak the same protocol generation.
-    public static let prologue = Data("matrix/1".utf8)
+    /// Bound into the handshake so both ends must speak the same protocol generation (2: post-quantum).
+    public static let prologue = Data("matrix/2".utf8)
 
-    /// TCP + WebSocket parameters shared by listener and client. Encryption is done by Noise above this.
+    /// TCP + WebSocket parameters shared by listener and client. Encryption is done by the session handshake above this (see `Handshake`).
     public static func parameters(tls: NWProtocolTLS.Options? = nil, headers: [(String, String)] = []) -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
@@ -25,7 +25,7 @@ public enum Transport {
 }
 
 /// One authenticated, encrypted, multiplexed session over a WebSocket connection.
-/// Each WebSocket binary message is one Noise message: handshake messages first, then records.
+/// Each WebSocket binary message is one handshake message or one encrypted record, in that order.
 /// All methods and callbacks run on the queue passed to `init`.
 public final class PeerLink {
     public enum Role { case initiator, responder }
@@ -33,20 +33,20 @@ public final class PeerLink {
     private let conn: NWConnection
     private let queue: DispatchQueue
     private let role: Role
-    private var handshake: NoiseHandshake?
-    private var sendCipher: NoiseCipher?
-    private var recvCipher: NoiseCipher?
+    private var handshake: Handshake?
+    private var sendCipher: SessionCipher?
+    private var recvCipher: SessionCipher?
     private var reassembler: Reassembler
     private var closed = false
 
-    public private(set) var remoteStatic: Data?
+    public private(set) var remoteKeyID: Data?
     public private(set) var isReady = false
     /// Ciphertext bytes handed to the network stack but not yet written to the socket.
     public private(set) var pendingBytes = 0
     public private(set) var bytesSent = 0
 
     /// Initiator only: return false to reject the responder's static key (pinning).
-    public var verifyRemoteStatic: ((Data) -> Bool)?
+    public var verifyRemoteKey: ((Data) -> Bool)?
     public var onReady: (() -> Void)?
     /// Called once, when the first message of any kind arrives. A responder that dialed out to a
     /// relay uses this to learn that a client has been connected to it.
@@ -56,18 +56,19 @@ public final class PeerLink {
     public var onMessage: ((Channel, Data) -> Void)?
     public var onClose: ((String) -> Void)?
 
-    public init(connection: NWConnection, role: Role, staticKey: NoiseKeyPair, queue: DispatchQueue) {
+    public init(connection: NWConnection, role: Role, identity: DeviceIdentity, queue: DispatchQueue) {
         self.conn = connection; self.role = role; self.queue = queue
         // A responder is a server: it never needs to accept large messages or the server-to-client channels.
         reassembler = Reassembler(limits: role == .responder ? Reassembler.serverLimits : [:])
-        handshake = NoiseHandshake(initiator: role == .initiator, staticKey: staticKey, prologue: Transport.prologue)
+        handshake = Handshake(initiator: role == .initiator, identity: identity, prologue: Transport.prologue)
     }
 
     public var remoteEndpoint: String { "\(conn.endpoint)" }
 
-    /// Largest handshake message accepted. The three XX messages are 32, 96 and 64 bytes with the
-    /// empty payloads this protocol uses; the rest is room for a payload in a later version.
-    public static let maxHandshakeMessage = 4096
+    /// Largest handshake message accepted. The three messages are 1665, 8932 and 7267 bytes with
+    /// the empty payloads this protocol uses (ML-KEM-1024 keys and ciphertexts, ML-DSA-87 keys and
+    /// signatures); the rest is room for a payload in a later version.
+    public static let maxHandshakeMessage = 16384
 
     /// Change the per-channel sizes this side accepts (see `Reassembler.limits`). A server holds a
     /// peer to `Reassembler.unadmittedLimits` until it has been admitted.
@@ -95,7 +96,7 @@ public final class PeerLink {
         conn.stateUpdateHandler = nil
         conn.cancel()
         onClose?(reason)
-        onReady = nil; onMessage = nil; onClose = nil; verifyRemoteStatic = nil; onFirstMessage = nil; onNotice = nil
+        onReady = nil; onMessage = nil; onClose = nil; verifyRemoteKey = nil; onFirstMessage = nil; onNotice = nil
     }
 
     /// Send one message on a channel. Large messages are split into records.
@@ -131,8 +132,8 @@ public final class PeerLink {
     }
 
     private func finishHandshake() {
-        guard let hs = handshake, let rs = hs.remoteStatic, let ciphers = try? hs.split() else { close("handshake incomplete"); return }
-        remoteStatic = rs
+        guard let hs = handshake, let rs = hs.remoteKeyID, let ciphers = try? hs.split() else { close("handshake incomplete"); return }
+        remoteKeyID = rs
         sendCipher = ciphers.send; recvCipher = ciphers.receive
         handshake = nil
         isReady = true
@@ -171,7 +172,7 @@ public final class PeerLink {
             do { _ = try hs.readMessage(data) } catch { close("handshake failed: \(error)"); return }
             // Check the pinned key as soon as the server's static key is known, before sending anything
             // more: the third handshake message carries this side's own static key.
-            if role == .initiator, let rs = hs.remoteStatic, let verify = verifyRemoteStatic, !verify(rs) {
+            if role == .initiator, let rs = hs.remoteKeyID, let verify = verifyRemoteKey, !verify(rs) {
                 close("server key does not match the pinned key"); return
             }
             if hs.isComplete { finishHandshake() } else { sendHandshake() }

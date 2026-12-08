@@ -17,7 +17,7 @@ public enum Channel: UInt8, CaseIterable, Sendable {
 /// Plaintext layout: `channel u8 | flags u8 | payload`. A message is one or more consecutive
 /// records on the same channel; the last one has `fin` set.
 public enum Record {
-    /// Noise limits a transport message to 65535 bytes including the 16-byte AEAD tag.
+    /// The session cipher limits a transport message to 65535 bytes including the 16-byte AEAD tag.
     public static let maxPlaintext = 65535 - 16
     public static let headerSize = 2
     public static let maxPayload = maxPlaintext - headerSize

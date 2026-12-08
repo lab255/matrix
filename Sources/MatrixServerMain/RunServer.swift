@@ -138,7 +138,7 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         print("targets: \(config.targets.map { "\($0.id) (\($0.source.kind))" }.joined(separator: ", "))")
         print("paired clients: \(store.allClients.count)")
         // A fresh pairing link on every start; it works once and expires after ten minutes.
-        let pk = store.identity.publicKey.hex
+        let pk = store.identity.keyID.hex
         // Pairing links work once and expire after ten minutes. `kill -USR1 <pid>` prints a fresh pair.
         // --tenant name: the links printed pair clients into that tenant, which then see only its targets.
         let pairTenant = opt("tenant") ?? ServerConfig.defaultTenant

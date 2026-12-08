@@ -10,13 +10,13 @@ final class TestListener {
     let listener: NWListener
     let queue = DispatchQueue(label: "test.server")
     var links = [PeerLink]()
-    let key = NoiseKeyPair.generate()
+    let key = DeviceIdentity.generate()
     var onLink: ((PeerLink) -> Void)?
 
     init() throws {
         listener = try NWListener(using: Transport.parameters(), on: .any)
         listener.newConnectionHandler = { [unowned self] c in
-            let link = PeerLink(connection: c, role: .responder, staticKey: self.key, queue: self.queue)
+            let link = PeerLink(connection: c, role: .responder, identity: self.key, queue: self.queue)
             self.links.append(link); self.onLink?(link); link.start()
         }
     }
@@ -33,9 +33,9 @@ final class TestListener {
     }
 }
 
-func connect(port: UInt16, key: NoiseKeyPair, queue: DispatchQueue) -> PeerLink {
+func connect(port: UInt16, key: DeviceIdentity, queue: DispatchQueue) -> PeerLink {
     let c = NWConnection(to: .url(URL(string: "ws://127.0.0.1:\(port)/")!), using: Transport.parameters())
-    return PeerLink(connection: c, role: .initiator, staticKey: key, queue: queue)
+    return PeerLink(connection: c, role: .initiator, identity: key, queue: queue)
 }
 
 @Suite struct PeerLinkTests {
@@ -47,7 +47,7 @@ func connect(port: UInt16, key: NoiseKeyPair, queue: DispatchQueue) -> PeerLink 
         }
         let port = try await server.start()
         let q = DispatchQueue(label: "test.client")
-        let clientKey = NoiseKeyPair.generate()
+        let clientKey = DeviceIdentity.generate()
         let client = connect(port: port, key: clientKey, queue: q)
         let got: [Data] = try await withCheckedThrowingContinuation { cont in
             var out = [Data]()
@@ -58,9 +58,9 @@ func connect(port: UInt16, key: NoiseKeyPair, queue: DispatchQueue) -> PeerLink 
         }
         #expect(got[0] == Data("{}".utf8))
         #expect(got[1] == big)
-        let (cRemote, sRemote) = (q.sync { client.remoteStatic }, server.queue.sync { server.links.first?.remoteStatic })
-        #expect(cRemote == server.key.publicKey)
-        #expect(sRemote == clientKey.publicKey)
+        let (cRemote, sRemote) = (q.sync { client.remoteKeyID }, server.queue.sync { server.links.first?.remoteKeyID })
+        #expect(cRemote == server.key.keyID)
+        #expect(sRemote == clientKey.keyID)
         q.sync { client.close() }
     }
 
@@ -70,7 +70,7 @@ func connect(port: UInt16, key: NoiseKeyPair, queue: DispatchQueue) -> PeerLink 
         let q = DispatchQueue(label: "test.client")
         let client = connect(port: port, key: .generate(), queue: q)
         let reason: String = await withCheckedContinuation { cont in
-            client.verifyRemoteStatic = { _ in false }
+            client.verifyRemoteKey = { _ in false }
             client.onReady = { cont.resume(returning: "ready") }
             client.onClose = { cont.resume(returning: $0) }
             q.async { client.start() }

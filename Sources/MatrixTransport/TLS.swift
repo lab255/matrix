@@ -4,7 +4,7 @@ import Security
 
 /// TLS is optional and exists for browsers, which only expose WebCrypto and WebCodecs on secure
 /// pages. It adds no security the protocol relies on: authentication and confidentiality come
-/// from the Noise session inside it.
+/// from the encrypted session inside it.
 public enum TransportTLS {
     public enum TLSError: Error, CustomStringConvertible {
         case unreadable(String), importFailed(OSStatus), noIdentity
@@ -38,7 +38,7 @@ public enum TransportTLS {
         return tls
     }
 
-    /// Client options that accept any certificate. The server is authenticated by its pinned Noise key instead.
+    /// Client options that accept any certificate. The server is authenticated by its pinned server key instead.
     public static func clientOptionsTrustingNoise() -> NWProtocolTLS.Options {
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, _, complete in complete(true) }, DispatchQueue.global())

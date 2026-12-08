@@ -270,7 +270,7 @@ public final class MatrixServer {
         if advertise && config.port != 0 {
             // Enough for a viewer to connect and pin the key; the key is checked again by the pairing code.
             var txt = NWTXTRecord()
-            txt["pk"] = store.identity.publicKey.hex
+            txt["pk"] = store.identity.keyID.hex
             txt["tls"] = config.tls != nil ? "1" : "0"
             txt["port"] = String(config.port)
             if let host = advertisedHost { txt["host"] = host }
@@ -302,7 +302,7 @@ public final class MatrixServer {
             do { httpPort = try server.start(port: wanted); web = server }
             catch { log("web server not started: \(error)") }
         }
-        log("listening on port \(port), key \(store.identity.publicKey.hex)")
+        log("listening on port \(port), key \(store.identity.keyID.hex)")
         return port
     }
 
@@ -361,7 +361,7 @@ public final class MatrixServer {
         store.reload()
         queue.sync {
             for s in Array(sessions.values) {
-                guard let key = s.link.remoteStatic, s.client != nil, let hello = s.hello else { continue }
+                guard let key = s.link.remoteKeyID, s.client != nil, let hello = s.hello else { continue }
                 guard let fresh = authenticate(key, hello) else {
                     log("\(s.clientId): no longer paired, disconnecting")
                     s.link.close("unpaired"); continue
@@ -400,7 +400,7 @@ public final class MatrixServer {
     // MARK: relay
 
     /// Rooms on a relay are named after the server's public key, so a client that knows the key can find the server.
-    public var relayRoom: String { RelayRoom.name(serverKey: store.identity.publicKey) }
+    public var relayRoom: String { RelayRoom.name(serverKey: store.identity.keyID) }
     private var relaySecretWithheld = false
     private var relayIdle = [PeerLink]()
     private var relayBackoff = 1.0
@@ -424,7 +424,7 @@ public final class MatrixServer {
             let headers = secretIsSafe ? relay.secret.map { [("Authorization", "Bearer \($0)")] } ?? [] : []
             let tls = url.scheme == "wss" ? NWProtocolTLS.Options() : nil        // a relay is a public server: verify its certificate
             let connection = NWConnection(to: .url(url), using: Transport.parameters(tls: tls, headers: headers))
-            let link = PeerLink(connection: connection, role: .responder, staticKey: store.identity, queue: queue)
+            let link = PeerLink(connection: connection, role: .responder, identity: store.identity, queue: queue)
             relayIdle.append(link)
             let parkedAt = hostMicros()
             // The relay says "paired" when it joins a client to this connection (and the client's first
@@ -454,7 +454,7 @@ public final class MatrixServer {
     }
 
     private func accept(_ connection: NWConnection) {
-        let link = PeerLink(connection: connection, role: .responder, staticKey: store.identity, queue: queue)
+        let link = PeerLink(connection: connection, role: .responder, identity: store.identity, queue: queue)
         adopt(link)
         link.start()
     }
@@ -546,7 +546,7 @@ public final class MatrixServer {
     }
 
     private func hello(_ session: Session, _ msg: ControlMessage) {
-        guard case .hello(let h) = msg, let key = session.link.remoteStatic else { fail(session, "expected_hello", "first message must be hello", close: true); return }
+        guard case .hello(let h) = msg, let key = session.link.remoteKeyID else { fail(session, "expected_hello", "first message must be hello", close: true); return }
         guard h.v == MatrixVersion.proto else { fail(session, "version", "server speaks protocol \(MatrixVersion.proto)", close: true); return }
         let name = MatrixServer.displayName(h.name), kind = MatrixServer.displayName(h.kind, limit: 16)
         session.hello = h

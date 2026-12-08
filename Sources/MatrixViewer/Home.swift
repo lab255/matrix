@@ -140,7 +140,7 @@ final class HomeView: NSView {
 
     private static func server(_ r: NWBrowser.Result) -> FoundServer? {
         guard case .service(let name, _, _, _) = r.endpoint, case .bonjour(let txt) = r.metadata,
-              let pk = txt["pk"].flatMap({ Data(hex: $0) }), pk.count == 32,
+              let pk = txt["pk"].flatMap({ Data(hex: $0) }), pk.count == DeviceIdentity.keyIDLength,
               let port = txt["port"].flatMap({ UInt16($0) }), let host = txt["host"] else { return nil }
         return FoundServer(name: name, host: host, port: port, serverKey: pk, tls: txt["tls"] == "1")
     }
@@ -149,7 +149,8 @@ final class HomeView: NSView {
 
     private func detail(_ s: SavedServer) -> String {
         var parts = [String]()
-        if isOpen(s) { parts.append("Open") } else if isOnline(s) { parts.append("Online") }
+        if s.needsRepairing { parts.append("Pair again: security update") }
+        else if isOpen(s) { parts.append("Open") } else if isOnline(s) { parts.append("Online") }
         if let d = s.lastUsed { parts.append("used \(Self.ago.localizedString(for: d, relativeTo: Date()))") }
         parts.append(s.hosts.joined(separator: ", "))
         return parts.joined(separator: " · ")

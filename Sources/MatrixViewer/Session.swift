@@ -248,7 +248,13 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         workspace?.sessionChanged(self)
         if !wasIn && workspace == nil {
             // Never got in (unreachable, or dropped while pairing): say so in the list rather than retrying unseen.
-            app.sessionFailed(self, "Cannot reach \(place) (\(reason)). Check that Matrix is running there, or try its address.")
+            // A handshake that breaks off part-way is almost always the other end speaking another
+            // protocol generation (one of the two Macs has not had the post-quantum update).
+            if reason.contains("handshake failed") && (reason.contains("truncated") || reason.contains("decryptFailed") || reason.contains("badKey")) {
+                app.sessionFailed(self, "\(displayName) runs a different version of Matrix. Install the same version on both Macs, then pair again.")
+            } else {
+                app.sessionFailed(self, "Cannot reach \(place) (\(reason)). Check that Matrix is running there, or try its address.")
+            }
             return
         }
         // It was working: keep trying, and say so over the picture.

@@ -1,10 +1,17 @@
-// Matrix protocol client for browsers and Node (22+). No dependencies: WebSocket and WebCrypto only.
-// Implements docs/protocol.md: Noise_XX_25519_AESGCM_SHA256, records, control/input/video messages.
+// Matrix protocol client for browsers and Node (22+). WebSocket and WebCrypto, plus a vendored
+// copy of @noble/post-quantum for ML-KEM-1024 and ML-DSA-87, which WebCrypto does not have yet.
+// Implements docs/protocol.md: the generation-2 (post-quantum) handshake, records, control/input/video messages.
+import { ml_kem1024, ml_dsa87 } from './vendor/noble-post-quantum.js';
 
 const subtle = globalThis.crypto.subtle;
 const te = new TextEncoder(), td = new TextDecoder();
-const PROLOGUE = te.encode('matrix/1');
-const PROTOCOL_NAME = te.encode('Noise_XX_25519_AESGCM_SHA256');
+const PROLOGUE = te.encode('matrix/2');
+const PROTOCOL_NAME = te.encode('Matrix2_XX_MLKEM1024+P384_MLDSA87_AESGCM_SHA384');
+const HASH_LEN = 48;
+const KEM_PUBLIC = 1568, KEM_CIPHERTEXT = 1568, EC_PUBLIC = 97, ID_LEN = 2592, SIG_LEN = 4627, TAG = 16;
+const RESPONDER_CONTEXT = te.encode('matrix handshake: responder');
+const INITIATOR_CONTEXT = te.encode('matrix handshake: initiator');
+export const KEY_ID_LENGTH = 48;
 export const MAX_PAYLOAD = 65535 - 16 - 2;
 export const Channel = { control: 0, input: 1, video: 2, clipboard: 3, audio: 4 };
 
@@ -17,11 +24,11 @@ const concat = (...parts) => {
 };
 const equal = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 
-// ---- Noise ----
+// ---- handshake ----
 
-async function sha256(data) { return new Uint8Array(await subtle.digest('SHA-256', data)); }
+export async function sha384(data) { return new Uint8Array(await subtle.digest('SHA-384', data)); }
 async function hmac(key, data) {
-  const k = await subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const k = await subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-384' }, false, ['sign']);
   return new Uint8Array(await subtle.sign('HMAC', k, data));
 }
 async function hkdf2(ck, ikm) {
@@ -31,8 +38,9 @@ async function hkdf2(ck, ikm) {
   return [o1, o2];
 }
 
+/** One direction of a session: AES-256-GCM with a counter nonce. */
 class Cipher {
-  constructor(keyBytes) { this.keyBytes = keyBytes; this.n = 0; this.key = null; }
+  constructor(keyBytes) { this.keyBytes = keyBytes.subarray(0, 32); this.n = 0; this.key = null; }
   nonce(n) {
     const iv = new Uint8Array(12);
     new DataView(iv.buffer).setBigUint64(4, BigInt(n), false);
@@ -53,41 +61,44 @@ class Cipher {
   }
 }
 
-/** A long-lived X25519 identity. `jwk` round-trips through JSON for storage. */
+/**
+ * A device's long-term identity: an ML-DSA-87 key, derived from a 32-byte seed. The seed is what
+ * is stored (`toJSON`); `keyID` (SHA-384 of the public key) is the name servers know it by.
+ */
 export class Identity {
-  constructor(privateKey, publicBytes, jwk) { this.privateKey = privateKey; this.publicKey = publicBytes; this.jwk = jwk; }
-  static async generate() {
-    const kp = await subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
-    return Identity.fromJwk(await subtle.exportKey('jwk', kp.privateKey));
+  constructor(seed, keys, keyID) { this.seed = seed; this.publicKey = keys.publicKey; this.secretKey = keys.secretKey; this.keyID = keyID; }
+  static async fromSeed(seed) {
+    if (seed.length !== 32) throw new Error('an identity seed is 32 bytes');
+    const keys = ml_dsa87.keygen(seed);
+    return new Identity(seed, keys, await sha384(keys.publicKey));
   }
-  static async fromJwk(jwk) {
-    const priv = await subtle.importKey('jwk', jwk, { name: 'X25519' }, true, ['deriveBits']);
-    const pub = Uint8Array.from(atob(jwk.x.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
-    return new Identity(priv, pub, jwk);
+  static generate() { return Identity.fromSeed(globalThis.crypto.getRandomValues(new Uint8Array(32))); }
+  /** Stored form. A generation-1 (X25519 JWK) identity is not accepted: generate a new one. */
+  toJSON() { return { v: 2, seed: hex(this.seed) }; }
+  static async fromJSON(o) {
+    if (o?.v !== 2 || typeof o.seed !== 'string') throw new Error('not a generation-2 identity');
+    return Identity.fromSeed(unhex(o.seed));
   }
-  /** Raw 32-byte private key, as the native tools store it. Used by tests. */
-  static async fromRaw(privateBytes, publicBytes) {
-    const b64 = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    return Identity.fromJwk({ kty: 'OKP', crv: 'X25519', d: b64(privateBytes), x: b64(publicBytes), key_ops: ['deriveBits'], ext: true });
-  }
-  async dh(remotePublic) {
-    const pub = await subtle.importKey('raw', remotePublic, { name: 'X25519' }, false, []);
-    return new Uint8Array(await subtle.deriveBits({ name: 'X25519', public: pub }, this.privateKey, 256));
-  }
+  sign(data, context) { return ml_dsa87.sign(data, this.secretKey, { context }); }
 }
 
-/** Initiator side of the XX handshake. */
-export class NoiseInitiator {
-  constructor(identity, { ephemeral = null, prologue = PROLOGUE } = {}) {
-    this.s = identity; this.fixedEphemeral = ephemeral; this.prologue = prologue;
-    this.cipher = null; this.remoteStatic = null;
+/**
+ * Initiator side of the handshake (see Sources/MatrixCrypto/Handshake.swift):
+ *   -> ekem, eec
+ *   <- kemct, eec, [kem + ecdh], {id}, {sig}
+ *   -> {id}, {sig}
+ */
+export class HandshakeInitiator {
+  constructor(identity, { prologue = PROLOGUE } = {}) {
+    this.s = identity; this.prologue = prologue;
+    this.cipher = null; this.remoteKeyID = null; this.remotePublicKey = null;
   }
   async init() {
-    this.h = concat(PROTOCOL_NAME, new Uint8Array(32 - PROTOCOL_NAME.length));
+    this.h = PROTOCOL_NAME.length <= HASH_LEN ? concat(PROTOCOL_NAME, new Uint8Array(HASH_LEN - PROTOCOL_NAME.length)) : await sha384(PROTOCOL_NAME);
     this.ck = this.h;
     await this.mixHash(this.prologue);
   }
-  async mixHash(data) { this.h = await sha256(concat(this.h, data)); }
+  async mixHash(data) { this.h = await sha384(concat(this.h, data)); }
   async mixKey(ikm) { const [ck, k] = await hkdf2(this.ck, ikm); this.ck = ck; this.cipher = new Cipher(k); }
   async encryptAndHash(p) {
     const c = this.cipher ? await this.cipher.encrypt(p, this.h) : p;
@@ -97,31 +108,44 @@ export class NoiseInitiator {
     const p = this.cipher ? await this.cipher.decrypt(c, this.h) : c;
     await this.mixHash(c); return p;
   }
-  /** -> e */
+  /** -> ekem, eec */
   async message1() {
     await this.init();
-    this.e = this.fixedEphemeral ?? await Identity.generate();
-    await this.mixHash(this.e.publicKey);
-    return concat(this.e.publicKey, await this.encryptAndHash(new Uint8Array()));
+    this.kem = ml_kem1024.keygen();
+    this.ec = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-384' }, false, ['deriveBits']);
+    const ecPub = new Uint8Array(await subtle.exportKey('raw', this.ec.publicKey));
+    await this.mixHash(this.kem.publicKey);
+    await this.mixHash(ecPub);
+    return concat(this.kem.publicKey, ecPub, await this.encryptAndHash(new Uint8Array()));
   }
-  /** <- e, ee, s, es */
+  /** <- kemct, eec, [kem + ecdh], {id}, {sig} */
   async read2(msg) {
-    if (msg.length < 32 + 48 + 16) throw new Error('handshake message 2 is too short');
-    const re = msg.subarray(0, 32); this.re = re;
-    await this.mixHash(re);
-    await this.mixKey(await this.e.dh(re));
-    this.remoteStatic = await this.decryptAndHash(msg.subarray(32, 80));
-    await this.mixKey(await this.e.dh(this.remoteStatic));
-    return this.decryptAndHash(msg.subarray(80));
+    const idEnd = KEM_CIPHERTEXT + EC_PUBLIC + ID_LEN + TAG, sigEnd = idEnd + SIG_LEN + TAG;
+    if (msg.length < sigEnd + TAG) throw new Error('handshake message 2 is too short (is the server an older Matrix?)');
+    const ct = msg.subarray(0, KEM_CIPHERTEXT), ep = msg.subarray(KEM_CIPHERTEXT, KEM_CIPHERTEXT + EC_PUBLIC);
+    await this.mixHash(ct);
+    await this.mixHash(ep);
+    const kemSecret = ml_kem1024.decapsulate(ct, this.kem.secretKey);
+    const re = await subtle.importKey('raw', ep, { name: 'ECDH', namedCurve: 'P-384' }, false, []);
+    const ecSecret = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: re }, this.ec.privateKey, 384));
+    await this.mixKey(concat(kemSecret, ecSecret));
+    this.kem = null; this.ec = null;
+    const id = await this.decryptAndHash(msg.subarray(KEM_CIPHERTEXT + EC_PUBLIC, idEnd));
+    const signed = this.h;
+    const sig = await this.decryptAndHash(msg.subarray(idEnd, sigEnd));
+    if (!ml_dsa87.verify(sig, signed, id, { context: RESPONDER_CONTEXT })) throw new Error('the server\'s handshake signature does not verify');
+    this.remotePublicKey = id;
+    this.remoteKeyID = await sha384(id);
+    return this.decryptAndHash(msg.subarray(sigEnd));
   }
-  /** -> s, se */
+  /** -> {id}, {sig} */
   async message3() {
-    const s = await this.encryptAndHash(this.s.publicKey);
-    await this.mixKey(await this.s.dh(this.re));
+    const id = await this.encryptAndHash(this.s.publicKey);
+    const sig = await this.encryptAndHash(this.s.sign(this.h, INITIATOR_CONTEXT));
     const payload = await this.encryptAndHash(new Uint8Array());
     const [k1, k2] = await hkdf2(this.ck, new Uint8Array());
     this.send = new Cipher(k1); this.recv = new Cipher(k2);
-    return concat(s, payload);
+    return concat(id, sig, payload);
   }
 }
 
@@ -193,21 +217,21 @@ export class MatrixSession {
       const ws = new this.WebSocketImpl(this.url);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
-      const noise = new NoiseInitiator(this.identity);
+      const hs = new HandshakeInitiator(this.identity);
       let step = 0;
-      ws.onopen = () => { this.inbox = this.inbox.then(async () => ws.send(await noise.message1())).catch((e) => this.fail(e)); };
+      ws.onopen = () => { this.inbox = this.inbox.then(async () => ws.send(await hs.message1())).catch((e) => this.fail(e)); };
       ws.onmessage = (event) => {
         const data = new Uint8Array(event.data);
         this.inbox = this.inbox.then(async () => {
           if (this.closed) return;
           if (step === 0) {
             step = 1;
-            await noise.read2(data);
-            // Pin the server key before revealing anything, including the pairing token.
-            if (this.serverKey && !equal(noise.remoteStatic, unhex(this.serverKey))) throw new Error('server key does not match the pinned key');
-            this.remoteStatic = noise.remoteStatic;
-            ws.send(await noise.message3());
-            this.sendCipher = noise.send; this.recvCipher = noise.recv;
+            await hs.read2(data);
+            // Pin the server key before revealing anything, including this device's identity and the pairing token.
+            if (this.serverKey && !equal(hs.remoteKeyID, unhex(this.serverKey))) throw new Error('server key does not match the pinned key');
+            this.remoteKeyID = hs.remoteKeyID;
+            ws.send(await hs.message3());
+            this.sendCipher = hs.send; this.recvCipher = hs.recv;
             this.sendControl({ t: 'hello', v: 1, name: this.name, kind: this.kind, ...(this.pairToken ? { pairToken: this.pairToken } : {}) });
             return;
           }

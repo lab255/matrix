@@ -41,6 +41,8 @@ struct SavedServer: Codable, Equatable {
     var favorite: Bool?
 
     var hosts: [String] { [host] + (otherHosts ?? []).filter { $0 != host } }
+    /// Saved under a generation-1 (X25519) key: it has to be paired again.
+    var needsRepairing: Bool { Data(hex: serverKey)?.count != DeviceIdentity.keyIDLength }
 }
 let stateDir = URL(fileURLWithPath: ((opt("state-dir") ?? "~/.matrix/viewer") as NSString).expandingTildeInPath)
 /// Servers this viewer has paired with, most recently used first. `server.json` is the older
@@ -69,7 +71,13 @@ func rememberServer(_ server: SavedServer) {
         if server.name == nil { server.name = old.name }
         if server.favorite == nil { server.favorite = old.favorite }
     }
-    var list = all.filter { $0.serverKey != server.serverKey }
+    // A Mac paired again after the post-quantum update replaces its old entry (matched by address).
+    let mine = Set(server.hosts.map { $0.lowercased() })
+    if !server.needsRepairing, let old = all.first(where: { $0.needsRepairing && $0.port == server.port && !mine.isDisjoint(with: $0.hosts.map { $0.lowercased() }) }) {
+        if server.name == nil { server.name = old.name }
+        if server.favorite == nil { server.favorite = old.favorite }
+    }
+    var list = all.filter { $0.serverKey != server.serverKey && !($0.needsRepairing && $0.port == server.port && !mine.isDisjoint(with: $0.hosts.map { $0.lowercased() })) }
     list.insert(server, at: 0)
     saveServers(list)
 }
@@ -98,12 +106,12 @@ func forgetServer(key: String) {
 }
 
 extension SavedServer {
-    func options(name: String, identity: NoiseKeyPair, host: String? = nil) -> MatrixClient.Options? {
+    func options(name: String, identity: DeviceIdentity, host: String? = nil) -> MatrixClient.Options? {
         options(name: name, identity: identity, route: route(host: host ?? self.host))
     }
 
-    func options(name: String, identity: NoiseKeyPair, route: Route) -> MatrixClient.Options? {
-        guard let key = Data(hex: serverKey), key.count == 32 else { return nil }
+    func options(name: String, identity: DeviceIdentity, route: Route) -> MatrixClient.Options? {
+        guard let key = Data(hex: serverKey), key.count == DeviceIdentity.keyIDLength else { return nil }
         var o = MatrixClient.Options(route: route, name: name, kind: "native", identity: identity, pinnedServerKey: key)
         if verifyCertificate == true { o.verifyCertificate = true }
         o.pairRequest = true            // if that Mac has since unpaired this one, it asks for a code instead of refusing
@@ -117,7 +125,7 @@ extension SavedServer {
     private func route(host: String) -> Route { Route(host: host, port: port, tls: tls ?? false, path: path ?? "/") }
 
     /// One attempt per route: the key is pinned in each, so whichever answers must be this Mac.
-    func allOptions(name: String, identity: NoiseKeyPair) -> [MatrixClient.Options] {
+    func allOptions(name: String, identity: DeviceIdentity) -> [MatrixClient.Options] {
         routes.compactMap { options(name: name, identity: identity, route: $0) }
     }
 }
@@ -399,7 +407,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let tray = TrayController()
     /// Started at login for the menu bar icon only (`--tray`); windows open when asked for.
     let trayMode = args.contains("--tray")
-    lazy var identity: NoiseKeyPair = {
+    lazy var identity: DeviceIdentity = {
         do { return try ClientIdentity.load(path: stateDir.appendingPathComponent("identity.key").path) }
         catch { fatal("Cannot create the viewer's identity key.", "\(error)") }
     }()
@@ -573,7 +581,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case .saved(let saved):
             // Paired before: no code. Where it is right now (Bonjour) first, then every address it was reached at.
             var attempts = saved.allOptions(name: clientName, identity: identity)
-            guard !attempts.isEmpty else { return }
+            guard !attempts.isEmpty else {
+                // Saved before the post-quantum update: its old key cannot be pinned any more. Reach it
+                // at its addresses and pair again with a code; the new pairing replaces this entry.
+                let tries = saved.hosts.map { h -> MatrixClient.Options in
+                    var o = MatrixClient.Options(host: h, port: saved.port, name: clientName, kind: "native", identity: identity, tls: saved.tls ?? false)
+                    o.pairRequest = true; return o
+                }
+                guard let first = tries.first else { return }
+                open(first, fallbacks: Array(tries.dropFirst()), name: saved.name ?? saved.host)
+                return
+            }
             if let live = home.found(key: saved.serverKey), var here = saved.options(name: clientName, identity: identity, host: live.host) {
                 here.port = live.port; here.tls = live.tls
                 attempts.removeAll { $0.host.lowercased() == live.host.lowercased() && $0.port == live.port }

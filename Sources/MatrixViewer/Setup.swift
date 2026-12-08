@@ -24,8 +24,8 @@ enum SharingService {
 
     /// The server's public key, from its identity file, to recognise its own advertisement.
     static var publicKey: Data? {
-        guard let raw = try? Data(contentsOf: stateDir.appendingPathComponent("server/identity.key")), raw.count == 32 else { return nil }
-        return try? NoiseKeyPair(privateKey: raw).publicKey
+        guard let raw = try? Data(contentsOf: stateDir.appendingPathComponent("server/identity.key")) else { return nil }
+        return DeviceIdentity(fileRepresentation: raw)?.keyID
     }
 
     /// The status the running server writes every second; nil when it is not running.

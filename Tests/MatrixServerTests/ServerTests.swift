@@ -107,9 +107,9 @@ struct Harness {
         port = try server.start()
     }
 
-    func client(_ name: String, identity: NoiseKeyPair = .generate(), token: String?, pin: Bool = true) -> (MatrixClient, Seen) {
+    func client(_ name: String, identity: DeviceIdentity = .generate(), token: String?, pin: Bool = true) -> (MatrixClient, Seen) {
         let c = MatrixClient(options: .init(host: "127.0.0.1", port: port, name: name, kind: "probe", identity: identity,
-                                            pinnedServerKey: pin ? server.store.identity.publicKey : nil, pairToken: token))
+                                            pinnedServerKey: pin ? server.store.identity.keyID : nil, pairToken: token))
         let seen = Seen()
         c.onControl = { seen.add($0) }; c.onVideo = { seen.add($0) }; c.onClose = { seen.close($0) }; c.onAudio = { seen.add($0) }
         c.connect()
@@ -135,7 +135,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(stranger.first(welcome) == nil)
 
         let token = h.server.createPairingToken()
-        let identity = NoiseKeyPair.generate()
+        let identity = DeviceIdentity.generate()
         let (c1, seen1) = h.client("laptop", identity: identity, token: token)
         #expect(await waitUntil { seen1.first(welcome) != nil })
         let w = try #require(seen1.first(welcome))
@@ -182,8 +182,8 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         let shown = Shown()
         h.server.approvePairing = { _, code, _ in shown.lock.lock(); shown.codes.append(code); shown.lock.unlock(); return {} }
         func lastCode() -> String? { shown.lock.lock(); defer { shown.lock.unlock() }; return shown.codes.last }
-        func request(_ identity: NoiseKeyPair = .generate()) -> (MatrixClient, Seen) {
-            var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: "x", kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.publicKey)
+        func request(_ identity: DeviceIdentity = .generate()) -> (MatrixClient, Seen) {
+            var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: "x", kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.keyID)
             o.pairRequest = true
             let c = MatrixClient(options: o), seen = Seen()
             c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
@@ -228,8 +228,8 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
             return { shown.lock.lock(); shown.closed += 1; shown.lock.unlock() }
         }
         func count() -> (shown: Int, closed: Int) { shown.lock.lock(); defer { shown.lock.unlock() }; return (shown.codes.count, shown.closed) }
-        func request(_ name: String, _ identity: NoiseKeyPair) -> (MatrixClient, Seen) {
-            var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: name, kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.publicKey)
+        func request(_ name: String, _ identity: DeviceIdentity) -> (MatrixClient, Seen) {
+            var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: name, kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.keyID)
             o.pairRequest = true
             let c = MatrixClient(options: o), seen = Seen()
             c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
@@ -253,7 +253,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(count().closed == 1 && h.server.store.allClients.isEmpty)
 
         // The right code pairs, and takes the code off the server's screen.
-        let identity = NoiseKeyPair.generate()
+        let identity = DeviceIdentity.generate()
         let (c2, s2) = request("second", identity)
         #expect(await waitUntil { s2.first(prompted) != nil })
         let code = try #require(shown.codes.last)
@@ -263,7 +263,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         c2.close()
 
         // A reconnect of the same viewer takes over the request on show instead of being turned away.
-        let other = NoiseKeyPair.generate()
+        let other = DeviceIdentity.generate()
         let (c3, s3) = request("third", other)
         #expect(await waitUntil { s3.first(prompted) != nil })
         let (c4, s4) = request("third", other)
@@ -331,7 +331,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         let shown = Shown()
         h.server.approvePairing = { name, _, _ in shown.lock.lock(); shown.names.append(name); shown.lock.unlock(); return {} }
         var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: "Mac”\n\nSoftware Update: type this code", kind: "probe", identity: .generate(),
-                                     pinnedServerKey: h.server.store.identity.publicKey)
+                                     pinnedServerKey: h.server.store.identity.keyID)
         o.pairRequest = true
         let c = MatrixClient(options: o); c.connect()
         #expect(await waitUntil { shown.lock.lock(); defer { shown.lock.unlock() }; return !shown.names.isEmpty })
@@ -341,7 +341,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
 
     @Test func aViewOnlyClientCannotTakeControl() async throws {
         let h = try Harness(); defer { h.tearDown() }
-        let identity = NoiseKeyPair.generate()
+        let identity = DeviceIdentity.generate()
         let (c, seen) = h.client("watcher", identity: identity, token: h.server.createPairingToken())
         #expect(await waitUntil { seen.first(welcome) != nil })
         c.send(.controlRequest(ControlRequest(tid: 1, force: false)))
@@ -377,8 +377,8 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
             }
         }
         let h = try Harness(); defer { h.tearDown() }
-        let known = NoiseKeyPair.generate()
-        h.server.configure { $0.authenticators.append(Vouches(key: known.publicKey)) }
+        let known = DeviceIdentity.generate()
+        h.server.configure { $0.authenticators.append(Vouches(key: known.keyID)) }
         let (c1, s1) = h.client("device", identity: known, token: nil)
         #expect(await waitUntil { s1.first(welcome) != nil })
         let (c2, s2) = h.client("stranger", token: nil)
@@ -393,7 +393,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
     }
 
     @Test func routesDescribeDirectAndRelayedConnections() async throws {
-        let id = NoiseKeyPair.generate(), pk = NoiseKeyPair.generate().publicKey
+        let id = DeviceIdentity.generate(), pk = DeviceIdentity.generate().keyID
         let direct = MatrixClient.Options(route: .direct(host: "mini.local", port: 7341, tls: true), name: "n", kind: "native", identity: id, pinnedServerKey: pk)
         #expect(direct.path == "/" && direct.tls && !direct.verifyCertificate && direct.route == .direct(host: "mini.local", port: 7341, tls: true))
         let room = RelayRoom.name(serverKey: pk)
@@ -414,7 +414,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
     @Test func clientRejectsServerWithWrongKey() async throws {
         let h = try Harness(); defer { h.tearDown() }
         let c = MatrixClient(options: .init(host: "127.0.0.1", port: h.port, name: "x", kind: "probe", identity: .generate(),
-                                            pinnedServerKey: NoiseKeyPair.generate().publicKey, pairToken: h.server.createPairingToken()))
+                                            pinnedServerKey: DeviceIdentity.generate().keyID, pairToken: h.server.createPairingToken()))
         let seen = Seen(); c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
         c.connect()
         #expect(await waitUntil { seen.closed != nil })

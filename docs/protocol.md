@@ -1,4 +1,4 @@
-# Matrix wire protocol, version 1
+# Matrix wire protocol, version 1 (session generation 2: post-quantum)
 
 This describes what travels between a Matrix server and its clients. The Swift implementation in
 `Sources/MatrixProtocol`, `Sources/MatrixCrypto` and `Sources/MatrixTransport` is the reference;
@@ -9,43 +9,95 @@ This describes what travels between a Matrix server and its clients. The Swift i
 | Layer | What it is |
 |---|---|
 | Transport | One WebSocket connection (`ws://` or `wss://`). Every message is binary. |
-| Session | Noise `XX` handshake, then encrypted records. Authenticates both ends and hides content from any relay. |
+| Session | A post-quantum handshake (ML-KEM-1024 + P-384, ML-DSA-87), then encrypted records. Authenticates both ends and hides content from any relay. |
 | Channels | Records carry a channel number; messages on different channels interleave. |
 | Messages | JSON on the control channel, compact binary on the input and video channels. |
 
 Nothing above the transport depends on WebSocket. Another transport only has to deliver an ordered,
 reliable sequence of binary messages of up to 65535 bytes.
 
-## Session: Noise
+## Session: post-quantum handshake
 
-- Pattern `Noise_XX_25519_AESGCM_SHA256` (Noise specification revision 34). The client is the initiator.
-- Prologue: the ASCII bytes `matrix/1`.
-- Each handshake message is one WebSocket message. Handshake payloads are empty, and a handshake
-  message of more than 4096 bytes ends the connection.
-- After the third handshake message, each WebSocket message is one Noise transport message:
-  AES-256-GCM, 12-byte nonce of four zero bytes followed by a 64-bit big-endian counter starting
-  at 0, empty associated data, 16-byte tag appended. Each direction has its own key and counter.
-- A message that fails to decrypt ends the session.
+Generation 2 of the session replaces generation 1 (`Noise_XX_25519_AESGCM_SHA256`) entirely, and
+the two do not interoperate: a peer of the other generation fails the handshake. It was made in
+response to the December 2026 advisories (NSA "Immediate Actions to Push Toward Post-Quantum",
+CSA PP-26-4956, and others), which no longer approve 256-bit elliptic curves such as X25519 and
+ask for CNSA 2.0 algorithms. Every primitive here is one CNSA 2.0 lists, and the key exchange is
+a hybrid, so the session stays secret as long as either ML-KEM-1024 or P-384 holds.
+
+| | |
+|---|---|
+| Protocol name | `Matrix2_XX_MLKEM1024+P384_MLDSA87_AESGCM_SHA384` (47 bytes, zero-padded to 48 as the initial hash) |
+| Prologue | the ASCII bytes `matrix/2` |
+| Key exchange | ephemeral ML-KEM-1024 (FIPS 203) and ephemeral P-384 ECDH |
+| Identity | ML-DSA-87 (FIPS 204) per device, signing the transcript |
+| Hash, KDF | SHA-384; Noise's HKDF over HMAC-SHA-384 |
+| Cipher | AES-256-GCM (the first 32 bytes of each 48-byte HKDF output are the key) |
+
+The state machine is Noise's (`h`, `ck`, MixHash, MixKey, EncryptAndHash, DecryptAndHash, Split;
+Noise specification revision 34, sections 5.1 and 5.2) with SHA-384 as the hash. The client is
+the initiator. The three messages:
+
+```
+-> ekem, eec
+<- kemct, eec, [kem + ecdh], {id}, {sig}
+-> {id}, {sig}
+```
+
+- `ekem`: the initiator's ephemeral ML-KEM-1024 encapsulation key, 1568 bytes. MixHash.
+- `eec`: a P-384 ephemeral public key, uncompressed (X9.63, 97 bytes). MixHash.
+- `kemct`: the responder's encapsulation to `ekem`, 1568 bytes. MixHash.
+- `[kem + ecdh]`: MixKey(ML-KEM shared secret ‖ P-384 shared secret), 32 + 48 bytes. The
+  responder does it after sending its `eec`; the initiator after reading it.
+- `{id}`: EncryptAndHash(the sender's ML-DSA-87 public key, 2592 bytes).
+- `{sig}`: EncryptAndHash(ML-DSA-87 signature, 4627 bytes) over the handshake hash `h` as it is
+  right after `{id}`, with the context string `matrix handshake: responder` (message 2) or
+  `matrix handshake: initiator` (message 3). The reader checks the signature against the `{id}` it
+  just decrypted, and ends the session if it does not verify.
+- Each message ends with EncryptAndHash(payload); payloads are empty. With empty payloads the
+  messages are 1665, 8932 and 7267 bytes. A handshake message of more than 16384 bytes ends the connection.
+
+Each signature covers the whole transcript up to the signer's identity: both ephemeral keys, the
+KEM ciphertext, and (in message 3) the responder's identity and signature. An attacker in the
+middle has a different transcript on each side and cannot carry a signature across; the AEAD tags
+under the derived key confirm that both ends hold the same shared secret.
+
+After the third message, Split gives one key per direction, and each WebSocket message is one
+transport message: AES-256-GCM, 12-byte nonce of four zero bytes followed by a 64-bit big-endian
+counter starting at 0, empty associated data, 16-byte tag appended. A message that fails to
+decrypt ends the session.
+
+Implementations: `Sources/MatrixCrypto/Handshake.swift` (CryptoKit, macOS 26 or later) and
+`web/matrix.js` (WebCrypto for P-384, AES-GCM and SHA-384; a vendored bundle of
+`@noble/post-quantum` 0.7.1 for ML-KEM-1024 and ML-DSA-87, rebuilt by `scripts/vendor-pq`, SHA-256
+`226197901ef67e461a49c93ebd413e5b256a2f7e334ad44e2fd31bf47933aa1f`). ML-KEM encapsulation and
+ML-DSA signing are randomised, so there are no fixed test vectors; `scripts/interop` runs the
+JavaScript client against the Swift server.
 
 ### Identity and pairing
 
-Each side has a long-lived X25519 static key. The server's public key and a one-time pairing
-token are given to a new client out of band, as a link:
+Each device has a long-lived ML-DSA-87 identity, stored as its 32-byte seed. It is known by its
+**key ID**, the SHA-384 hash of its public key (48 bytes, 96 hex digits): that is what links,
+Bonjour advertisements (`pk` in the TXT record), the server's paired list and the viewer's saved
+Macs hold, and what a client pins. Identity files hold the 4 bytes `MXI2` followed by the seed; a
+generation-1 file (a 32-byte X25519 key) is replaced by a new identity, so every device pairs
+again after the update, and a server drops generation-1 entries from its paired list. The
+server's key ID and a one-time pairing token are given to a new client out of band, as a link:
 
 ```
-matrix://HOST:PORT?pk=<server public key, 64 hex digits>&token=<32 hex digits>
+matrix://HOST:PORT?pk=<server key ID, 96 hex digits>&token=<32 hex digits>
 ```
 
 - `&tls=1` is added when the server's WebSocket listener uses TLS (`wss://`). The certificate
   does not need to be trusted; the server is authenticated by `pk`.
 - The browser form of the link is `http(s)://HOST:PORT/#pk=…&token=…&ws=<WebSocket port>`. The
   fragment never leaves the browser, and the page removes it from the address bar once read.
-- The client must check that the static key the server presents in the handshake equals `pk`,
+- The client must check that the key ID of the identity the server presents in the handshake equals `pk`,
   and end the session before sending anything if it does not. This is what stops an attacker in
   the middle from learning the token.
-- The client sends the token in `hello`. The server then records the client's static key as
-  paired, under the tenant the token was issued for. Tokens work once and expire after ten minutes.
-- On later connections the client presents the same static key and needs no token.
+- The client sends the token in `hello`. The server then records the client's key ID as
+  paired (its key ID), under the tenant the token was issued for. Tokens work once and expire after ten minutes.
+- On later connections the client presents the same identity and needs no token.
 - An unpaired client without a valid token gets `error` with code `unauthorized` and is disconnected.
 - Through a relay the client must already hold `pk`: a relay could answer as any server, so a
   server's key is never learnt (trusted on first use) over one.
@@ -86,7 +138,7 @@ the life of the connection.
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`), `pairToken`?, `pairRequest`? | Must be the first message. An unpaired client without a token may set `pairRequest: true`: the server then shows a 6-digit code on its screen and answers `pair.prompt`; nothing else is accepted (or answered) until `pair.code`. The code is random (system CSPRNG), new for each request and known only to the server, so typing it in proves the person can see the server's screen. It does not authenticate the server to the client: a first pairing trusts the server key it reaches (pinned from then on, as with a link without `pk`). Binding the code to the keys would need a PAKE. One attempt per code; a wrong one is `error` `bad_code`, a cancelled or expired one `unauthorized`. A second request from the same client takes over the one on show; one from another client meanwhile is `busy`. Every request that ends without a pairing (wrong code, cancelled, expired, or the client leaving) makes the next new request, from any client, wait: 2 s, 10 s, 1 min, 5 min, 15 min, then 1 h each time; until then requests get `error` `rate_limited`. A pairing resets it, as does a day without failures. The limit is server-wide because keys and addresses cost an attacker nothing; at one guess an hour, the chance of guessing a code is about 1% a year. |
+| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`), `pairToken`?, `pairRequest`? | Must be the first message. An unpaired client without a token may set `pairRequest: true`: the server then shows a 6-digit code on its screen and answers `pair.prompt`; nothing else is accepted (or answered) until `pair.code`. The code is random (system CSPRNG), new for each request and known only to the server, so typing it in proves the person can see the server's screen. It does not authenticate the server to the client: a first pairing trusts the server key it reaches (pinned from then on, as with a link without `pk`). Binding the code to the keys is the next step: a commit-then-code exchange over the post-quantum handshake (classical PAKEs such as CPace rest on elliptic curves). One attempt per code; a wrong one is `error` `bad_code`, a cancelled or expired one `unauthorized`. A second request from the same client takes over the one on show; one from another client meanwhile is `busy`. Every request that ends without a pairing (wrong code, cancelled, expired, or the client leaving) makes the next new request, from any client, wait: 2 s, 10 s, 1 min, 5 min, 15 min, then 1 h each time; until then requests get `error` `rate_limited`. A pairing resets it, as does a day without failures. The limit is server-wide because keys and addresses cost an attacker nothing; at one guess an hour, the chance of guessing a code is about 1% a year. |
 | `pair.code` | `code` | Client to server, only while a pairing request waits. |
 | `pair.prompt` | `server` | Server to client: type in the code shown on `server`'s screen. |
 | `subscribe` | `tid`, `codecs` (most preferred first) | Start video for a target. Replaces any earlier subscription to it. |
@@ -220,7 +272,7 @@ control: `control.request`, `paste`, `clipboard.set` and `power` are answered wi
 Neither is implemented. This is where they are meant to go, and the code has a seam for each.
 
 **Relays as an ordinary way to reach a Mac.** A relay stays what it is now: an untrusted pipe
-that joins two WebSockets and sees Noise ciphertext only. Nothing in the session changes. What
+that joins two WebSockets and sees ciphertext only. Nothing in the session changes. What
 changes is the viewer, which today saves one kind of address per Mac. `Route` (`MatrixClient`) is
 either `direct(host, port, tls)` or `relay(host, port, tls, room)`, and a saved Mac yields a list of
 routes tried in order with the same pinned key, so whichever answers is that Mac or fails the
@@ -233,14 +285,14 @@ the server key (`RelayRoom`), so it is not a secret and gives no access; the hos
 only limits who may park in a room, and is only sent under TLS.
 
 **Identity from an account (account.able.online).** Today a client is admitted because its
-static key is in the server's paired list, and gets onto that list with a pairing link or a code.
+key ID is in the server's paired list, and gets onto that list with a pairing link or a code.
 The server asks a list of `ClientAuthenticator`s who a client is, given the key it proved in the
 handshake and its `hello`; the paired list (`PairedKeys`) is the only one. The account service
 adds a second: after signing in, each device gets a short-lived certificate from the service,
-a signature over (account id, device static key, expiry, access), and a server signed in to the same
+a signature over (account id, device key ID, expiry, access), and a server signed in to the same
 account knows the account's signing key. The client puts the certificate in `hello` (a new
 optional field, ignored by older servers, which fall back to pairing); the authenticator checks
-the signature, the expiry and that the certified key is the one the Noise handshake proved, and
+the signature, the expiry and that the certified key is the one the handshake proved, and
 returns a client record without anything being written to the paired list. Devices of one
 account then trust each other without a code, and the certificate's access level maps onto the
 same `view`/`control` decision in `Authorizer`. Authenticators are asked again whenever trust is
@@ -248,6 +300,6 @@ reloaded, which is how an expired or revoked certificate ends a running session.
 direction, the viewer trusting a Mac it has never seen, works the same way with a certificate for
 the server's key in `welcome`, checked against the key pinned from the handshake before the Mac
 is saved. That also closes today's gap in a first pairing by code, which authenticates the
-person at the screen but not the server (a PAKE such as CPace over the code would close it for
+person at the screen but not the server (the planned commit-then-code pairing closes it for
 pairing without an account). The account service never sees session keys or traffic, and a
 server keeps working with its paired list when the service cannot be reached.

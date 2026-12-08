@@ -39,11 +39,13 @@ import MatrixHID
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("matrix-store-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let first = try ServerStore(directory: dir)
-        let key = Data((0..<32).map { UInt8($0) })
+        let key = Data((0..<48).map { UInt8($0) })
         try first.pair(key: key, name: "laptop", tenant: "lab")
+        try first.pair(key: Data(count: 32), name: "old", tenant: "lab")      // paired under generation 1 (X25519)
         let second = try ServerStore(directory: dir)
-        #expect(second.identity.publicKey == first.identity.publicKey)
+        #expect(second.identity.keyID == first.identity.keyID)
         #expect(second.client(forKey: key)?.name == "laptop" && second.client(forKey: key)?.tenant == "lab")
+        #expect(second.client(forKey: Data(count: 32)) == nil && second.allClients.count == 1)   // pre-post-quantum pairings are dropped
         let mode = try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("identity.key").path)[.posixPermissions] as? Int
         #expect(mode == 0o600)                                  // the identity key is private to the user
         // So is the list of who may control this machine, and the directory, even one that was left open.

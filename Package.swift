@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Matrix",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("26.0")],
     targets: [
         .target(name: "MatrixProtocol"),
         .target(name: "MatrixCrypto", dependencies: ["MatrixProtocol"]),
@@ -22,6 +22,6 @@ let package = Package(
         .testTarget(name: "MatrixServerTests", dependencies: ["MatrixServerCore", "MatrixClient", "MatrixMedia", "MatrixHID"]),
         .testTarget(name: "MatrixHIDTests", dependencies: ["MatrixHID", "MatrixProtocol"]),
         .testTarget(name: "MatrixProtocolTests", dependencies: ["MatrixProtocol"]),
-        .testTarget(name: "MatrixCryptoTests", dependencies: ["MatrixCrypto", "MatrixProtocol"], resources: [.copy("Resources")]),
+        .testTarget(name: "MatrixCryptoTests", dependencies: ["MatrixCrypto", "MatrixProtocol"]),
     ]
 )

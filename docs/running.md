@@ -183,6 +183,14 @@ contain `shift`, `ctrl`, `alt`, `altgr` and `gui`.
 
 ## Viewer
 
+**Post-quantum update.** Since the December 2026 release, Matrix sessions use a post-quantum
+handshake (ML-KEM-1024 + P-384, ML-DSA-87 identities; see `docs/protocol.md`), and need macOS 26
+or later. It does not talk to older versions: update every Mac, then pair each viewer again (a
+link, or a code). Each Mac makes a new identity on first start, and drops the pairings made with
+the old one; Home marks Macs saved before the update with "Pair again: security update", and
+choosing one asks for a code and replaces the old entry.
+
+
 Open Matrix.app. Its window has a sidebar: **Home**, the Macs open now, and your favourites.
 Home lists **Favourites** (starred), **Recent** (every other Mac this one has paired with; they
 connect without a code, and are kept in `~/.matrix/viewer/servers.json`) and **On This Network**

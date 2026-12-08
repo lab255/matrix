@@ -1,0 +1,15 @@
+#!/bin/zsh
+# Rebuild web/vendor/noble-post-quantum.js: ML-KEM-1024 and ML-DSA-87 for the web client, which
+# WebCrypto does not provide yet. Versions are pinned; compare the output's hash with the one
+# recorded in docs/protocol.md before committing a change to it.
+set -e
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+cd "$work"
+echo '{"name":"vendor-pq","private":true,"type":"module"}' > package.json
+npm install --ignore-scripts --save-exact @noble/post-quantum@0.7.1 esbuild@0.28.2 >/dev/null
+printf '%s\n' "export { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';" "export { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';" > entry.js
+npx esbuild entry.js --bundle --format=esm --minify-syntax --legal-comments=inline --target=es2022 --outfile=bundle.js
+{ printf '%s\n' "// @noble/post-quantum 0.7.1 (with @noble/hashes, @noble/curves, @noble/ciphers 2.4.0), MIT licence," \
+    "// Paul Miller (paulmillr.com). Only ml_kem1024 and ml_dsa87, bundled by scripts/vendor-pq; do not edit."; cat bundle.js; } > "$root/web/vendor/noble-post-quantum.js"
+shasum -a 256 "$root/web/vendor/noble-post-quantum.js"

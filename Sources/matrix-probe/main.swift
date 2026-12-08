@@ -18,7 +18,7 @@ func opt(_ name: String) -> String? {
 }
 func die(_ s: String) -> Never { FileHandle.standardError.write(Data((s + "\n").utf8)); exit(2) }
 
-let identity: NoiseKeyPair
+let identity: DeviceIdentity
 do { identity = try ClientIdentity.load(path: opt("identity") ?? "~/.matrix/probe.key") } catch { die("identity: \(error)") }
 guard let link = opt("link"), let options = MatrixClient.Options(link: link, name: "probe", kind: "probe", identity: identity) else {
     die("usage: matrix-probe --link 'matrix://host:port?pk=<server key>&token=<pairing token>' [--seconds 5] [--codec hevc422,hevc,h264] [--paste text] [--json]")

@@ -35,10 +35,11 @@ async function supportedCodecs() {
 }
 
 async function loadIdentity() {
+  // A generation-1 (X25519) identity is replaced: servers refuse it, and this browser pairs again.
   const saved = localStorage.getItem('matrix.identity');
-  if (saved) return Identity.fromJwk(JSON.parse(saved));
+  if (saved) { try { return await Identity.fromJSON(JSON.parse(saved)); } catch { /* older or damaged: make a new one */ } }
   const id = await Identity.generate();
-  localStorage.setItem('matrix.identity', JSON.stringify(id.jwk));
+  localStorage.setItem('matrix.identity', JSON.stringify(id.toJSON()));
   return id;
 }
 

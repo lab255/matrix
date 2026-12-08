@@ -1,8 +1,7 @@
 // Interoperability test: this JavaScript client against a running Swift matrix-server.
 // Usage: node web/test/interop.mjs '<pairing link>'
 import assert from 'node:assert/strict';
-import { MatrixSession, Identity, NoiseInitiator, Input, parseLink, hex, unhex } from '../matrix.js';
-import { readFileSync } from 'node:fs';
+import { MatrixSession, Identity, Input, parseLink, hex, sha384, KEY_ID_LENGTH } from '../matrix.js';
 
 const link = process.argv[2];
 if (!link) { console.error('usage: node interop.mjs <pairing link>'); process.exit(2); }
@@ -16,33 +15,17 @@ const until = async (cond, what, ms = 8000) => {
   throw new Error(`timed out waiting for ${what}`);
 };
 
-await step('noise handshake matches the published test vector', async () => {
-  const v = JSON.parse(readFileSync(new URL('../../Tests/MatrixCryptoTests/Resources/noise_xx_vector.json', import.meta.url)));
-  // X25519 public keys for the vector's private keys come from the vector's own ciphertexts (message 1 is e.pub).
-  const ePub = unhex(v.messages[0].ciphertext).subarray(0, 32);
-  const e = await Identity.fromRaw(unhex(v.init_ephemeral), ePub);
-  // The initiator static public key is not in the vector; derive it by importing a PKCS8 key.
-  const pkcs8 = new Uint8Array([...unhex('302e020100300506032b656e04220420'), ...unhex(v.init_static)]);
-  const sPriv = await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'X25519' }, true, ['deriveBits']);
-  const s = await Identity.fromJwk(await crypto.subtle.exportKey('jwk', sPriv));
-  const n = new NoiseInitiator(s, { ephemeral: e, prologue: unhex(v.init_prologue) });
-  const m1 = await n.message1();
-  assert.equal(hex(m1), hex(unhex(v.messages[0].ciphertext).subarray(0, 32)));   // the vector adds a payload after e
-  // Rebuild message 1 with the vector's payload to keep the transcript identical.
-  const n2 = new NoiseInitiator(s, { ephemeral: e, prologue: unhex(v.init_prologue) });
-  await n2.init(); n2.e = e; await n2.mixHash(e.publicKey);
-  const p1 = await n2.encryptAndHash(unhex(v.messages[0].payload));
-  assert.equal(hex(new Uint8Array([...e.publicKey, ...p1])), v.messages[0].ciphertext);
-  const payload2 = await n2.read2(unhex(v.messages[1].ciphertext));
-  assert.equal(hex(payload2), v.messages[1].payload);
-  const sEnc = await n2.encryptAndHash(s.publicKey);
-  await n2.mixKey(await s.dh(n2.re));
-  const p3 = await n2.encryptAndHash(unhex(v.messages[2].payload));
-  assert.equal(hex(new Uint8Array([...sEnc, ...p3])), v.messages[2].ciphertext);
+await step('identities round-trip through storage and are named by SHA-384 of the ML-DSA-87 key', async () => {
+  const id = await Identity.generate();
+  const back = await Identity.fromJSON(JSON.parse(JSON.stringify(id.toJSON())));
+  assert.equal(hex(back.keyID), hex(id.keyID));
+  assert.equal(id.keyID.length, KEY_ID_LENGTH);
+  assert.equal(hex(id.keyID), hex(await sha384(id.publicKey)));
+  await assert.rejects(Identity.fromJSON({ kty: 'OKP', crv: 'X25519' }), /generation-2/);   // a generation-1 identity
 });
 
 await step('a wrong pinned server key is rejected before hello', async () => {
-  const s = new MatrixSession({ url, identity: await Identity.generate(), serverKey: '00'.repeat(32), pairToken: token });
+  const s = new MatrixSession({ url, identity: await Identity.generate(), serverKey: '00'.repeat(KEY_ID_LENGTH), pairToken: token });
   await assert.rejects(s.connect(), /pinned/);
 });
 
@@ -61,7 +44,7 @@ await step('pairs with the one-time token and receives welcome', async () => {
   welcome = await session.connect();
   assert.equal(welcome.v, 1);
   assert.ok(welcome.targets.length >= 1);
-  assert.equal(hex(session.remoteStatic), serverKey);
+  assert.equal(hex(session.remoteKeyID), serverKey);
 });
 const tid = welcome.targets[0].tid;
 

@@ -164,7 +164,7 @@ public struct PairedKeys: ClientAuthenticator {
 /// Persistent server state: the identity key and the list of paired clients.
 public final class ServerStore {
     public let directory: URL
-    public let identity: NoiseKeyPair
+    public let identity: DeviceIdentity
     private var clients = [String: ClientRecord]()
     private let lock = NSLock()
 
@@ -174,12 +174,14 @@ public final class ServerStore {
         // neither is anyone else's to read, and the list must not be anyone else's to write.
         try PrivateFile.prepare(directory: directory)
         let keyURL = directory.appendingPathComponent("identity.key")
-        if let raw = try? Data(contentsOf: keyURL), raw.count == 32 {
-            identity = try NoiseKeyPair(privateKey: raw)
+        if let raw = try? Data(contentsOf: keyURL), let id = DeviceIdentity(fileRepresentation: raw) {
+            identity = id
             PrivateFile.tighten(keyURL)
         } else {
-            identity = NoiseKeyPair.generate()
-            try PrivateFile.write(identity.privateKey, to: keyURL)
+            // None yet, or a generation-1 (X25519) key: a new post-quantum identity. Every client
+            // pairs again, since its pinned key no longer matches.
+            identity = DeviceIdentity.generate()
+            try PrivateFile.write(identity.fileRepresentation, to: keyURL)
         }
         PrivateFile.tighten(clientsURL)
         reload()
@@ -190,7 +192,9 @@ public final class ServerStore {
         var fresh = [String: ClientRecord]()
         if let data = try? Data(contentsOf: clientsURL) {
             let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-            for c in (try? dec.decode([ClientRecord].self, from: data)) ?? [] { fresh[c.key] = c }
+            // Only post-quantum key IDs: a client paired under generation 1 (an X25519 key) can never
+            // connect again, so it is not listed as paired either.
+            for c in (try? dec.decode([ClientRecord].self, from: data)) ?? [] where c.key.count == DeviceIdentity.keyIDLength * 2 { fresh[c.key] = c }
         }
         lock.lock(); clients = fresh; lock.unlock()
     }
