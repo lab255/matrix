@@ -24,6 +24,9 @@ import MatrixHID
         #expect(full.tls != nil && full.relay?.url.hasPrefix("wss://") == true)
         #expect(full.targets.map(\.tenant) == ["default", "default", "lab"])
         #expect(full.targets[0].power && !full.targets[1].power)
+        #expect(full.targets[0].wakeMAC?.description == "00:11:22:33:44:55" && full.targets[1].wakeMAC == nil)
+        #expect(full.targets.map(\.record) == [false, true, false] && full.recording?.maxGB == 50 && full.recording?.enabled == true)
+        #expect(full.targets.map(\.sources.count) == [1, 1, 2] && full.targets[2].displayName(1) == "Right monitor")
     }
 
     @Test func defaultsApplyToAMinimalConfiguration() throws {

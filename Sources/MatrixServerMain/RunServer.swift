@@ -60,9 +60,9 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         do { config = try JSONDecoder().decode(ServerConfig.self, from: Data(contentsOf: URL(fileURLWithPath: path))) }
         catch { print("cannot read config \(path): \(error)"); exit(2) }
     } else if args.contains("--screen") {
-        // --screen [--display n]: share this Mac's own display, with its own keyboard and pointer.
+        // --screen [--display n]: share this Mac's own displays (all of them, or one), with its own keyboard and pointer.
         let name = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-        config = ServerConfig(name: name, targets: [TargetConfig(id: "screen", name: name, source: SourceConfig(kind: "screen", device: opt("display")), serial: "local")])
+        config = ServerConfig(name: name, targets: [TargetConfig(id: "screen", name: name, source: SourceConfig(kind: "screen", device: opt("display") ?? "all"), serial: "local")])
     } else {
         // --calm: a mostly static test picture, closer to a real desktop than the busy default.
         config = ServerConfig(targets: [TargetConfig(id: "test", name: "Test pattern", source: SourceConfig(kind: "test", calm: args.contains("--calm")), serial: "sim",
@@ -74,13 +74,17 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
     if let p12 = opt("tls-p12") { config.tls = TLSConfig(p12: p12, password: opt("tls-password") ?? "") }
     if let dir = opt("web-dir") { config.webDir = dir }
     if let relay = opt("relay") { config.relay = RelayConfig(url: relay, secret: opt("relay-secret")) }
+    // A "screen" source with device "all" stands for every display connected now.
+    if config.targets.contains(where: { $0.sources.contains { $0.kind == "screen" && $0.device == "all" } }) {
+        config = config.expandingScreens(ScreenSource.displays().map { ($0, ScreenSource.displayName($0)) })
+    }
     if config.webDir == nil {
         // Look for the browser client next to the app bundle or in the working directory.
         let candidates = [Bundle.main.resourceURL?.appendingPathComponent("web").path, FileManager.default.currentDirectoryPath + "/web"].compactMap { $0 }
         config.webDir = candidates.first { FileManager.default.fileExists(atPath: $0 + "/index.html") }
     }
 
-    if config.targets.contains(where: { $0.source.kind == "uvc" }) && AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+    if config.targets.contains(where: { $0.sources.contains { $0.kind == "uvc" } }) && AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
         // Ask without holding up startup: the server is usable for other targets meanwhile, and
         // capture-card targets start working as soon as access is granted.
         print("waiting for camera access (needed for capture cards); allow it when macOS asks")
@@ -96,7 +100,7 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         }
     }
 
-    if config.targets.contains(where: { $0.source.kind == "screen" }) {
+    if config.targets.contains(where: { $0.sources.contains { $0.kind == "screen" } }) {
         // Both prompts appear once; the server keeps running and picks the permissions up when they are granted.
         if !ScreenSource.access(request: true) {
             print("waiting for screen recording access; allow it in System Settings > Privacy & Security > Screen & System Audio Recording")
@@ -135,7 +139,9 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         // Viewers that found this server on the network ask to pair; a person at this Mac answers.
         if !args.contains("--no-pairing-prompt") { server.approvePairing = PairingPrompt.ask }
         let port = try server.start()
-        print("targets: \(config.targets.map { "\($0.id) (\($0.source.kind))" }.joined(separator: ", "))")
+        print("targets: \(config.targets.map { t in "\(t.id) (\(t.sources.map(\.kind).joined(separator: ", ")))" }.joined(separator: ", "))")
+        let recorded = config.targets.filter(\.record).map(\.id)
+        if !recorded.isEmpty { print("recording \(recorded.joined(separator: ", ")) to \(server.recordings.directory.path)") }
         print("paired clients: \(store.allClients.count)")
         // A fresh pairing link on every start; it works once and expires after ten minutes.
         let pk = store.identity.keyID.hex

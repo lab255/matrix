@@ -89,12 +89,13 @@ struct Harness {
     let port: UInt16
     let dir: URL
 
-    init(targets: [TargetConfig]? = nil) throws {
+    init(targets: [TargetConfig]? = nil, recording: RecordingConfig? = nil, hid: MatrixServer.HIDFactory? = nil) throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("matrix-test-\(UUID().uuidString)")
         let store = try ServerStore(directory: dir)
         let targets = targets ?? [TargetConfig(id: "t1", name: "Test", source: SourceConfig(kind: "test", width: 640, height: 360, fps: 60), serial: "sim",
                                                audio: AudioConfig(kind: "tone", frequency: 880), power: true)]
-        let config = ServerConfig(port: 0, bitrate: 3_000_000, typingInterval: 0.001, targets: targets)
+        var config = ServerConfig(port: 0, bitrate: 3_000_000, typingInterval: 0.001, targets: targets)
+        config.recording = recording
         server = MatrixServer(config: config, store: store,
                               sourceFactory: { [sources] t in
                                   let size = sources.nextSize ?? (t.source.width ?? 640, t.source.height ?? 360)
@@ -103,7 +104,7 @@ struct Harness {
                                   sources.sources[t.id] = s
                                   return s
                               },
-                              hidFactory: { t in t.serial == "sim" ? SimulatedBridge() : nil })
+                              hidFactory: hid ?? { t in t.serial == "sim" ? SimulatedBridge() : nil })
         port = try server.start()
     }
 

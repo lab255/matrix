@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import ScreenCaptureKit
+import AppKit
 import MatrixTransport
 
 /// The server Mac's own display, captured with ScreenCaptureKit. Lets a Mac share its own screen
@@ -29,6 +30,14 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
         CGGetActiveDisplayList(count, &ids, &count)
         let main = CGMainDisplayID()
         return ids.prefix(Int(count)).sorted { a, b in a == main && b != main }
+    }
+
+    /// What macOS calls a display ("Built-in Retina Display", "DELL U2723QE"), or "Display n" by its
+    /// position in `displays()` when it has no name to give. Call on the main thread.
+    public static func displayName(_ id: CGDirectDisplayID) -> String {
+        let number = NSDeviceDescriptionKey("NSScreenNumber")
+        if let screen = NSScreen.screens.first(where: { ($0.deviceDescription[number] as? NSNumber)?.uint32Value == id }) { return screen.localizedName }
+        return "Display \((displays().firstIndex(of: id) ?? 0) + 1)"
     }
 
     /// Resolve a display from configuration: nil or "main" is the main display, a number is either an

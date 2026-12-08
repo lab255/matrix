@@ -46,9 +46,10 @@ public enum Factories {
         guard let serial = t.serial else { return nil }
         if serial == "sim" { return SimulatedBridge() }
         if serial == "local" {
-            // This Mac's own keyboard and pointer, on the display the target's screen source shows.
-            let display = t.source.kind == "screen" ? (try? ScreenSource.resolveDisplay(t.source.device)) : nil
-            return LocalInputLink(displayID: display ?? CGMainDisplayID())
+            // This Mac's own keyboard and pointer, on whichever of the target's displays is being shown.
+            return LocalInputLink(displays: t.sources.map { s in
+                { (s.kind == "screen" ? try? ScreenSource.resolveDisplay(s.device) : nil) ?? CGMainDisplayID() }
+            })
         }
         do { return try SerialLink(path: serial) } catch { log("target \(t.id): \(error)"); return nil }
     }

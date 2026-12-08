@@ -3,6 +3,32 @@ import Foundation
 import MatrixProtocol
 @testable import MatrixHID
 
+@Suite struct LocalInputTests {
+    /// A pointer position is relative to the display being shown; macOS wants it in the coordinates
+    /// of the whole desktop, where the main display starts at the origin and the others lie around it.
+    @Test func pointerPositionsMapToTheDisplaysPlaceOnTheDesktop() {
+        let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        #expect(MacEventInjector.point(x: 0, y: 0, in: main) == CGPoint(x: 0, y: 0))
+        #expect(MacEventInjector.point(x: 32767, y: 32767, in: main) == CGPoint(x: 1511, y: 981))
+        // A second display to the left of and above the main one has negative coordinates.
+        let second = CGRect(x: -2560, y: -458, width: 2560, height: 1440)
+        #expect(MacEventInjector.point(x: 0, y: 0, in: second) == CGPoint(x: -2560, y: -458))
+        #expect(MacEventInjector.point(x: 32767, y: 32767, in: second) == CGPoint(x: -1, y: 981))
+        let middle = MacEventInjector.point(x: 16384, y: 16384, in: second)
+        #expect(abs(middle.x - -1280) < 1 && abs(middle.y - 262) < 1)
+        // Never past the far edge, whatever a client sends.
+        #expect(MacEventInjector.point(x: 65535, y: 65535, in: second) == CGPoint(x: -1, y: 981))
+    }
+
+    @Test func aLinkForSeveralDisplaysPointsAtTheOneSelected() {
+        var asked = [Int]()
+        let link = LocalInputLink(displays: [{ asked.append(0); return 11 }, { asked.append(1); return 22 }])
+        #expect(asked == [0])                                // the first display until told otherwise
+        link.selectDisplay(1); link.selectDisplay(7); link.selectDisplay(0)
+        #expect(asked == [0, 1, 0])                          // asked afresh each time; a display that does not exist is ignored
+    }
+}
+
 @Suite struct COBSTests {
     @Test func knownVectors() {
         // Examples from the COBS paper / Wikipedia.

@@ -39,6 +39,14 @@ final class EncoderSlot {
     /// How long a half-size stream waits on a clear path before trying the full size again; doubles each time that fails.
     /// 0 means the server's `fullSizeProbeAfter`.
     var probeAfter: UInt64 = 0
+    /// When this stream last produced a keyframe: a recording is given one at regular intervals.
+    var lastKeyframeAt: UInt64 = 0
+    /// The subscriber number that stands for the display's recorder. Session numbers start at 1,
+    /// so it is never a viewer's, and everything that looks a subscriber up as a session passes over it.
+    static let recorder = 0
+    var recorded: Bool { subscribers.contains(EncoderSlot.recorder) }
+    /// The recorder cannot write anything until this stream's next keyframe.
+    var recorderWaiting = false
     init(codec: VideoCodec, stream: UInt16, encoder: VideoEncoder, owner: Int? = nil, start: Int? = nil) {
         self.codec = codec; self.stream = stream; self.encoder = encoder; self.owner = owner
         lastKeyframeRequest = hostMicros()          // a new encoder opens with a keyframe of its own accord
@@ -46,8 +54,14 @@ final class EncoderSlot {
     }
 }
 
-final class TargetRuntime {
-    let tid: Int
+/// One display of a target: its video source, and an encoder per codec for as long as somebody
+/// watches it or it is being recorded.
+final class DisplayRuntime {
+    unowned let target: TargetRuntime
+    /// Position among the target's displays, and the identifier and name viewers know it by.
+    let index: Int
+    let id: String, name: String
+    /// The target's configuration with this display as its only source (see `TargetConfig.display`).
     let config: TargetConfig
     var source: FrameSource?
     var running = false
@@ -55,10 +69,6 @@ final class TargetRuntime {
     /// Encoders as seen by the source thread.
     let encodersLock = NSLock()
     var activeEncoders = [VideoEncoder]()
-    var hid: HIDController?
-    var hidLink: HIDLink?
-    var controller: Int?                    // session number holding control
-    var controlGeneration: UInt64 = 0       // bumped on every change of controller, so a hand-over in the middle of something can be noticed
     var startedAt: UInt64 = 0, lastFrameAt: UInt64 = 0
     /// Source-thread state, guarded by `encodersLock`: when the source last delivered a frame, and
     /// how many consecutive frames have been identical to their predecessor.
@@ -71,7 +81,32 @@ final class TargetRuntime {
     /// A rebuild of the video source is in progress on the worker queue.
     var restarting = false
     var lastStartError: String?
+    /// Set for as long as this display is to be recorded, whether or not there is a picture to record just now.
+    var recorder: StreamRecorder?
+    /// When the recorder last tried to get a stream to record, for trying again while there is none.
+    var recordAttachAt: UInt64 = 0
+    /// How log lines name it: by its target alone when that has only this display.
+    var label: String { target.displays.count > 1 ? "target \(target.config.id) display \(id)" : "target \(target.config.id)" }
+    init(target: TargetRuntime, index: Int) {
+        self.target = target; self.index = index
+        id = target.config.displayID(index); name = target.config.displayName(index); config = target.config.display(index)
+    }
+}
+
+final class TargetRuntime {
+    let tid: Int
+    let config: TargetConfig
+    private(set) var displays = [DisplayRuntime]()
+    var hid: HIDController?
+    var hidLink: HIDLink?
+    var controller: Int?                    // session number holding control
+    var controlGeneration: UInt64 = 0       // bumped on every change of controller, so a hand-over in the middle of something can be noticed
     var daemonSeen = false
+    /// A power cycle in progress: which step it is at ("off", "wait", "on"), and a number that
+    /// tells its timers apart from those of a cycle that was cancelled.
+    var powerCycle: (step: String, generation: UInt64)?
+    var powerGeneration: UInt64 = 0
+    var lastWake: UInt64 = 0
     // Audio: one Opus stream per target, started for the first listener.
     var audioSource: AudioSource?
     var audioListeners = Set<Int>()
@@ -80,7 +115,10 @@ final class TargetRuntime {
     /// Listeners have been told audio is running, so a later failure is retried instead of reported.
     var audioAnnounced = false
     var audioStartedAt: UInt64 = 0, audioPacketAt: UInt64 = 0, audioRestartAt: UInt64 = 0
-    init(tid: Int, config: TargetConfig) { self.tid = tid; self.config = config }
+    init(tid: Int, config: TargetConfig) {
+        self.tid = tid; self.config = config
+        displays = config.sources.indices.map { DisplayRuntime(target: self, index: $0) }
+    }
 }
 
 final class Session {
@@ -97,6 +135,8 @@ final class Session {
     /// Per stream: until when a viewer that has just resumed is not paused again. The keyframe it
     /// resumes with is large, and on a slow path would otherwise trip the pause by itself.
     var graceUntil = [UInt16: UInt64]()
+    /// Per target (`tid`): which of its displays this viewer is watching, by position.
+    var viewing = [Int: Int]()
     /// Asked to be paired; waiting for a person at the server to answer.
     var awaitingApproval = false
     var kind = ""
@@ -121,6 +161,8 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         public var problem: String?
         public var input: Bool, inputReady: Bool
         public var controller: String?
+        /// At least one of its displays is being recorded.
+        public var recording: Bool?
     }
     public var name: String
     public var pid: Int32
@@ -251,6 +293,14 @@ public final class MatrixServer {
     /// Do not encode frames identical to the one before, once the picture has been still for `settleFrames` frames.
     public var skipUnchangedFrames = true
     public var settleFrames = 30
+    /// Sends a Wake-on-LAN packet for a target. Replaceable for tests. Called off the server's queue.
+    public var wakeSender: (_ mac: MACAddress, _ broadcast: String?) throws -> Void = { try WakeOnLAN.send($0, broadcast: $1) }
+    /// A power cycle: the power button is held for `hold` seconds (long enough for the machine to
+    /// cut power), left alone for `wait` seconds, then pressed for `press` seconds to start it again.
+    public var powerCycleTiming: (hold: Double, wait: Double, press: Double) = (6, 4, 0.25)
+    /// Where recordings go and how many are kept. Set before `start` to change it from what the configuration says.
+    public var recordings: RecordingStore
+    private var allDisplays: [DisplayRuntime] { targets.flatMap(\.displays) }
     private var watchdog: DispatchSourceTimer?
     /// Capture devices can take hundreds of milliseconds to open, start and stop. That work happens
     /// here, so it never holds up video distribution or input for other targets.
@@ -262,6 +312,7 @@ public final class MatrixServer {
     public init(config: ServerConfig, store: ServerStore, sourceFactory: @escaping SourceFactory, hidFactory: @escaping HIDFactory) {
         self.config = config; self.store = store; self.sourceFactory = sourceFactory; self.hidFactory = hidFactory
         authenticators = [PairedKeys(store: store)]
+        recordings = RecordingStore(config: config.recording, stateDirectory: store.directory)
         for (i, t) in config.targets.enumerated() { targets.append(TargetRuntime(tid: i + 1, config: t)) }
     }
 
@@ -301,7 +352,13 @@ public final class MatrixServer {
         if let failure { throw failure }
         listener = l
         port = l.port?.rawValue ?? 0
-        queue.sync { for t in targets { startHID(t) } }
+        queue.sync {
+            for t in targets {
+                startHID(t)
+                // Targets recorded always are recorded from now on, with or without viewers.
+                if t.config.record { t.displays.forEach(startRecording) }
+            }
+        }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 0.2, repeating: 0.2)
         timer.setEventHandler { [weak self] in self?.checkSignals() }
@@ -324,6 +381,7 @@ public final class MatrixServer {
     }
 
     public func stop() {
+        var recorders = [StreamRecorder]()
         queue.sync {
             listener?.cancel(); listener = nil
             watchdog?.cancel(); watchdog = nil
@@ -332,8 +390,14 @@ public final class MatrixServer {
             web?.stop(); web = nil
             for s in sessions.values { s.link.close("server stopping") }
             sessions.removeAll()
-            for t in targets { stopVideo(t); t.hid?.stop(); t.hid = nil; stopAudio(t) }
+            for t in targets {
+                t.powerCycle = nil; t.powerGeneration &+= 1
+                for d in t.displays { recorders += [d.recorder].compactMap { $0 }; d.recorder = nil; stopVideo(d) }
+                t.hid?.stop(); t.hid = nil; stopAudio(t)
+            }
         }
+        // Off the server's queue: each file is completed before the process may exit.
+        recorders.forEach { $0.finishAndWait() }
     }
 
     /// Create a one-time token that lets a new client pair. Valid for ten minutes.
@@ -343,15 +407,15 @@ public final class MatrixServer {
             let ordered = sessions.values.filter { $0.client != nil }.sorted { $0.number < $1.number }
             let viewers = ordered.map { s in
                 ServerStatus.Viewer(id: s.clientId, name: s.client?.name ?? "?", kind: s.kind, address: s.link.remoteEndpoint, since: s.connectedAt,
-                                    viewing: targets.filter { t in t.slots.values.contains { $0.subscribers.contains(s.number) } }.map(\.config.id),
+                                    viewing: targets.filter { s.viewing[$0.tid] != nil }.map(\.config.id),
                                     controlling: targets.filter { $0.controller == s.number }.map(\.config.id))
             }
             let ts = targets.map { t in
                 let i = info(t)
                 return ServerStatus.Target(id: t.config.id, name: t.config.name, source: t.config.source.kind, video: i.video,
-                                           problem: i.video == nil ? t.lastStartError ?? (t.slots.isEmpty ? nil : "no signal") : nil,
+                                           problem: i.video == nil ? t.displays[0].lastStartError ?? (t.displays[0].slots.isEmpty ? nil : "no signal") : nil,
                                            input: i.hid, inputReady: i.hidReady,
-                                           controller: t.controller.flatMap { n in sessions[n]?.client?.name })
+                                           controller: t.controller.flatMap { n in sessions[n]?.client?.name }, recording: i.recording)
             }
             return ServerStatus(name: config.name, pid: ProcessInfo.processInfo.processIdentifier, port: port, httpPort: httpPort, host: advertisedHost,
                                 advertised: isAdvertised, startedAt: startedAt, updatedAt: Date(), targets: ts, viewers: viewers,
@@ -538,10 +602,21 @@ public final class MatrixServer {
     }
 
     private func info(_ t: TargetRuntime) -> TargetInfo {
-        let video = t.signalLost ? nil : t.source.map { VideoInfo(width: $0.width, height: $0.height, fps: $0.fps) }
-        return TargetInfo(tid: t.tid, id: t.config.id, name: t.config.name, video: video, hid: t.hid != nil, hidReady: t.hid?.ready ?? false,
-                          controller: t.controller.map { "c\($0)" }, layout: t.config.layout, daemon: t.daemonSeen, audio: t.config.audio != nil, power: t.config.power && t.hid != nil)
+        let displays = t.displays.map { d in
+            DisplayInfo(id: d.id, name: d.name, video: d.signalLost ? nil : d.source.map { VideoInfo(width: $0.width, height: $0.height, fps: $0.fps) },
+                        recording: d.recorder != nil)
+        }
+        // `video` is the first display's, which is all a viewer that knows nothing of displays shows.
+        return TargetInfo(tid: t.tid, id: t.config.id, name: t.config.name, video: displays[0].video, hid: t.hid != nil, hidReady: t.hid?.ready ?? false,
+                          controller: t.controller.map { "c\($0)" }, layout: t.config.layout, daemon: t.daemonSeen, audio: t.config.audio != nil, power: t.config.power && t.hid != nil,
+                          wake: t.config.wakeMAC != nil, powerStep: t.powerCycle?.step, displays: displays,
+                          canRecord: config.recording?.enabled ?? true, recording: t.displays.contains { $0.recorder != nil })
     }
+
+    private func announce(_ t: TargetRuntime) { broadcast(t) { _ in .target(self.info(t)) } }
+
+    /// A client's name for the log: its own claim, and possibly edited by hand in clients.json.
+    private func who(_ session: Session) -> String { "\(session.clientId) (\(MatrixServer.displayName(session.client?.name ?? "?")))" }
 
     private func target(_ session: Session, _ tid: Int, _ action: Authorizer.Action) -> TargetRuntime? {
         guard let client = session.client, let t = targets.first(where: { $0.tid == tid }), Authorizer.can(client, .view, t.config) else {
@@ -575,7 +650,13 @@ public final class MatrixServer {
             guard session.client != nil, let (tid, event) = try? InputEvent.decode(message) else { return }
             // Input from anyone but the current controller is dropped silently; the client already knows who holds control.
             guard let t = targets.first(where: { $0.tid == Int(tid) }), t.controller == session.number else { return }
-            t.hid?.handle(event)
+            // A pointer position is relative to the picture the controller is looking at.
+            if case .mouseAbs(let x, let y) = event, let region = t.config.sources[session.viewing[t.tid] ?? 0].pointer {
+                let mapped = region.map(x: x, y: y)
+                t.hid?.handle(.mouseAbs(x: mapped.x, y: mapped.y))
+            } else {
+                t.hid?.handle(event)
+            }
         default: break
         }
     }
@@ -736,7 +817,7 @@ public final class MatrixServer {
         session.link.setReceiveLimits(Reassembler.serverLimits)
         session.kind = kind; session.connectedAt = Date()
         log("\(session.clientId) connected: \(client.name) [\(kind)]")
-        for t in visibleTargets(client) { ensureSource(t) }
+        for t in visibleTargets(client) { t.displays.forEach(ensureSource) }
         session.link.send(.welcome(Welcome(server: config.name, clientId: session.clientId, tenant: client.tenant,
                                            targets: visibleTargets(client).map(info))))
     }
@@ -745,14 +826,14 @@ public final class MatrixServer {
         switch msg {
         case .subscribe(let s):
             guard let t = target(session, s.tid, .view) else { return }
-            subscribe(session, t, codecs: s.codecs)
+            subscribe(session, t, display: s.display, codecs: s.codecs)
         case .unsubscribe(let r):
             guard let t = target(session, r.tid, .view) else { return }
             unsubscribe(session, t)
             session.link.send(.streamEnd(TargetRef(tid: t.tid)))
         case .keyframe(let r):
             guard let t = target(session, r.tid, .view) else { return }
-            for slot in t.slots.values where slot.subscribers.contains(session.number) { requestKeyframe(slot) }
+            for d in t.displays { for slot in d.slots.values where slot.subscribers.contains(session.number) { requestKeyframe(slot) } }
         case .controlRequest(let r):
             guard let t = target(session, r.tid, .control) else { return }
             if t.controller == nil || t.controller == session.number || r.force { setController(t, session.number) }
@@ -779,16 +860,10 @@ public final class MatrixServer {
             hid.sendVendor(bytes)
         case .power(let p):
             guard let t = target(session, p.tid, .control) else { return }
-            guard t.controller == session.number else { fail(session, "no_control", "request control before using the power buttons"); return }
-            guard t.config.power, let hid = t.hid, hid.ready else { fail(session, "no_power", "this target's power buttons are not wired to its HID bridge"); return }
-            // Fixed, bounded pulses: clients choose what to do, never for how long a button is held.
-            switch p.action {
-            case "press": hid.pulse(line: 0, milliseconds: 250)
-            case "hold": hid.pulse(line: 0, milliseconds: 6000)
-            case "reset": hid.pulse(line: 1, milliseconds: 250)
-            default: fail(session, "bad_message", "unknown power action \(p.action)"); return
-            }
-            log("\(session.clientId) (\(session.client?.name ?? "?")): power \(p.action) on \(t.config.id)")
+            power(session, t, p)
+        case .record(let r):
+            guard let t = target(session, r.tid, .control) else { return }
+            record(session, t, r)
         case .audioSubscribe(let r):
             guard let t = target(session, r.tid, .view) else { return }
             listen(session, t)
@@ -812,7 +887,103 @@ public final class MatrixServer {
     private func setController(_ t: TargetRuntime, _ number: Int?) {
         if t.controller != number { t.hid?.releaseAll(); t.controlGeneration &+= 1 }       // never leave the previous holder's keys down
         t.controller = number
+        syncPointerDisplay(t)
         broadcast(t) { s in .control(ControlState(tid: t.tid, holder: number.map { "c\($0)" }, you: s.number == number)) }
+    }
+
+    /// Tell a link that serves several displays (this Mac's own) which one the controller is
+    /// looking at, so that pointer positions land on it.
+    private func syncPointerDisplay(_ t: TargetRuntime) {
+        guard let link = t.hidLink as? DisplaySelecting else { return }
+        link.selectDisplay(t.controller.flatMap { sessions[$0]?.viewing[t.tid] } ?? 0)
+    }
+
+    // MARK: power
+
+    private func power(_ session: Session, _ t: TargetRuntime, _ p: PowerAction) {
+        if p.action == "wake" { wake(session, t); return }
+        // The buttons act on the machine the controller is working on; nobody else presses them.
+        guard t.controller == session.number else { fail(session, "no_control", "request control before using the power buttons"); return }
+        if p.action == "cancel" {
+            guard t.powerCycle != nil else { return }
+            endPowerCycle(t)
+            log("\(who(session)): power cycle of \(t.config.id) cancelled")
+            return
+        }
+        guard t.config.power, let hid = t.hid, hid.ready else { fail(session, "no_power", "this target's power buttons are not wired to its HID bridge"); return }
+        guard ["press", "hold", "reset", "cycle"].contains(p.action) else { fail(session, "bad_message", "unknown power action \(p.action)"); return }
+        // Two presses at once would cut each other short, and a press in the middle of a cycle would undo it.
+        guard t.powerCycle == nil else { fail(session, "busy", "a power cycle is running on \(t.config.id); cancel it first"); return }
+        // Fixed, bounded pulses: clients choose what to do, never for how long a button is held.
+        switch p.action {
+        case "press": hid.pulse(line: 0, milliseconds: 250)
+        case "hold": hid.pulse(line: 0, milliseconds: 6000)
+        case "reset": hid.pulse(line: 1, milliseconds: 250)
+        default:
+            guard p.confirm == true else { fail(session, "confirm", "a power cycle switches \(t.config.id) off; ask the person first, then send confirm"); return }
+            startPowerCycle(t)
+        }
+        log("\(who(session)): power \(p.action) on \(t.config.id)")
+    }
+
+    /// Off and on again: hold the power button until the machine cuts power, wait, press it to
+    /// start. The steps are timed here, so the sequence finishes even if the viewer that asked
+    /// for it has gone, and the machine is not left switched off by a dropped connection.
+    private func startPowerCycle(_ t: TargetRuntime) {
+        let timing = powerCycleTiming
+        t.powerGeneration &+= 1
+        let generation = t.powerGeneration
+        func step(_ name: String) { t.powerCycle = (name, generation); announce(t) }
+        func after(_ seconds: Double, _ next: @escaping () -> Void) {
+            queue.asyncAfter(deadline: .now() + seconds) {
+                guard t.powerCycle?.generation == generation else { return }       // cancelled meanwhile, or the server stopped
+                next()
+            }
+        }
+        step("off")
+        t.hid?.pulse(line: 0, milliseconds: Int(timing.hold * 1000))
+        after(timing.hold) {
+            step("wait")
+            after(timing.wait) {
+                guard let hid = t.hid, hid.ready else {
+                    self.log("target \(t.config.id): power cycle stopped before switching on again: the HID bridge is not connected")
+                    self.endPowerCycle(t); return
+                }
+                step("on")
+                hid.pulse(line: 0, milliseconds: Int(timing.press * 1000))
+                after(timing.press) {
+                    self.log("target \(t.config.id): power cycle finished")
+                    self.endPowerCycle(t)
+                }
+            }
+        }
+    }
+
+    /// Stop a cycle where it is. A press already under way finishes by itself in the bridge;
+    /// nothing further is pressed.
+    private func endPowerCycle(_ t: TargetRuntime) {
+        guard t.powerCycle != nil else { return }
+        t.powerCycle = nil; t.powerGeneration &+= 1
+        announce(t)
+    }
+
+    private func wake(_ session: Session, _ t: TargetRuntime) {
+        guard let mac = t.config.wakeMAC else { fail(session, "no_wake", "no network address is configured for waking \(t.config.id)"); return }
+        // A second is plenty between packets, and keeps a client from making this host flood its network.
+        let now = hostMicros()
+        guard t.lastWake == 0 || now - t.lastWake >= 1_000_000 else { return }
+        t.lastWake = now
+        log("\(who(session)): wake \(t.config.id)")
+        let send = wakeSender, broadcast = t.config.wakeBroadcast, id = t.config.id
+        // Sockets are not for the server's queue.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak session] in
+            do { try send(mac, broadcast) } catch {
+                self?.queue.async {
+                    self?.log("target \(id): wake packet not sent: \(error)")
+                    if let self, let session, self.sessions[session.number] === session { self.fail(session, "no_wake", "the wake packet could not be sent: \(error)") }
+                }
+            }
+        }
     }
 
     private func paste(_ session: Session, _ t: TargetRuntime, _ p: Paste) {
@@ -844,7 +1015,7 @@ public final class MatrixServer {
         hid.onReadyChanged = { [weak self, weak t] ready in
             guard let self, let t else { return }
             if !ready { t.daemonSeen = false; self.clipboardBuffers[t.tid] = nil }   // the daemon announces itself again; half a text is dropped
-            self.broadcast(t) { _ in .target(self.info(t)) }
+            self.announce(t)
         }
         hid.onLeds = { [weak self, weak t] leds in
             guard let self, let t else { return }
@@ -869,11 +1040,11 @@ public final class MatrixServer {
             if let link = t.hidLink as? SerialLink, link.isClosed {
                 log("target \(t.config.id): HID bridge disconnected")
                 t.hid?.stop(); t.hid = nil; t.hidLink = nil
-                broadcast(t) { _ in .target(self.info(t)) }
+                announce(t)
             }
             if t.hid == nil && FileManager.default.fileExists(atPath: path) {
                 startHID(t)
-                if t.hid != nil { log("target \(t.config.id): HID bridge connected"); broadcast(t) { _ in .target(self.info(t)) } }
+                if t.hid != nil { log("target \(t.config.id): HID bridge connected"); announce(t) }
             }
         }
     }
@@ -881,7 +1052,7 @@ public final class MatrixServer {
     private var clipboardBuffers = [Int: Data]()
     private var clipboardStarts = [Int: UInt64]()      // control generation when the text being buffered began
     private func clipboardChunk(_ t: TargetRuntime, _ data: Data) {
-        if !t.daemonSeen { t.daemonSeen = true; broadcast(t) { _ in .target(self.info(t)) } }
+        if !t.daemonSeen { t.daemonSeen = true; announce(t) }
         var buf = clipboardBuffers[t.tid] ?? Data()
         for byte in data {
             if byte == 0x18 { buf.removeAll(); continue }      // the daemon reconnected: what came before is incomplete
@@ -980,31 +1151,34 @@ public final class MatrixServer {
 
     // MARK: video
 
-    private func ensureSource(_ t: TargetRuntime) {
-        guard t.source == nil, !t.restarting else { return }
-        do { t.source = try sourceFactory(t.config) } catch { t.lastStartError = "\(error)"; log("target \(t.config.id): source unavailable: \(error)") }
+    private func ensureSource(_ d: DisplayRuntime) {
+        guard d.source == nil, !d.restarting else { return }
+        do { d.source = try sourceFactory(d.config) } catch {
+            // Said once, not every time a recording or a viewer tries again.
+            if d.lastStartError != "\(error)" { d.lastStartError = "\(error)"; log("\(d.label): source unavailable: \(error)") }
+        }
     }
 
     /// The closure a source delivers frames to. It runs on the source's own thread.
-    private func sourceHandler(_ t: TargetRuntime) -> (CVPixelBuffer, UInt64) -> Void {
+    private func sourceHandler(_ d: DisplayRuntime) -> (CVPixelBuffer, UInt64) -> Void {
         let settle = settleFrames, skipping = skipUnchangedFrames
-        t.encodersLock.lock(); t.sourceFrameAt = 0; t.unchangedFrames = 0; t.activity = 1; t.encodersLock.unlock()
+        d.encodersLock.lock(); d.sourceFrameAt = 0; d.unchangedFrames = 0; d.activity = 1; d.encodersLock.unlock()
         // Each handler has a detector of its own. A previous source may still be delivering its last
         // frames on its thread when this one is created, and the two must not share one.
         final class Detector { var value = FrameChangeDetector() }
         let detector = Detector()
-        return { [weak t] pixelBuffer, pts in
-            guard let t else { return }
+        return { [weak d] pixelBuffer, pts in
+            guard let d else { return }
             let fraction = skipping ? detector.value.changedFraction(pixelBuffer) : 1
             let changed = fraction > 0
-            t.encodersLock.lock()
-            t.sourceFrameAt = hostMicros()
-            t.activity = max(fraction, t.activity * 0.93)
-            t.unchangedFrames = changed ? 0 : t.unchangedFrames + 1
+            d.encodersLock.lock()
+            d.sourceFrameAt = hostMicros()
+            d.activity = max(fraction, d.activity * 0.93)
+            d.unchangedFrames = changed ? 0 : d.unchangedFrames + 1
             // Keep encoding for a moment after the last change so the still picture reaches full quality.
-            let idle = t.unchangedFrames > settle
-            let encoders = t.activeEncoders
-            t.encodersLock.unlock()
+            let idle = d.unchangedFrames > settle
+            let encoders = d.activeEncoders
+            d.encodersLock.unlock()
             for e in encoders { e.encode(pixelBuffer, ptsMicros: pts, skippable: idle) }
         }
     }
@@ -1012,66 +1186,66 @@ public final class MatrixServer {
     /// A source that went quiet may be gone for good (card unplugged) or may have changed format
     /// (the target switched resolution). Build it again; if the picture size is different now, the
     /// encoders are rebuilt too and viewers are told about their new streams.
-    private func restartSource(_ t: TargetRuntime) {
-        guard !t.restarting else { return }
-        t.restarting = true
-        let old = t.source
-        t.source = nil; t.running = false
-        let targetConfig = t.config, factory = sourceFactory
+    private func restartSource(_ d: DisplayRuntime) {
+        guard !d.restarting else { return }
+        d.restarting = true
+        let old = d.source
+        d.source = nil; d.running = false
+        let targetConfig = d.config, factory = sourceFactory
         sourceWork.async { [weak self] in
             old?.stop()
             let fresh = try? factory(targetConfig)
-            self?.queue.async { self?.installRebuiltSource(t, fresh) }
+            self?.queue.async { self?.installRebuiltSource(d, fresh) }
         }
     }
 
-    private func installRebuiltSource(_ t: TargetRuntime, _ fresh: FrameSource?) {
-        t.restarting = false
-        t.lastRestart = hostMicros()            // the next attempt is timed from here, not from when this one was asked for
+    private func installRebuiltSource(_ d: DisplayRuntime, _ fresh: FrameSource?) {
+        d.restarting = false
+        d.lastRestart = hostMicros()            // the next attempt is timed from here, not from when this one was asked for
         guard let fresh, listener != nil else { return }        // not there yet: try again at the next interval
-        t.source = fresh
+        d.source = fresh
         // Nobody is watching any more: keep the source ready, unstarted, for whoever comes next.
-        guard !t.slots.isEmpty else { broadcast(t) { _ in .target(self.info(t)) }; return }
-        launchSource(t)
+        guard !d.slots.isEmpty else { announce(d.target); return }
+        launchSource(d)
     }
 
-    /// Start `t.source` for the target's encoders, on the worker queue. First any encoder built for
+    /// Start `d.source` for the display's encoders, on the worker queue. First any encoder built for
     /// another picture size is replaced (the source may have come back different). Used for the
     /// first viewer and for rebuilt sources alike, so opening a capture device never holds up `queue`.
-    private func launchSource(_ t: TargetRuntime) {
-        guard let source = t.source, !t.restarting, !t.running else { return }
-        t.restarting = true
+    private func launchSource(_ d: DisplayRuntime) {
+        guard let source = d.source, !d.restarting, !d.running else { return }
+        d.restarting = true
         var resized = false
-        for (key, slot) in t.slots {
+        for (key, slot) in d.slots {
             let size = encodedSize(source, scale: slot.scale)
             // An encoder built for another picture size is replaced, and its viewers told.
             if slot.encoder.config.width != size.width || slot.encoder.config.height != size.height {
-                if replaceEncoder(t, key: key, slot: slot, source: source, scale: slot.scale) != nil { resized = true }
+                if replaceEncoder(d, key: key, slot: slot, source: source, scale: slot.scale) != nil { resized = true }
             }
         }
-        if resized { log("target \(t.config.id): video is now \(source.width)x\(source.height)") }
-        for slot in t.slots.values where !slot.subscribers.isEmpty { slot.encoder.requestKeyframe() }
-        let handler = sourceHandler(t)
+        if resized { log("\(d.label): video is now \(source.width)x\(source.height)") }
+        for slot in d.slots.values where !slot.subscribers.isEmpty { slot.encoder.requestKeyframe() }
+        let handler = sourceHandler(d)
         sourceWork.async { [weak self] in
             let failure: Error?
             do { try source.start(handler); failure = nil } catch { failure = error }
             self?.queue.async {
                 guard let self else { return }
-                t.restarting = false
-                t.lastRestart = hostMicros()
+                d.restarting = false
+                d.lastRestart = hostMicros()
                 if let failure {
                     // Reported as a lost signal; the watchdog keeps trying (this is also where a
                     // capture card waits for camera access to be granted).
-                    if t.lastStartError != "\(failure)" { t.lastStartError = "\(failure)"; self.log("target \(t.config.id): cannot start video: \(failure)") }
-                    if t.source === source { t.source = nil }
-                    if !t.signalLost && !t.slots.isEmpty { t.signalLost = true; self.broadcast(t) { _ in .target(self.info(t)) } }
-                } else if t.source === source, !t.slots.isEmpty, self.listener != nil {
-                    t.lastStartError = nil
-                    t.running = true; t.startedAt = hostMicros(); t.lastFrameAt = 0
+                    if d.lastStartError != "\(failure)" { d.lastStartError = "\(failure)"; self.log("\(d.label): cannot start video: \(failure)") }
+                    if d.source === source { d.source = nil }
+                    if !d.signalLost && !d.slots.isEmpty { d.signalLost = true; self.announce(d.target) }
+                } else if d.source === source, !d.slots.isEmpty, self.listener != nil {
+                    d.lastStartError = nil
+                    d.running = true; d.startedAt = hostMicros(); d.lastFrameAt = 0
                 } else {
                     // Everyone left while it was starting. Drop it, so that nothing starts this object again
                     // while its stop is still waiting on the worker queue.
-                    if t.source === source { t.source = nil }
+                    if d.source === source { d.source = nil }
                     self.sourceWork.async { source.stop() }
                 }
             }
@@ -1084,7 +1258,7 @@ public final class MatrixServer {
 
     /// Swap a slot's encoder for one of a different size. Its viewers get a new `stream` and start again from a keyframe.
     @discardableResult
-    private func replaceEncoder(_ t: TargetRuntime, key: String, slot: EncoderSlot, source: FrameSource, scale: Int, probing: Bool = false) -> EncoderSlot? {
+    private func replaceEncoder(_ d: DisplayRuntime, key: String, slot: EncoderSlot, source: FrameSource, scale: Int, probing: Bool = false) -> EncoderSlot? {
         let size = encodedSize(source, scale: scale)
         guard let enc = try? VideoEncoder(config: .init(codec: slot.codec, width: size.width, height: size.height, fps: source.fps, bitrate: config.bitrate)) else { return nil }
         let replacement = EncoderSlot(codec: slot.codec, stream: allocateStream(), encoder: enc, owner: slot.owner, start: slot.bitrate.current)
@@ -1095,26 +1269,26 @@ public final class MatrixServer {
         replacement.bitrate = BitrateController(maximum: enc.config.bitrate, start: probing ? max(slot.bitrate.current, downscaleBelow) : slot.bitrate.current,
                                                 ramping: probing || slot.bitrate.ramping)
         if adaptiveBitrate { enc.setBitrate(replacement.bitrate.current); replacement.appliedBitrate = replacement.bitrate.current }
-        enc.onFrame = { [weak self, weak t, weak replacement] frame in
-            self?.queue.async { if let self, let t, let replacement { self.distribute(t, replacement, frame) } }
+        enc.onFrame = { [weak self, weak d, weak replacement] frame in
+            self?.queue.async { if let self, let d, let replacement { self.distribute(d, replacement, frame) } }
         }
         replacement.subscribers = slot.subscribers
-        t.slots[key] = replacement
-        syncEncoders(t)
+        d.slots[key] = replacement
+        syncEncoders(d)
         slot.encoder.invalidate()
         for number in slot.subscribers {
             guard let s = sessions[number] else { continue }
             s.awaitingKeyframe[slot.stream] = nil; s.flight.drop(stream: slot.stream); s.graceUntil[slot.stream] = nil
             s.awaitingKeyframe[replacement.stream] = true
-            s.link.send(.stream(StreamInfo(tid: t.tid, stream: Int(replacement.stream), codec: replacement.codec, width: size.width, height: size.height, fps: source.fps)))
+            s.link.send(.stream(StreamInfo(tid: d.target.tid, stream: Int(replacement.stream), codec: replacement.codec, width: size.width, height: size.height, fps: source.fps, display: d.id)))
         }
         return replacement
     }
 
     /// Halve the picture for a stream whose path stays very slow, and try the full size again after a clear spell.
     /// Returns true if the slot was replaced.
-    private func adaptResolution(_ t: TargetRuntime, key: String, slot: EncoderSlot, clear: Bool, busy: Bool, now: UInt64) -> Bool {
-        guard downscaleBelow > 0, let source = t.source, t.running else { return false }
+    private func adaptResolution(_ d: DisplayRuntime, key: String, slot: EncoderSlot, clear: Bool, busy: Bool, now: UInt64) -> Bool {
+        guard downscaleBelow > 0, let source = d.source, d.running else { return false }
         if busy { slot.loadedTicks += 1 }
         if slot.scale == 1 {
             // A probe has succeeded once the full size has carried real traffic for a while (about 20 s
@@ -1135,79 +1309,107 @@ public final class MatrixServer {
             guard encodedSize(source, scale: 2).width >= 320 else { return false }
             // The full size was tried only a moment ago and did not hold: wait longer before the next try.
             let failedProbe = slot.scaledAt != 0
-            guard let half = replaceEncoder(t, key: key, slot: slot, source: source, scale: 2) else { return false }
+            guard let half = replaceEncoder(d, key: key, slot: slot, source: source, scale: 2) else { return false }
             if failedProbe { half.probeAfter = min(600_000_000, max(slot.probeAfter, fullSizeProbeAfter) * 2) }
             half.scaledAt = now
-            log("target \(t.config.id) \(slot.codec.rawValue): path is very slow, sending half-size picture")
+            log("\(d.label) \(slot.codec.rawValue): path is very slow, sending half-size picture")
             return true
         }
         // The wait is counted in time spent carrying data on a clear path: a still screen says nothing about the path.
         if !clear { slot.clearRunSince = nil; slot.loadedTicks = 0; return false }
         guard let since = slot.clearRunSince else { slot.clearRunSince = now; slot.loadedTicks = 0; return false }
         guard now - since >= max(slot.probeAfter, fullSizeProbeAfter), slot.loadedTicks >= 25 else { return false }
-        guard let full = replaceEncoder(t, key: key, slot: slot, source: source, scale: 1, probing: true) else { return false }
+        guard let full = replaceEncoder(d, key: key, slot: slot, source: source, scale: 1, probing: true) else { return false }
         full.scaledAt = now
-        log("target \(t.config.id) \(slot.codec.rawValue): path has been clear, trying the full-size picture again")
+        log("\(d.label) \(slot.codec.rawValue): path has been clear, trying the full-size picture again")
         return true
     }
 
     /// A stream number that no live encoder is using (0 is never issued).
     private func allocateStream() -> UInt16 {
-        let inUse = Set(targets.flatMap { $0.slots.values.map(\.stream) + ($0.audioSource != nil || $0.audioStarting ? [$0.audioStream] : []) })
+        let inUse = Set(allDisplays.flatMap { $0.slots.values.map(\.stream) } + targets.filter { $0.audioSource != nil || $0.audioStarting }.map(\.audioStream))
         repeat { nextStream = nextStream == UInt16.max ? 1 : nextStream + 1 } while inUse.contains(nextStream)
         return nextStream
     }
 
-    private func subscribe(_ session: Session, _ t: TargetRuntime, codecs: [VideoCodec]) {
-        ensureSource(t)
-        guard let source = t.source else { fail(session, "no_signal", "target \(t.config.id) has no video source"); return }
+    /// A new shared encoder for a display, not yet in its slot table.
+    private func makeSlot(_ d: DisplayRuntime, _ codec: VideoCodec, source: FrameSource) throws -> EncoderSlot {
+        let enc = try VideoEncoder(config: .init(codec: codec, width: source.width, height: source.height, fps: source.fps, bitrate: config.bitrate))
+        let slot = EncoderSlot(codec: codec, stream: allocateStream(), encoder: enc)
+        if adaptiveBitrate { enc.setBitrate(slot.bitrate.current); slot.appliedBitrate = slot.bitrate.current }   // begin at the controller's starting point
+        enc.onFrame = { [weak self, weak d, weak slot] frame in
+            self?.queue.async { if let self, let d, let slot { self.distribute(d, slot, frame) } }
+        }
+        return slot
+    }
+
+    /// Show one display of a target to a viewer, in place of whichever of its displays it was watching.
+    private func subscribe(_ session: Session, _ t: TargetRuntime, display: String?, codecs: [VideoCodec]) {
+        guard let d = display.map({ id in t.displays.first { $0.id == id } }) ?? t.displays.first else {
+            fail(session, "no_display", "target \(t.config.id) has no display \(MatrixServer.displayName(display ?? "", limit: 40))"); return
+        }
+        ensureSource(d)
+        guard let source = d.source else { fail(session, "no_signal", "\(d.label) has no video source"); return }
         // Settle on the new stream before touching the existing subscription, so a request that
         // cannot be met leaves the client with what it had.
         var chosen: EncoderSlot?
         var created = false
         for codec in codecs {
-            if let slot = t.slots[EncoderSlot.key(codec)] { chosen = slot; break }
-            do {
-                let enc = try VideoEncoder(config: .init(codec: codec, width: source.width, height: source.height, fps: source.fps, bitrate: config.bitrate))
-                let slot = EncoderSlot(codec: codec, stream: allocateStream(), encoder: enc)
-                if adaptiveBitrate { enc.setBitrate(slot.bitrate.current); slot.appliedBitrate = slot.bitrate.current }   // begin at the controller's starting point
-                enc.onFrame = { [weak self, weak t, weak slot] frame in
-                    self?.queue.async { if let self, let t, let slot { self.distribute(t, slot, frame) } }
-                }
-                chosen = slot; created = true; break
-            } catch { log("target \(t.config.id): cannot encode \(codec.rawValue): \(error)") }
+            if let slot = d.slots[EncoderSlot.key(codec)] { chosen = slot; break }
+            do { chosen = try makeSlot(d, codec, source: source); created = true; break }
+            catch { log("\(d.label): cannot encode \(codec.rawValue): \(error)") }
         }
         guard let slot = chosen else { fail(session, "no_codec", "no codec in common"); return }
-        unsubscribe(session, t, keeping: slot)
-        t.slots[slot.key] = slot
+        unsubscribe(session, t, keeping: slot, on: d)
+        d.slots[slot.key] = slot
         slot.subscribers.insert(session.number)
         session.awaitingKeyframe[slot.stream] = true
-        syncEncoders(t)
-        launchSource(t)             // no-op if it is already running or starting
-        session.link.send(.stream(StreamInfo(tid: t.tid, stream: Int(slot.stream), codec: slot.codec, width: slot.encoder.config.width, height: slot.encoder.config.height, fps: source.fps)))
+        session.viewing[t.tid] = d.index
+        if t.controller == session.number { syncPointerDisplay(t) }
+        syncEncoders(d)
+        launchSource(d)             // no-op if it is already running or starting
+        session.link.send(.stream(StreamInfo(tid: t.tid, stream: Int(slot.stream), codec: slot.codec, width: slot.encoder.config.width, height: slot.encoder.config.height, fps: source.fps, display: d.id)))
         // A new encoder starts with a keyframe anyway. Joining a running one needs a fresh keyframe;
         // the request is rate limited, and `distribute` asks again while this viewer is still waiting.
         if !created { requestKeyframe(slot) }
     }
 
-    private func unsubscribe(_ session: Session, _ t: TargetRuntime, keeping kept: EncoderSlot? = nil) {
-        for (key, slot) in t.slots where slot !== kept && slot.subscribers.remove(session.number) != nil {
-            session.awaitingKeyframe[slot.stream] = nil
-            session.flight.drop(stream: slot.stream)
-            if slot.subscribers.isEmpty { t.slots[key] = nil; syncEncoders(t); slot.encoder.invalidate() }
+    /// Take a viewer off every stream of a target, except `kept`, which is (or is about to be) a
+    /// stream of `keptDisplay`. A display left with nobody watching, and not recorded, stops capturing.
+    private func unsubscribe(_ session: Session, _ t: TargetRuntime, keeping kept: EncoderSlot? = nil, on keptDisplay: DisplayRuntime? = nil) {
+        for d in t.displays {
+            for (key, slot) in d.slots where slot !== kept && slot.subscribers.contains(session.number) {
+                drop(session.number, from: slot, key: key, of: d, stoppingIdle: d !== keptDisplay)
+            }
         }
-        if t.slots.isEmpty && kept == nil { stopVideo(t) }
+        if kept == nil {
+            session.viewing[t.tid] = nil
+            if t.controller == session.number { syncPointerDisplay(t) }
+        }
     }
 
-    private func syncEncoders(_ t: TargetRuntime) {
-        t.encodersLock.lock(); t.activeEncoders = t.slots.values.map(\.encoder); t.encodersLock.unlock()
+    /// Remove one subscriber (a session, or the recorder) from a stream, and the stream with its last one.
+    private func drop(_ number: Int, from slot: EncoderSlot, key: String, of d: DisplayRuntime, stoppingIdle: Bool = true) {
+        slot.subscribers.remove(number)
+        if let s = sessions[number] {
+            s.awaitingKeyframe[slot.stream] = nil; s.graceUntil[slot.stream] = nil
+            s.flight.drop(stream: slot.stream)
+        }
+        guard slot.subscribers.isEmpty else { return }
+        d.slots[key] = nil; syncEncoders(d)
+        slot.encoder.invalidate()
+        if d.slots.isEmpty && stoppingIdle { stopVideo(d) }
+    }
+
+    private func syncEncoders(_ d: DisplayRuntime) {
+        d.encodersLock.lock(); d.activeEncoders = d.slots.values.map(\.encoder); d.encodersLock.unlock()
     }
 
     /// Lower a stream's bitrate while its slowest viewer cannot keep up, and restore it afterwards.
     /// The encoder is shared, so one slow viewer lowers quality for everyone on the same codec.
     private func adaptBitrates(now: UInt64) {
-        for t in targets {
-            for (key, slot) in t.slots {
+        for d in allDisplays {
+            for (key, slot) in d.slots {
                 var worstDelay = 0.0; var rate: Double?
                 var struggling = [Int](), comfortable = 0
                 for number in slot.subscribers {
@@ -1219,10 +1421,13 @@ public final class MatrixServer {
                     if s.awaitingKeyframe[slot.stream] == true { continue }
                     if delay >= worstDelay { worstDelay = delay; rate = s.flight.active ? s.flight.deliveryRate(now: now) : nil }
                 }
-                // One viewer far slower than the rest should not set the quality for all of them.
-                if slot.owner == nil, struggling.count == 1, comfortable == slot.subscribers.count - 1, comfortable >= 1 {
+                // One viewer far slower than the rest should not set the quality for all of them. A
+                // recording counts among the rest: it has no path to be slow on, and should not be
+                // made worse for one viewer's sake.
+                let content = comfortable + (slot.recorded ? 1 : 0)
+                if slot.owner == nil, struggling.count == 1, content == slot.subscribers.count - 1, content >= 1 {
                     if slot.laggard != struggling[0] { slot.laggard = struggling[0]; slot.laggardSince = now }
-                    else if now - slot.laggardSince >= isolateAfter, let s = sessions[struggling[0]], isolate(s, t, from: slot) { continue }
+                    else if now - slot.laggardSince >= isolateAfter, let s = sessions[struggling[0]], isolate(s, d, from: slot) { continue }
                 } else { slot.laggard = nil }
                 let dropped = slot.droppedSinceUpdate; slot.droppedSinceUpdate = false
                 if dropped { slot.recentPauses.append(now) }
@@ -1230,25 +1435,25 @@ public final class MatrixServer {
                 // Raising is only justified while the encoder is really using what it has been given.
                 let loaded = slot.outputRate > Double(slot.bitrate.current) * 0.6
                 if let bitrate = slot.bitrate.update(delay: worstDelay, deliveryRate: rate, dropped: dropped, loaded: loaded, nowMicros: now) {
-                    log("target \(t.config.id) \(slot.codec.rawValue): bitrate limit now \(bitrate / 1000) kbit/s")
+                    log("\(d.label) \(slot.codec.rawValue): bitrate limit now \(bitrate / 1000) kbit/s")
                 }
                 // The encoder spends whatever it is given, even when only a cursor blinks. Give it
                 // less while little of the picture is changing; the path's limit still applies on top.
-                t.encodersLock.lock(); let activity = t.activity; t.encodersLock.unlock()
+                d.encodersLock.lock(); let activity = d.activity; d.encodersLock.unlock()
                 let share = activity < 0.07 ? 0.15 : activity < 0.3 ? 0.45 : 1.0
                 let wanted = min(slot.bitrate.current, max(slot.bitrate.minimum, Int(Double(slot.bitrate.maximum) * share)))
                 if wanted != slot.appliedBitrate { slot.appliedBitrate = wanted; slot.encoder.setBitrate(wanted) }
                 // "Carrying data": a still screen sends nothing, and a quiet path then proves nothing.
                 let busy = slot.outputRate > Double(max(1, slot.appliedBitrate)) * 0.5
-                if adaptResolution(t, key: key, slot: slot, clear: worstDelay < slot.bitrate.clearBelow, busy: busy, now: now) { continue }
-                adaptFrameRate(t, slot, congested: worstDelay > slot.bitrate.congestedAbove || dropped, clear: worstDelay < slot.bitrate.clearBelow, now: now)
+                if adaptResolution(d, key: key, slot: slot, clear: worstDelay < slot.bitrate.clearBelow, busy: busy, now: now) { continue }
+                adaptFrameRate(d, slot, congested: worstDelay > slot.bitrate.congestedAbove || dropped, clear: worstDelay < slot.bitrate.clearBelow, now: now)
             }
         }
     }
 
     /// Move a viewer that cannot keep up onto an encoder of its own, and let the shared one return to full quality.
-    private func isolate(_ session: Session, _ t: TargetRuntime, from shared: EncoderSlot) -> Bool {
-        guard let source = t.source, t.slots.values.filter({ $0.owner != nil }).count < maxPrivateEncoders else { return false }
+    private func isolate(_ session: Session, _ d: DisplayRuntime, from shared: EncoderSlot) -> Bool {
+        guard let source = d.source, d.slots.values.filter({ $0.owner != nil }).count < maxPrivateEncoders else { return false }
         let start = session.flight.deliveryRate(now: hostMicros()).map { Int($0 * 0.7) } ?? shared.bitrate.minimum * 2
         // The private stream starts at the size the shared one had been reduced to, if it had: this is the viewer that needed that.
         let size = encodedSize(source, scale: shared.scale)
@@ -1256,8 +1461,8 @@ public final class MatrixServer {
         let slot = EncoderSlot(codec: shared.codec, stream: allocateStream(), encoder: enc, owner: session.number, start: start)
         slot.scale = shared.scale
         enc.setBitrate(slot.bitrate.current); slot.appliedBitrate = slot.bitrate.current
-        enc.onFrame = { [weak self, weak t, weak slot] frame in
-            self?.queue.async { if let self, let t, let slot { self.distribute(t, slot, frame) } }
+        enc.onFrame = { [weak self, weak d, weak slot] frame in
+            self?.queue.async { if let self, let d, let slot { self.distribute(d, slot, frame) } }
         }
         shared.subscribers.remove(session.number)
         session.awaitingKeyframe[shared.stream] = nil
@@ -1266,21 +1471,21 @@ public final class MatrixServer {
         // The viewers left on the shared encoder were fine: give them their quality back at once.
         shared.bitrate = BitrateController(maximum: shared.encoder.config.bitrate, start: max(shared.bitrate.current, shared.encoder.config.bitrate * 6 / 10))
         shared.encoder.frameDivisor = 1
-        t.slots[slot.key] = slot
+        d.slots[slot.key] = slot
         slot.subscribers.insert(session.number)
         session.awaitingKeyframe[slot.stream] = true
-        syncEncoders(t)
-        log("target \(t.config.id): \(session.clientId) is much slower than the other viewers; giving it its own \(slot.codec.rawValue) stream")
-        session.link.send(.stream(StreamInfo(tid: t.tid, stream: Int(slot.stream), codec: slot.codec, width: size.width, height: size.height, fps: source.fps)))
+        syncEncoders(d)
+        log("\(d.label): \(session.clientId) is much slower than the other viewers; giving it its own \(slot.codec.rawValue) stream")
+        session.link.send(.stream(StreamInfo(tid: d.target.tid, stream: Int(slot.stream), codec: slot.codec, width: size.width, height: size.height, fps: source.fps, display: d.id)))
         // And the viewers who were fine get the full-size picture back straight away.
-        if shared.scale == 2, let full = replaceEncoder(t, key: shared.key, slot: shared, source: source, scale: 1, probing: true) { full.scaledAt = hostMicros() }
+        if shared.scale == 2, let full = replaceEncoder(d, key: shared.key, slot: shared, source: source, scale: 1, probing: true) { full.scaledAt = hostMicros() }
         return true
     }
 
     /// Busy content has a floor below which the encoder cannot go at full frame rate. When the path
     /// is congested and the encoder is producing well over what was asked for, halve the work by
     /// encoding fewer frames; give them back once the path has been clear for a while.
-    private func adaptFrameRate(_ t: TargetRuntime, _ slot: EncoderSlot, congested: Bool, clear: Bool, now: UInt64) {
+    private func adaptFrameRate(_ d: DisplayRuntime, _ slot: EncoderSlot, congested: Bool, clear: Bool, now: UInt64) {
         if slot.lastRateUpdate == 0 { slot.lastRateUpdate = now; return }
         let elapsed = Double(now - slot.lastRateUpdate) / 1e6
         if elapsed >= 0.2 {
@@ -1293,10 +1498,10 @@ public final class MatrixServer {
         guard now - slot.lastDivisorChange >= 1_000_000 else { return }
         if congested && slot.outputRate > Double(max(1, slot.appliedBitrate)) * 1.3 && divisor < 6 {
             slot.encoder.frameDivisor = divisor + 1; slot.lastDivisorChange = now
-            log("target \(t.config.id) \(slot.codec.rawValue): encoding every \(divisor + 1)\(divisor + 1 == 2 ? "nd" : divisor + 1 == 3 ? "rd" : "th") frame")
+            log("\(d.label) \(slot.codec.rawValue): encoding every \(divisor + 1)\(divisor + 1 == 2 ? "nd" : divisor + 1 == 3 ? "rd" : "th") frame")
         } else if divisor > 1, let since = slot.clearSince, now - since >= 3_000_000 {
             slot.encoder.frameDivisor = divisor - 1; slot.lastDivisorChange = now; slot.clearSince = now
-            log("target \(t.config.id) \(slot.codec.rawValue): encoding every \(divisor - 1 == 1 ? "frame" : "\(divisor - 1) frames")")
+            log("\(d.label) \(slot.codec.rawValue): encoding every \(divisor - 1 == 1 ? "frame" : "\(divisor - 1) frames")")
         }
     }
 
@@ -1305,10 +1510,16 @@ public final class MatrixServer {
         let now = hostMicros()
         if adaptiveBitrate { adaptBitrates(now: now) }
         // A viewer waiting for a keyframe normally gets asked for again as frames go by. On a still
-        // picture no frames go by, so ask from here too.
-        for t in targets {
-            for slot in t.slots.values {
-                let waiting = slot.subscribers.contains { n in
+        // picture no frames go by, so ask from here too. A recorder waiting for one to begin a file is
+        // asked for here alone.
+        let recordKeyframeEvery = UInt64((config.recording ?? RecordingConfig()).keyframeSeconds * 1e6)
+        for d in allDisplays {
+            for slot in d.slots.values {
+                // Keyframes are otherwise made only when a viewer needs one. A recording needs them
+                // regularly: they are where playback can seek to and where a new file can begin.
+                if slot.recorded, now > slot.lastKeyframeRequest, now - slot.lastKeyframeRequest > recordKeyframeEvery,
+                   now > slot.lastKeyframeAt, now - slot.lastKeyframeAt > recordKeyframeEvery { requestKeyframe(slot) }
+                let waiting = (slot.recorded && slot.recorderWaiting) || slot.subscribers.contains { n in
                     guard let s = sessions[n], s.awaitingKeyframe[slot.stream] == true else { return false }
                     let delay = s.flight.active ? s.flight.queueDelay(now: now) : 0
                     return delay <= resumeBelow && s.link.pendingBytes <= backlogLimit
@@ -1320,25 +1531,29 @@ public final class MatrixServer {
             }
         }
         reviveHID(now: now)
-        for t in targets where !t.slots.isEmpty {
+        // A display that is to be recorded but had no picture to record (no permission yet, no card) is tried again.
+        for d in allDisplays where d.recorder != nil && !d.slots.values.contains(where: \.recorded) {
+            if now > d.recordAttachAt && now - d.recordAttachAt > restartInterval { attachRecorder(d) }
+        }
+        for d in allDisplays where !d.slots.isEmpty {
             // Judged by frames arriving from the source, not frames sent: an unchanging screen sends nothing.
-            t.encodersLock.lock(); let arrived = t.sourceFrameAt; t.encodersLock.unlock()
+            d.encodersLock.lock(); let arrived = d.sourceFrameAt; d.encodersLock.unlock()
             // Before the first frame the start time stands in for it. Once the signal has been declared
             // lost, though, only a real frame counts: a source that restarts without a picture is not "back".
-            let last = t.signalLost ? arrived : max(arrived, t.startedAt)
-            let silent = !t.running || last == 0 || (now > last && now - last > signalTimeout)
-            if t.restarting { continue }                    // a start is in progress; judge it when it has finished
-            if silent && !t.signalLost {
-                t.signalLost = true; t.lastRestart = now
-                log("target \(t.config.id): no signal")
-                broadcast(t) { _ in .target(self.info(t)) }
-            } else if silent && now > t.lastRestart && now - t.lastRestart > restartInterval {
-                t.lastRestart = now
-                restartSource(t)
-            } else if !silent && t.signalLost {
-                t.signalLost = false
-                log("target \(t.config.id): signal is back")
-                broadcast(t) { _ in .target(self.info(t)) }
+            let last = d.signalLost ? arrived : max(arrived, d.startedAt)
+            let silent = !d.running || last == 0 || (now > last && now - last > signalTimeout)
+            if d.restarting { continue }                    // a start is in progress; judge it when it has finished
+            if silent && !d.signalLost {
+                d.signalLost = true; d.lastRestart = now
+                log("\(d.label): no signal")
+                announce(d.target)
+            } else if silent && now > d.lastRestart && now - d.lastRestart > restartInterval {
+                d.lastRestart = now
+                restartSource(d)
+            } else if !silent && d.signalLost {
+                d.signalLost = false
+                log("\(d.label): signal is back")
+                announce(d.target)
             }
         }
         // Audio that has gone quiet (card unplugged) is rebuilt the same way.
@@ -1349,14 +1564,74 @@ public final class MatrixServer {
         }
     }
 
-    private func stopVideo(_ t: TargetRuntime) {
-        if t.signalLost { t.signalLost = false; broadcast(t) { _ in .target(self.info(t)) } }
-        if t.running, let source = t.source {
-            t.running = false
+    // MARK: recording
+
+    private func record(_ session: Session, _ t: TargetRuntime, _ r: RecordRequest) {
+        guard config.recording?.enabled ?? true else { fail(session, "no_recording", "\(config.name) does not let viewers start or stop recordings"); return }
+        var chosen = t.displays
+        if let id = r.display {
+            guard let d = t.displays.first(where: { $0.id == id }) else {
+                fail(session, "no_display", "target \(t.config.id) has no display \(MatrixServer.displayName(id, limit: 40))"); return
+            }
+            chosen = [d]
+        }
+        // What the configuration says is always recorded stays recorded: that is the server owner's decision.
+        guard r.on || !t.config.record else { fail(session, "no_recording", "\(t.config.id) is always recorded; only the server's configuration can change that"); return }
+        let changing = chosen.filter { ($0.recorder != nil) != r.on }
+        guard !changing.isEmpty else { return }
+        log("\(who(session)): recording of \(changing.map(\.label).joined(separator: ", ")) \(r.on ? "started" : "stopped")")
+        changing.forEach(r.on ? startRecording : stopRecording)
+        announce(t)                 // everyone watching is told, not only whoever asked
+    }
+
+    private func startRecording(_ d: DisplayRuntime) {
+        guard d.recorder == nil else { return }
+        let recorder = StreamRecorder(store: recordings, target: d.target.config.id, display: d.id,
+                                      segment: (config.recording ?? RecordingConfig()).segmentMinutes * 60)
+        recorder.log = { [weak self] line in self?.log(line) }
+        recorder.onNeedKeyframe = { [weak self, weak d] in
+            self?.queue.async { if let self, let slot = d?.slots.values.first(where: \.recorded) { slot.recorderWaiting = true; self.requestKeyframe(slot) } }
+        }
+        d.recorder = recorder
+        attachRecorder(d)
+    }
+
+    /// Give a display's recorder a stream: the one its viewers already share, so that nothing is
+    /// encoded twice, or one started for the recorder when nobody is watching.
+    private func attachRecorder(_ d: DisplayRuntime) {
+        guard d.recorder != nil, listener != nil, !d.slots.values.contains(where: \.recorded) else { return }
+        d.recordAttachAt = hostMicros()
+        ensureSource(d)
+        guard let source = d.source else { return }             // no picture yet: the watchdog tries again
+        // 4:2:0 for preference, which every player reads.
+        var slot = [VideoCodec.hevc, .h264, .hevc422].lazy.compactMap { d.slots[EncoderSlot.key($0)] }.first
+        let shared = slot != nil
+        if slot == nil { slot = [VideoCodec.hevc, .h264].lazy.compactMap { try? self.makeSlot(d, $0, source: source) }.first }
+        guard let slot else { return }
+        slot.subscribers.insert(EncoderSlot.recorder)
+        d.slots[slot.key] = slot
+        syncEncoders(d)
+        launchSource(d)             // no-op if it is already running or starting
+        // A file begins at a keyframe: a new encoder opens with one, a running one is asked (and asked
+        // again by the watchdog, since requests are rate limited).
+        if shared { slot.recorderWaiting = true; requestKeyframe(slot) }
+    }
+
+    private func stopRecording(_ d: DisplayRuntime) {
+        guard let recorder = d.recorder else { return }
+        d.recorder = nil
+        for (key, slot) in d.slots where slot.recorded { drop(EncoderSlot.recorder, from: slot, key: key, of: d) }
+        recorder.finish()
+    }
+
+    private func stopVideo(_ d: DisplayRuntime) {
+        if d.signalLost { d.signalLost = false; announce(d.target) }
+        if d.running, let source = d.source {
+            d.running = false
             sourceWork.async { source.stop() }       // same serial queue as every start, so the order holds
         }
-        for slot in t.slots.values { slot.encoder.invalidate() }
-        t.slots.removeAll(); syncEncoders(t)
+        for slot in d.slots.values { slot.encoder.invalidate() }
+        d.slots.removeAll(); syncEncoders(d)
     }
 
     private func requestKeyframe(_ slot: EncoderSlot) {
@@ -1366,12 +1641,14 @@ public final class MatrixServer {
         slot.encoder.requestKeyframe()
     }
 
-    private func distribute(_ t: TargetRuntime, _ slot: EncoderSlot, _ frame: EncodedFrame) {
-        guard t.slots[slot.key] === slot else { return }
-        t.lastFrameAt = hostMicros()
+    private func distribute(_ d: DisplayRuntime, _ slot: EncoderSlot, _ frame: EncodedFrame) {
+        guard d.slots[slot.key] === slot else { return }
+        d.lastFrameAt = hostMicros()
         slot.seq &+= 1
         slot.bytesSinceUpdate += frame.data.count
-        if frame.isKeyframe { stats.keyframes += 1 }
+        if frame.isKeyframe { stats.keyframes += 1; slot.lastKeyframeAt = d.lastFrameAt; slot.recorderWaiting = false }
+        // The recorder takes the frame as the viewers get it, and writes it on a queue of its own.
+        if slot.recorded { d.recorder?.append(frame, stream: slot.stream, codec: slot.codec) }
         // The same bytes go to every viewer, except that a viewer resuming after a gap gets the discontinuity flag.
         var plain: Data?, resuming: Data?
         let base: UInt8 = frame.isKeyframe ? VideoFrame.flagKeyframe : 0
@@ -1379,7 +1656,7 @@ public final class MatrixServer {
             VideoFrame(stream: slot.stream, seq: slot.seq, ptsMicros: frame.ptsMicros, flags: flags, payload: frame.data).encode()
         }
         var needKeyframe = false
-        let now = t.lastFrameAt
+        let now = d.lastFrameAt
         for number in slot.subscribers {
             guard let s = sessions[number] else { continue }
             let waiting = s.awaitingKeyframe[slot.stream] ?? false

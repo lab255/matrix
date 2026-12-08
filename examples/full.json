@@ -11,6 +11,10 @@
     "url": "wss://matrix-relay.example.workers.dev",
     "secret": "change-me"
   },
+  "recording": {
+    "maxAgeDays": 14,
+    "maxGB": 50
+  },
   "targets": [
     {
       "id": "build-server",
@@ -26,7 +30,8 @@
         "kind": "capture",
         "device": "HD60"
       },
-      "power": true
+      "power": true,
+      "wakeMAC": "00:11:22:33:44:55"
     },
     {
       "id": "kiosk",
@@ -36,16 +41,27 @@
         "device": "USB3 Video"
       },
       "serial": "/dev/cu.usbserial-0002",
-      "layout": "de"
+      "layout": "de",
+      "record": true
     },
     {
       "id": "lab",
-      "name": "Lab machine (another tenant, view only)",
+      "name": "Lab machine (another tenant, view only, two monitors)",
       "tenant": "lab",
-      "source": {
-        "kind": "uvc",
-        "device": "0x1400000fd9006a"
-      },
+      "sources": [
+        {
+          "kind": "uvc",
+          "device": "0x1400000fd9006a",
+          "id": "left",
+          "name": "Left monitor"
+        },
+        {
+          "kind": "uvc",
+          "device": "0x1400000fd9006b",
+          "id": "right",
+          "name": "Right monitor"
+        }
+      ],
       "serial": null,
       "layout": "uk"
     }

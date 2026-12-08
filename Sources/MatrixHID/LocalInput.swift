@@ -6,7 +6,14 @@ import ApplicationServices
 /// turns each delivered report into macOS input events on one display. The controller, typing engine
 /// and paste work unchanged. Posting events needs the Accessibility permission; until it is granted
 /// the link reports the target as not listening, so clients show input as unavailable.
-public final class LocalInputLink: HIDLink {
+/// A link that drives a target with several displays, and must be told which one the person in
+/// control is looking at: pointer positions arrive relative to that display's picture.
+public protocol DisplaySelecting: AnyObject {
+    /// `index` counts the target's displays in configuration order. Safe to call from any thread.
+    func selectDisplay(_ index: Int)
+}
+
+public final class LocalInputLink: HIDLink, DisplaySelecting {
     private let bridge = SimulatedBridge(queueSize: 32, autoDrain: true)
     private let injector: MacEventInjector
     private var trustedCheckedAt = DispatchTime(uptimeNanoseconds: 0)
@@ -15,8 +22,16 @@ public final class LocalInputLink: HIDLink {
         set { bridge.onBytes = newValue }
     }
 
-    public init(displayID: CGDirectDisplayID) {
-        injector = MacEventInjector(displayID: displayID)
+    private let displays: [() -> CGDirectDisplayID]
+
+    public convenience init(displayID: CGDirectDisplayID) { self.init(displays: [{ displayID }]) }
+
+    /// - Parameter displays: one per display of the target, in configuration order. Each is asked
+    ///   again whenever its display is selected, since displays come and go.
+    public init(displays: [() -> CGDirectDisplayID]) {
+        precondition(!displays.isEmpty)
+        self.displays = displays
+        injector = MacEventInjector(displayID: displays[0]())
         bridge.recordsDelivered = false
         bridge.usbConfigured = LocalInputLink.trusted(prompt: false)
         bridge.onDeliver = { [injector] r in injector.apply(r) }
@@ -26,6 +41,11 @@ public final class LocalInputLink: HIDLink {
     @discardableResult
     public static func trusted(prompt: Bool) -> Bool {
         AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary)
+    }
+
+    public func selectDisplay(_ index: Int) {
+        guard displays.indices.contains(index) else { return }
+        injector.displayID = displays[index]()
     }
 
     public func write(_ data: Data) {
@@ -42,7 +62,14 @@ public final class LocalInputLink: HIDLink {
 /// Replays HID reports as CGEvents: keyboard reports are compared with the previous one to find the
 /// keys pressed and released, pointer reports move the cursor and press buttons on one display.
 final class MacEventInjector {
-    let displayID: CGDirectDisplayID
+    /// The display pointer positions refer to. Changed from the server's queue while reports are
+    /// applied on the link's.
+    var displayID: CGDirectDisplayID {
+        get { displayLock.lock(); defer { displayLock.unlock() }; return _displayID }
+        set { displayLock.lock(); _displayID = newValue; displayLock.unlock() }
+    }
+    private var _displayID: CGDirectDisplayID
+    private let displayLock = NSLock()
     private let source = CGEventSource(stateID: .hidSystemState)
     private var keyModifiers: UInt8 = 0
     private var keys = Set<UInt8>()
@@ -62,16 +89,20 @@ final class MacEventInjector {
     /// Modifier bits of the keyboard report (left ctrl, shift, alt, gui, then right) as virtual key codes.
     static let modifierKeys: [CGKeyCode] = [0x3B, 0x38, 0x3A, 0x37, 0x3E, 0x3C, 0x3D, 0x36]
 
-    init(displayID: CGDirectDisplayID) { self.displayID = displayID }
+    init(displayID: CGDirectDisplayID) { _displayID = displayID }
+
+    /// Where an absolute pointer position (0 to 32767 on each axis, across one display's picture)
+    /// is in the global coordinates of the desktop, given that display's bounds there.
+    static func point(x: UInt16, y: UInt16, in bounds: CGRect) -> CGPoint {
+        CGPoint(x: bounds.minX + min(1, Double(x) / 32767) * (bounds.width - 1), y: bounds.minY + min(1, Double(y) / 32767) * (bounds.height - 1))
+    }
 
     func apply(_ r: SimulatedBridge.Report) {
         let p = [UInt8](r.payload)
         switch r.type {
         case .keyboard where p.count == 7: keyboard(modifiers: p[0], keys: Array(p[1...6]))
         case .mouseAbs where p.count == 7:
-            let x = Double(UInt16(p[1]) | UInt16(p[2]) << 8), y = Double(UInt16(p[3]) | UInt16(p[4]) << 8)
-            let b = CGDisplayBounds(displayID)
-            let point = CGPoint(x: b.minX + min(1, x / 32767) * (b.width - 1), y: b.minY + min(1, y / 32767) * (b.height - 1))
+            let point = MacEventInjector.point(x: UInt16(p[1]) | UInt16(p[2]) << 8, y: UInt16(p[3]) | UInt16(p[4]) << 8, in: CGDisplayBounds(displayID))
             pointer(buttons: p[0], to: point, delta: nil, wheel: Int8(bitPattern: p[5]), pan: Int8(bitPattern: p[6]))
         case .mouseRel where p.count == 5:
             let dx = Int8(bitPattern: p[1]), dy = Int8(bitPattern: p[2])

@@ -26,6 +26,20 @@ public struct VideoInfo: Codable, Equatable, Sendable {
     public init(width: Int, height: Int, fps: Double) { self.width = width; self.height = height; self.fps = fps }
 }
 
+/// One picture of a target: a display of a Mac, or one capture card of a machine with several outputs.
+public struct DisplayInfo: Codable, Equatable, Sendable {
+    /// Configured identifier, unique within the target; what `subscribe` names.
+    public var id: String
+    public var name: String
+    /// Nil when this display has no video signal.
+    public var video: VideoInfo?
+    /// This display is being recorded on the server.
+    public var recording: Bool?
+    public init(id: String, name: String, video: VideoInfo?, recording: Bool? = nil) {
+        self.id = id; self.name = name; self.video = video; self.recording = recording
+    }
+}
+
 public struct TargetInfo: Codable, Equatable, Sendable {
     /// Numeric handle used in binary messages; stable for the life of the connection.
     public var tid: Int
@@ -47,10 +61,24 @@ public struct TargetInfo: Codable, Equatable, Sendable {
     public var audio: Bool
     /// The bridge is wired to the target's power and reset buttons, so `power` will work.
     public var power: Bool
+    // The fields below were added later and are optional, so that older peers still decode a target.
+    /// The server knows the target's network address, so `power` with `wake` will work.
+    public var wake: Bool?
+    /// A power cycle is running on the server: "off" (holding the power button), "wait" or "on"
+    /// (pressing it again). Absent when none is.
+    public var powerStep: String?
+    /// The target's displays, first the one `video` describes and `subscribe` shows by default.
+    public var displays: [DisplayInfo]?
+    /// `record` will work: the server lets clients start and stop recordings of this target.
+    public var canRecord: Bool?
+    /// At least one display of the target is being recorded on the server.
+    public var recording: Bool?
     public init(tid: Int, id: String, name: String, video: VideoInfo?, hid: Bool, hidReady: Bool, controller: String?, layout: String,
-                daemon: Bool = false, audio: Bool = false, power: Bool = false) {
+                daemon: Bool = false, audio: Bool = false, power: Bool = false, wake: Bool? = nil, powerStep: String? = nil,
+                displays: [DisplayInfo]? = nil, canRecord: Bool? = nil, recording: Bool? = nil) {
         self.tid = tid; self.id = id; self.name = name; self.video = video; self.hid = hid
         self.hidReady = hidReady; self.controller = controller; self.layout = layout; self.daemon = daemon; self.audio = audio; self.power = power
+        self.wake = wake; self.powerStep = powerStep; self.displays = displays; self.canRecord = canRecord; self.recording = recording
     }
 }
 
@@ -74,23 +102,40 @@ public struct Subscribe: Codable, Equatable, Sendable {
     public var tid: Int
     /// Codecs the client can decode, most preferred first.
     public var codecs: [VideoCodec]
-    public init(tid: Int, codecs: [VideoCodec]) { self.tid = tid; self.codecs = codecs }
+    /// Which of the target's displays to show (a `DisplayInfo.id`); nil is the first.
+    public var display: String?
+    public init(tid: Int, codecs: [VideoCodec], display: String? = nil) { self.tid = tid; self.codecs = codecs; self.display = display }
 }
 
 public struct StreamInfo: Codable, Equatable, Sendable {
     public var tid: Int, stream: Int
     public var codec: VideoCodec
     public var width: Int, height: Int, fps: Double
-    public init(tid: Int, stream: Int, codec: VideoCodec, width: Int, height: Int, fps: Double) {
-        self.tid = tid; self.stream = stream; self.codec = codec; self.width = width; self.height = height; self.fps = fps
+    /// The display this stream shows (a `DisplayInfo.id`).
+    public var display: String?
+    public init(tid: Int, stream: Int, codec: VideoCodec, width: Int, height: Int, fps: Double, display: String? = nil) {
+        self.tid = tid; self.stream = stream; self.codec = codec; self.width = width; self.height = height; self.fps = fps; self.display = display
     }
 }
 
 public struct PowerAction: Codable, Equatable, Sendable {
     public var tid: Int
-    /// "press" (a short press of the power button), "hold" (held until the machine cuts power) or "reset".
+    /// "press" (a short press of the power button), "hold" (held until the machine cuts power), "reset",
+    /// "cycle" (hold, wait, press: off and on again, run by the server), "cancel" (stop a cycle that
+    /// is running) or "wake" (a Wake-on-LAN packet).
     public var action: String
-    public init(tid: Int, action: String) { self.tid = tid; self.action = action }
+    /// Must be true for "cycle": the person was asked and said yes.
+    public var confirm: Bool?
+    public init(tid: Int, action: String, confirm: Bool? = nil) { self.tid = tid; self.action = action; self.confirm = confirm }
+}
+
+/// Client to server: start or stop recording a target on the server.
+public struct RecordRequest: Codable, Equatable, Sendable {
+    public var tid: Int
+    public var on: Bool
+    /// One display (a `DisplayInfo.id`); nil is every display of the target.
+    public var display: String?
+    public init(tid: Int, on: Bool, display: String? = nil) { self.tid = tid; self.on = on; self.display = display }
 }
 
 public struct AudioInfo: Codable, Equatable, Sendable {
@@ -226,6 +271,7 @@ public enum ControlMessage: Equatable, Sendable {
     case audioSubscribe(TargetRef)
     case audioUnsubscribe(TargetRef)
     case power(PowerAction)
+    case record(RecordRequest)
     // server -> client
     case audio(AudioInfo)
     case audioEnd(TargetRef)
@@ -257,7 +303,7 @@ public enum ControlMessage: Equatable, Sendable {
         case .clipboardSet: return "clipboard.set"
         case .audioSubscribe: return "audio.subscribe"; case .audioUnsubscribe: return "audio.unsubscribe"
         case .audio: return "audio"; case .audioEnd: return "audio.end"
-        case .power: return "power"
+        case .power: return "power"; case .record: return "record"
         case .error: return "error"; case .ping: return "ping"; case .pong: return "pong"
         }
     }
@@ -285,6 +331,7 @@ extension ControlMessage: Codable {
              .audioSubscribe(let p), .audioUnsubscribe(let p), .audioEnd(let p): try p.encode(to: encoder)
         case .audio(let p): try p.encode(to: encoder)
         case .power(let p): try p.encode(to: encoder)
+        case .record(let p): try p.encode(to: encoder)
         case .controlRequest(let p): try p.encode(to: encoder)
         case .paste(let p): try p.encode(to: encoder)
         case .videoAck(let p): try p.encode(to: encoder)
@@ -332,6 +379,7 @@ extension ControlMessage: Codable {
         case "audio": self = .audio(try AudioInfo(from: decoder))
         case "audio.end": self = .audioEnd(try TargetRef(from: decoder))
         case "power": self = .power(try PowerAction(from: decoder))
+        case "record": self = .record(try RecordRequest(from: decoder))
         case "error": self = .error(try ErrorInfo(from: decoder))
         case "ping": self = .ping(try Ping(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))

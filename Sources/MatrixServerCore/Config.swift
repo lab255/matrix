@@ -20,8 +20,79 @@ public struct SourceConfig: Codable, Equatable, Sendable {
     public var still: Bool?
     /// For "screen": draw the mouse pointer into the picture (default true).
     public var cursor: Bool?
-    public init(kind: String, width: Int? = nil, height: Int? = nil, fps: Double? = nil, format: String? = nil, path: String? = nil, device: String? = nil, calm: Bool? = nil) {
+    /// For a target with several displays: this one's identifier (default: its position, "0", "1", …)
+    /// and the name viewers show for it (default "Display 1", "Display 2", …).
+    public var id: String?
+    public var name: String?
+    /// For a display of a target driven through a HID bridge: the part of the bridge's absolute
+    /// pointer space this display occupies. Nil is all of it.
+    public var pointer: PointerRegion?
+    public init(kind: String, width: Int? = nil, height: Int? = nil, fps: Double? = nil, format: String? = nil, path: String? = nil, device: String? = nil, calm: Bool? = nil,
+                id: String? = nil, name: String? = nil, pointer: PointerRegion? = nil) {
         self.kind = kind; self.width = width; self.height = height; self.fps = fps; self.format = format; self.path = path; self.device = device; self.calm = calm
+        self.id = id; self.name = name; self.pointer = pointer
+    }
+}
+
+/// A rectangle within a HID bridge's absolute pointer space, in fractions of its width and height.
+/// The bridge is one absolute pointing device, and the target's system spreads it over a single
+/// area: usually the primary display, on some systems the whole desktop. A display that is part of
+/// that area says which part, so that a pointer position on its picture lands where it shows.
+public struct PointerRegion: Codable, Equatable, Sendable {
+    public var x: Double, y: Double, width: Double, height: Double
+    public init(x: Double, y: Double, width: Double, height: Double) { self.x = x; self.y = y; self.width = width; self.height = height }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        x = try c.decode(Double.self, forKey: .x); y = try c.decode(Double.self, forKey: .y)
+        width = try c.decode(Double.self, forKey: .width); height = try c.decode(Double.self, forKey: .height)
+        guard x >= 0, y >= 0, width > 0, height > 0, x + width <= 1.000001, y + height <= 1.000001 else {
+            throw DecodingError.dataCorruptedError(forKey: .x, in: c, debugDescription: "a pointer region must lie within 0 to 1 on both axes")
+        }
+    }
+
+    /// Where a position on this display's picture (0 to 32767 on each axis) is in the bridge's space.
+    public func map(x px: UInt16, y py: UInt16) -> (x: UInt16, y: UInt16) {
+        func axis(_ v: UInt16, _ origin: Double, _ extent: Double) -> UInt16 {
+            UInt16(max(0, min(32767, ((origin + min(1, Double(v) / 32767) * extent) * 32767).rounded())))
+        }
+        return (axis(px, x, width), axis(py, y, height))
+    }
+}
+
+/// Recording of targets' video on the server (see `StreamRecorder`).
+public struct RecordingConfig: Codable, Equatable, Sendable {
+    /// Clients with control access may start and stop recordings. Targets with `"record": true`
+    /// are recorded either way.
+    public var enabled: Bool
+    /// Where the files go. Nil is `recordings` in the server's state directory.
+    public var dir: String?
+    /// Recordings older than this many days are deleted; 0 keeps them whatever their age.
+    public var maxAgeDays: Double
+    /// When all recordings together exceed this many gigabytes the oldest are deleted; 0 sets no limit.
+    public var maxGB: Double
+    /// A recording continues in a new file after this many minutes, so that old parts can be deleted.
+    public var segmentMinutes: Double
+    /// A stream being recorded gets a keyframe this often (seconds), which is where playback can
+    /// seek to and where a new file can begin.
+    public var keyframeSeconds: Double
+
+    public init(enabled: Bool = true, dir: String? = nil, maxAgeDays: Double = 30, maxGB: Double = 20, segmentMinutes: Double = 10, keyframeSeconds: Double = 10) {
+        self.enabled = enabled; self.dir = dir; self.maxAgeDays = maxAgeDays; self.maxGB = maxGB
+        self.segmentMinutes = segmentMinutes; self.keyframeSeconds = keyframeSeconds
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = RecordingConfig()
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        dir = try c.decodeIfPresent(String.self, forKey: .dir)
+        maxAgeDays = try c.decodeIfPresent(Double.self, forKey: .maxAgeDays) ?? d.maxAgeDays
+        maxGB = try c.decodeIfPresent(Double.self, forKey: .maxGB) ?? d.maxGB
+        segmentMinutes = try c.decodeIfPresent(Double.self, forKey: .segmentMinutes) ?? d.segmentMinutes
+        keyframeSeconds = try c.decodeIfPresent(Double.self, forKey: .keyframeSeconds) ?? d.keyframeSeconds
+        guard maxAgeDays >= 0, maxGB >= 0, segmentMinutes > 0, keyframeSeconds > 0 else {
+            throw DecodingError.dataCorruptedError(forKey: .enabled, in: c, debugDescription: "recording limits cannot be negative, and segmentMinutes and keyframeSeconds must be above 0")
+        }
     }
 }
 
@@ -39,7 +110,14 @@ public struct TargetConfig: Codable, Equatable, Sendable {
     public var id: String
     public var name: String
     public var tenant: String
-    public var source: SourceConfig
+    /// The target's displays, at least one: a Mac's screens, or one capture card per video output.
+    /// Written as `"source": {…}` for one and `"sources": [{…}, …]` for several.
+    public var sources: [SourceConfig]
+    /// The first display, which is the whole target when it has only one.
+    public var source: SourceConfig {
+        get { sources[0] }
+        set { sources[0] = newValue }
+    }
     /// Serial device of the HID bridge, "sim" for the built-in simulator, "local" for this Mac's own
     /// keyboard and pointer (with a "screen" source), or nil for view-only.
     public var serial: String?
@@ -49,20 +127,81 @@ public struct TargetConfig: Codable, Equatable, Sendable {
     public var audio: AudioConfig?
     /// The HID bridge's power and reset lines are wired to this target's front-panel header.
     public var power: Bool
+    /// The target's network card, for Wake-on-LAN; nil if it cannot be woken that way.
+    public var wakeMAC: MACAddress?
+    /// Where to send the wake packet, for example "192.168.1.255". Nil is every network this host is on.
+    public var wakeBroadcast: String?
+    /// Record every display of this target for as long as the server runs.
+    public var record: Bool
+
     public init(id: String, name: String, tenant: String = ServerConfig.defaultTenant, source: SourceConfig, serial: String? = nil, layout: String = "us",
-                audio: AudioConfig? = nil, power: Bool = false) {
-        self.id = id; self.name = name; self.tenant = tenant; self.source = source; self.serial = serial; self.layout = layout; self.audio = audio; self.power = power
+                audio: AudioConfig? = nil, power: Bool = false, wakeMAC: MACAddress? = nil, wakeBroadcast: String? = nil, record: Bool = false) {
+        self.init(id: id, name: name, tenant: tenant, sources: [source], serial: serial, layout: layout, audio: audio, power: power,
+                  wakeMAC: wakeMAC, wakeBroadcast: wakeBroadcast, record: record)
     }
+    /// - Parameter sources: must not be empty.
+    public init(id: String, name: String, tenant: String = ServerConfig.defaultTenant, sources: [SourceConfig], serial: String? = nil, layout: String = "us",
+                audio: AudioConfig? = nil, power: Bool = false, wakeMAC: MACAddress? = nil, wakeBroadcast: String? = nil, record: Bool = false) {
+        precondition(!sources.isEmpty, "a target needs at least one source")
+        self.id = id; self.name = name; self.tenant = tenant; self.sources = sources; self.serial = serial; self.layout = layout; self.audio = audio; self.power = power
+        self.wakeMAC = wakeMAC; self.wakeBroadcast = wakeBroadcast; self.record = record
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, tenant, source, sources, serial, layout, audio, power, wakeMAC, wakeBroadcast, record }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
         tenant = try c.decodeIfPresent(String.self, forKey: .tenant) ?? ServerConfig.defaultTenant
-        source = try c.decode(SourceConfig.self, forKey: .source)
+        if let several = try c.decodeIfPresent([SourceConfig].self, forKey: .sources) {
+            guard !c.contains(.source) else {
+                throw DecodingError.dataCorruptedError(forKey: .sources, in: c, debugDescription: "target \(id): give either \"source\" or \"sources\", not both")
+            }
+            guard !several.isEmpty else {
+                throw DecodingError.dataCorruptedError(forKey: .sources, in: c, debugDescription: "target \(id): \"sources\" is empty")
+            }
+            sources = several
+        } else {
+            sources = [try c.decode(SourceConfig.self, forKey: .source)]
+        }
         serial = try c.decodeIfPresent(String.self, forKey: .serial)
         layout = try c.decodeIfPresent(String.self, forKey: .layout) ?? "us"
         audio = try c.decodeIfPresent(AudioConfig.self, forKey: .audio)
         power = try c.decodeIfPresent(Bool.self, forKey: .power) ?? false
+        wakeMAC = try c.decodeIfPresent(MACAddress.self, forKey: .wakeMAC)
+        wakeBroadcast = try c.decodeIfPresent(String.self, forKey: .wakeBroadcast)
+        record = try c.decodeIfPresent(Bool.self, forKey: .record) ?? false
+        if let b = wakeBroadcast, !WakeOnLAN.isIPv4(b) {
+            throw DecodingError.dataCorruptedError(forKey: .wakeBroadcast, in: c, debugDescription: "target \(id): \"\(b)\" is not an IPv4 broadcast address")
+        }
+        let ids = sources.indices.map(displayID)
+        guard Set(ids).count == ids.count else {
+            throw DecodingError.dataCorruptedError(forKey: .sources, in: c, debugDescription: "target \(id): two displays share an id")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id); try c.encode(name, forKey: .name); try c.encode(tenant, forKey: .tenant)
+        // One display is written the way it always was, so that an older server reads the file too.
+        if sources.count == 1 { try c.encode(sources[0], forKey: .source) } else { try c.encode(sources, forKey: .sources) }
+        try c.encodeIfPresent(serial, forKey: .serial); try c.encode(layout, forKey: .layout)
+        try c.encodeIfPresent(audio, forKey: .audio); try c.encode(power, forKey: .power)
+        try c.encodeIfPresent(wakeMAC, forKey: .wakeMAC); try c.encodeIfPresent(wakeBroadcast, forKey: .wakeBroadcast)
+        if record { try c.encode(record, forKey: .record) }
+    }
+
+    /// The identifier and name viewers know display `index` by.
+    public func displayID(_ index: Int) -> String { sources[index].id ?? String(index) }
+    public func displayName(_ index: Int) -> String { sources[index].name ?? "Display \(index + 1)" }
+
+    /// This target with display `index` as its only source. Source factories are given this, so
+    /// one that builds `source` builds the right display without knowing there are others.
+    public func display(_ index: Int) -> TargetConfig {
+        var one = self
+        one.sources = [sources[index]]
+        return one
     }
 }
 
@@ -100,6 +239,8 @@ public struct ServerConfig: Codable, Equatable, Sendable {
     public var tls: TLSConfig?
     /// When set, the server also dials out to this relay so clients can reach it without an inbound port.
     public var relay: RelayConfig?
+    /// Limits and location for recordings; nil is the defaults (see `RecordingConfig`).
+    public var recording: RecordingConfig?
 
     public init(name: String = "matrix", port: UInt16 = ServerConfig.defaultPort, bitrate: Int = 20_000_000, typingInterval: Double = 0.008,
                 targets: [TargetConfig], httpPort: UInt16? = nil, webDir: String? = nil, tls: TLSConfig? = nil) {
@@ -117,6 +258,26 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         webDir = try c.decodeIfPresent(String.self, forKey: .webDir)
         tls = try c.decodeIfPresent(TLSConfig.self, forKey: .tls)
         relay = try c.decodeIfPresent(RelayConfig.self, forKey: .relay)
+        recording = try c.decodeIfPresent(RecordingConfig.self, forKey: .recording)
+    }
+
+    /// Replace each "screen" source whose `device` is "all" by one source per display in `displays`
+    /// (identifier and name, main display first), so that one configuration fits whatever is plugged
+    /// in when the server starts. With no display to be found, the main display stands in.
+    public func expandingScreens(_ displays: [(id: UInt32, name: String)]) -> ServerConfig {
+        var out = self
+        for i in out.targets.indices {
+            out.targets[i].sources = out.targets[i].sources.flatMap { s -> [SourceConfig] in
+                guard s.kind == "screen", s.device == "all" else { return [s] }
+                guard !displays.isEmpty else { var one = s; one.device = "main"; return [one] }
+                return displays.map { d in
+                    var one = s
+                    one.device = String(d.id); one.id = String(d.id); one.name = d.name
+                    return one
+                }
+            }
+        }
+        return out
     }
 }
 
