@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Install Matrix on this Mac so it shares its own screen, keyboard and pointer, and keep it
+# Install Matrix on this Mac so it shares its own screen (every display connected), keyboard and pointer, and keep it
 # running in the logged-in user's session (a LaunchAgent: screen capture needs a GUI session).
 #
 #   scripts/install-host [path/to/Matrix.app]     install or update, then print pairing links
@@ -91,7 +91,7 @@ cat > "$state/server.json" <<JSON
   "port": $port,
   "bitrate": 20000000$tls,
   "targets": [
-    { "id": "screen", "name": "$name", "source": { "kind": "screen", "device": "main" }, "serial": "local", "layout": "us" }
+    { "id": "screen", "name": "$name", "source": { "kind": "screen", "device": "all" }, "serial": "local", "layout": "us" }
   ]
 }
 JSON

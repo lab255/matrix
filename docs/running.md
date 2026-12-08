@@ -24,7 +24,7 @@ scripts/demo examples/hd60.json    # the same with the capture card (macOS will 
 matrix-server [--config file.json] [--state-dir ~/.matrix/server] [--port 7341] [--http-port n]
               [--host name-or-address] [--web-dir web] [--tls-p12 file --tls-password pw]
               [--relay wss://relay.example [--relay-secret s]] [--tenant name] [--bitrate n]
-              [--log file] [--calm]
+              [--screen [--display n]] [--log file] [--calm]
 matrix-server --list-devices | --list-clients | --unpair <key prefix or name>
 ```
 
@@ -58,7 +58,11 @@ and the log carries pairing links. To let a paired client watch without controll
 A Mac can also serve itself, without a capture card or HID bridge: a target with
 `"source": { "kind": "screen" }` streams one of its displays (`"device"`: `"main"`, a display index
 or a CGDirectDisplayID), and `"serial": "local"` sends the viewer's keyboard and pointer to it as
-macOS input events. `--serve --screen` does this without a configuration file.
+macOS input events. `"device": "all"` stands for every display connected when the server starts,
+each offered as a display of the one target, named as macOS names it; viewers pick which to
+watch, and the pointer goes to the one the controller is watching. `install-host` writes that, and
+`--serve --screen` does the same without a configuration file (`--display n` for one display
+only). A display plugged in later is offered after the server restarts.
 
 ```
 scripts/bundle
@@ -126,16 +130,95 @@ Give each capture card its own USB 3 port: uncompressed 1080p60 is about 2 Gbit/
 | `source.format` | Pixel format: `yuvs` (4:2:2, sharper coloured text) or `420v`. Omit to prefer 4:2:2. |
 | `source.width`, `height`, `fps` | Optional constraints for `uvc`; size of the pattern for `test` |
 | `source.path` | For `file`: a recording made by `spikes/loopback --record` |
+| `sources` | In place of `source`, for a target with several displays: a list of sources, one per display (see below). Each may have an `id` (default its position: `"0"`, `"1"`, …), a `name` shown in viewers (default `Display 1`, …) and a `pointer` region. |
 | `serial` | Serial device of the HID bridge, `"sim"` for the built-in simulator, or `null` for view-only |
 | `layout` | Keyboard layout the target is set to, used by paste-by-typing: `us`, `uk` or `de` |
 | `audio` | Sound to offer with the target: `{ "kind": "capture", "device": "HD60" }` for a capture card's HDMI audio (macOS asks for microphone access), or `{ "kind": "tone" }` for a test tone. Omit for none. |
 | `power` | `true` when the bridge's power and reset lines are wired to the target's front-panel header (see below). Enables the power buttons in the clients. |
+| `wakeMAC` | The target's network hardware address, `aa:bb:cc:dd:ee:ff`, for Wake-on-LAN. Enables Wake in the clients. |
+| `wakeBroadcast` | Where to send the wake packet, for example `192.168.1.255`. Default: the broadcast address of every network the server is on. |
+| `record` | `true` to record the target's picture for as long as the server runs (see Recording). |
+| `recording` | Top level: `{ "enabled": true, "dir": "…", "maxAgeDays": 30, "maxGB": 20, "segmentMinutes": 10, "keyframeSeconds": 10 }`, all optional (see Recording). |
 | `tenant` | Targets are only visible to clients paired for the same tenant. Default `default`. |
 | `typingInterval` | Seconds between keyboard reports during a paste. Raise it if a target drops characters. |
 
-`examples/full.json` shows several targets, tenants, TLS and a relay together. The links a
+`examples/full.json` shows several targets, tenants, TLS, a relay, two displays, Wake-on-LAN and
+recording together. The links a
 server prints pair clients into the `default` tenant; start it with `--tenant <name>` to issue
 links for another one.
+
+### Several displays
+
+A machine with two video outputs gets one capture card per output, as two sources of one target:
+
+```json
+{
+  "id": "workstation",
+  "name": "Workstation",
+  "sources": [
+    { "kind": "uvc", "device": "HD60", "id": "left", "name": "Left monitor" },
+    { "kind": "uvc", "device": "Cam Link", "id": "right", "name": "Right monitor" }
+  ],
+  "serial": "/dev/cu.usbserial-0001"
+}
+```
+
+Viewers show one display at a time and switch between them. Only displays somebody is watching
+are captured and encoded. `"source": { … }` remains the way to write a target with one display.
+
+The HID bridge is one absolute pointing device, and the target's operating system decides what it
+covers. Usually that is the primary display: the pointer then follows the picture exactly on that
+display, and on the others relative pointer mode ("Capture pointer") is the way to work. If the
+target maps the device across its whole desktop instead, say which part each display is, in
+fractions of the desktop's width and height, and the pointer follows on all of them:
+
+```json
+"sources": [
+  { "kind": "uvc", "device": "HD60", "pointer": { "x": 0, "y": 0, "width": 0.5, "height": 1 } },
+  { "kind": "uvc", "device": "Cam Link", "pointer": { "x": 0.5, "y": 0, "width": 0.5, "height": 1 } }
+]
+```
+
+### Wake-on-LAN and power cycle
+
+With `"wakeMAC": "aa:bb:cc:dd:ee:ff"` on a target, clients with control access can wake it: the
+server broadcasts the Wake-on-LAN packet (UDP ports 9 and 7) on each of its networks. The target
+must be on the same network segment as the server, wired, with Wake-on-LAN enabled in its firmware
+and operating system. If the server has several networks and only one should carry the packet,
+set `"wakeBroadcast"` to that network's broadcast address.
+
+With `"power": true` (the bridge wired to the front-panel header, see HID bridge below), clients
+also offer a power cycle: the power button held for 6 s, a 4 s pause, then a short press. The
+server times the steps itself, so it finishes even if the viewer that started it goes away; it
+can be cancelled before the machine is switched on again. Power actions and wakes are written to
+the server's log with the name of the client that asked.
+
+### Recording
+
+The server can record what a target shows, as MP4 files of the same encoded video the viewers
+get (no sound). Either a client with control access starts and stops it, or a target with
+`"record": true` is recorded for as long as the server runs, viewers or not, and cannot be stopped
+by clients. Every viewer of a target that is being recorded is shown that it is.
+
+Files go to `recordings/` in the state directory (`~/.matrix/server/recordings`), or to
+`recording.dir`, named `<target>_<display>_<UTC time>.mp4`. A recording continues in a new file
+every `segmentMinutes` (10), and whenever the picture changes size. The oldest files are deleted
+once they are older than `maxAgeDays` (30) or all files together exceed `maxGB` (20); 0 turns a
+limit off. `"recording": { "enabled": false }` stops clients from starting recordings; targets
+with `"record": true` are recorded regardless.
+
+The recording shares the stream of whoever is watching, so it has their picture quality: if
+several viewers are on slow connections and the server lowers the stream's bitrate or size for
+them, the recording is lower too (a single slow viewer is moved to a stream of its own instead).
+With nobody watching it is recorded at full quality.
+
+Treat recordings as sensitive. They show everything that was on the screen, including passwords
+typed or pasted into a field that displays them. Text sent with paste or the clipboard is never
+written to a recording or to the log, only its effect on the picture. The files are **not
+encrypted** by Matrix: the directory is created with mode 0700 and each file 0600, so other
+accounts on the server cannot read them, and FileVault protects them when the Mac is off. Anyone
+who can read the server account's files can read them; if `recording.dir` points to an external
+or network volume, make sure that volume is encrypted and honours permissions.
 
 ### Browsers and TLS
 

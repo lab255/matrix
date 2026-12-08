@@ -165,7 +165,7 @@ the life of the connection.
 | `pair.commit` | `round`, `c` (hex) | Client to server, round `i` of 20: `c` = SHA-384(`matrix pair passkey v1` ‖ `h` ‖ client key ID ‖ server key ID ‖ `i` (1 byte) ‖ bit `i` of the typed code (1 byte) ‖ `n`), with `n` 32 fresh random bytes and `h` the handshake hash of this session. |
 | `pair.bit` | `round`, `bit` | Server to client: bit `round` of the code on its screen, sent only after that round's commitment. |
 | `pair.open` | `round`, `n` (hex) | Client to server: opens the commitment, sent only if the server's bit equals the client's. The server recomputes `c`; a mismatch (or any message out of order) is `error` `bad_code` and spends the code. After round 19 the client is paired and gets `welcome`. A client whose bit differs stops and sends nothing more. |
-| `subscribe` | `tid`, `codecs` (most preferred first) | Start video for a target. Replaces any earlier subscription to it. |
+| `subscribe` | `tid`, `codecs` (most preferred first), `display`? | Start video for one display of a target: the one whose `id` is `display`, or the first without it. Replaces any earlier subscription to the target, so switching displays is subscribing again. An unknown `display` is `error` `no_display` and changes nothing. |
 | `unsubscribe` | `tid` | Stop video. Answered with `stream.end`. |
 | `keyframe` | `tid` | Ask for a keyframe (rate limited by the server). |
 | `control.request` | `tid`, `force` | Ask to become the controller. `force` takes control from another client. |
@@ -173,7 +173,8 @@ the life of the connection.
 | `paste` | `tid`, `text`, `dryRun` | Type text on the target. A dry run only reports what cannot be typed. |
 | `paste.cancel` | `tid` | Stop a paste in progress. |
 | `clipboard.set` | `tid`, `text` | Put text on the target's clipboard through the target-side daemon. Fails with `no_daemon` when the target object's `daemon` is false. |
-| `power` | `tid`, `action` | Press the target's power button (`press`), hold it until the machine switches off (`hold`), or press reset (`reset`). Needs control; fails with `no_power` when the target object's `power` is false. |
+| `power` | `tid`, `action`, `confirm`? | Press the target's power button (`press`), hold it until the machine switches off (`hold`), press reset (`reset`), switch it off and on again (`cycle`, which needs `confirm: true`), stop a cycle that is running (`cancel`), or send a Wake-on-LAN packet (`wake`). See [Power and wake](#power-and-wake). |
+| `record` | `tid`, `on`, `display`? | Start or stop recording the target's picture on the server: one display, or all of them without `display`. Needs control access. See [Recording](#recording). |
 | `audio.subscribe` | `tid` | Start audio for a target (independent of video). Fails with `no_audio` when the target object's `audio` is false. |
 | `audio.unsubscribe` | `tid` | Stop audio. Answered with `audio.end`. |
 | `video.ack` | `stream`, `seq` | Sent for every frame as it is received. The server measures how far behind the client is from these, and adapts bitrate and frame rate to it. |
@@ -184,8 +185,8 @@ the life of the connection.
 | `t` | Fields | Meaning |
 |---|---|---|
 | `welcome` | `v`, `server`, `clientId`, `tenant`, `targets` | Sent once after a valid `hello`. |
-| `target` | a target object | A target changed (signal, HID state, controller). |
-| `stream` | `tid`, `stream`, `codec`, `width`, `height`, `fps` | Video for `tid` follows on the video channel with this stream number. |
+| `target` | a target object | A target changed (signal, HID state, a power cycle's progress, recording). Sent to every client that can see the target. |
+| `stream` | `tid`, `stream`, `codec`, `width`, `height`, `fps`, `display`? | Video for `tid` follows on the video channel with this stream number. `display` is the `id` of the display it shows. |
 | `stream.end` | `tid` | No more video for `tid`. |
 | `audio` | `tid`, `stream`, `codec` (`opus`), `sampleRate` (48000), `channels` (2) | Audio for `tid` follows on the audio channel with this stream number. |
 | `audio.end` | `tid` | No more audio for `tid`. |
@@ -194,10 +195,21 @@ the life of the connection.
 | `leds` | `tid`, `leds` | Target keyboard LEDs: 1 Num Lock, 2 Caps Lock, 4 Scroll Lock. |
 | `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. Sent only to a client that held control of the target continuously from the text's first byte to its end; otherwise (nobody in control, or any change of controller during the text, including release and retake) the whole text is discarded and never sent later. |
 | `pong` | `id`, `ts` (echo), `st` | `st` is the server clock in microseconds, the clock used by video timestamps. |
-| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `rate_limited`, `bad_code`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
+| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `rate_limited`, `bad_code`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `no_wake`, `confirm`, `no_display`, `no_recording`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
 
 A target object: `tid`, `id`, `name`, `video`? (`width`, `height`, `fps`; absent without a signal),
 `hid`, `hidReady`, `controller`? (a `clientId`), `layout`, `daemon` (the clipboard daemon has been heard from), `audio` (the target has sound), `power` (its power and reset buttons can be pressed).
+
+These fields were added later. A server that predates them leaves them out, and a client must
+treat an absent one as "no" (or, for `displays`, as one display described by `video`):
+
+| Field | Meaning |
+|---|---|
+| `wake`? | `power` with `wake` will work: the server knows the target's network address. |
+| `powerStep`? | A power cycle is running: `off` (the button is held), `wait`, or `on` (the button is pressed again). Absent when none is. |
+| `displays`? | The target's displays, in order: each `id`, `name`, `video`? (as above; absent without a signal) and `recording`?. `video` of the target is the first display's. |
+| `canRecord`? | `record` will work: the server lets clients start and stop recordings. |
+| `recording`? | At least one display of the target is being recorded. |
 
 Codecs: `hevc422` (HEVC Main 4:2:2 10), `hevc` (HEVC Main 4:2:0), `h264` (H.264 High 4:2:0).
 
@@ -274,7 +286,7 @@ type u8 | tid u16 | fields
 |---|---|---|
 | 1 | key down | `usage u16`: USB HID keyboard-page usage, modifiers included (0xE0 to 0xE7) |
 | 2 | key up | `usage u16` |
-| 3 | pointer, absolute | `x u16`, `y u16`: 0 to 32767 across the target's screen |
+| 3 | pointer, absolute | `x u16`, `y u16`: 0 to 32767 across the display the controller is subscribed to (the first, if none) |
 | 4 | pointer, relative | `dx i16`, `dy i16` |
 | 5 | buttons | `mask u8`: full state; bit 0 left, 1 right, 2 middle, 3 back, 4 forward |
 | 6 | wheel | `dy i16`, `dx i16`: 1/120ths of a detent; positive is up and right |
@@ -288,8 +300,86 @@ configured layout.
 When control of a target changes hands, the server releases every key and button on it first.
 
 A client whose record on the server says `"access": "view"` can watch and listen but not take
-control: `control.request`, `paste`, `clipboard.set` and `power` are answered with `error`
-`no_control`, and its input is dropped like anyone's who is not the controller.
+control: `control.request`, `paste`, `clipboard.set`, `power` (every action, `wake` included) and
+`record` are answered with `error` `no_control`, and its input is dropped like anyone's who is
+not the controller.
+
+## Displays
+
+A target has one display or several: the screens of a Mac that shares itself, or one capture
+card for each video output of another machine. The target object lists them, and a client watches
+one at a time. Each display has its own source and its own encoders, which run only while
+somebody watches it (or it is being recorded), so displays nobody looks at cost nothing.
+
+`subscribe` without `display` shows the first, which is all a client that knows nothing of
+displays ever asks for; such a client keeps working unchanged.
+
+An absolute pointer position is relative to the display the controller is subscribed to. What
+the server does with it depends on how the target is driven:
+
+- **A Mac sharing its own screen** (`"serial": "local"`): the position is placed within that
+  display's bounds on the desktop, so the pointer lands where it was aimed on any display.
+- **A HID bridge**: the bridge is a single absolute pointing device, and the target's operating
+  system decides what area it covers: usually the primary display alone, on some systems the whole
+  desktop. The server cannot know which. By default a position is passed through unchanged, which
+  is right for the display that area corresponds to (the primary one, as a rule) and wrong for the
+  others; use relative pointer mode there. Where the device does cover the whole desktop, the
+  configuration can say which part of it each display is (`pointer` on the source, see
+  running.md), and positions are then scaled into that part.
+
+Relative movement, buttons, the wheel and keys are not tied to a display.
+
+## Power and wake
+
+`power` acts on the machine itself, so every action needs control access (`"access": "view"`
+clients get `no_control`). Beyond that:
+
+| Action | Needs | What happens |
+|---|---|---|
+| `press`, `hold`, `reset` | to be the controller; `power` true | One pulse on the bridge's power or reset line (250 ms, 6 s, 250 ms). Clients choose the action, never the duration. |
+| `cycle` | to be the controller; `power` true; `confirm: true` | Off and on again: the power button is held for 6 s, left alone for 4 s, then pressed for 250 ms. |
+| `cancel` | to be the controller | Stops a running cycle before its next step. |
+| `wake` | control access; `wake` true | A Wake-on-LAN magic packet for the target's configured hardware address: UDP to ports 9 and 7, broadcast on each of the server's local networks (or to the configured broadcast address). |
+
+A power cycle is timed by the server, not the client: once started it runs to the end even if
+the client that asked for it disconnects or loses control, so a dropped connection cannot leave
+the machine switched off. Its progress is `powerStep` in the target object, sent to everyone
+watching. While one runs, `press`, `hold`, `reset` and `cycle` are refused with `busy`. `cancel`
+stops it where it is: during `off` the hold already under way still completes (the bridge ends a
+pulse by itself and cannot be told to stop one), but the machine is not switched on again; during
+`wait` nothing more is pressed. `cycle` without `confirm: true` is refused with `error`
+`confirm`: the flag says a person was asked, and keeps a client from switching a machine off by
+sending one wrong word.
+
+`wake` needs control access but not control itself. The button presses are tied to the
+controller because they interrupt whoever is working on the machine. A wake packet cannot do
+that: it does nothing to a machine that is running, and a machine that is asleep or off has
+nobody at its keyboard and often no working HID bridge to take control of. It is still more than
+watching (it changes the machine's state and puts traffic on the server's network), so view-only
+clients may not send it, and the server sends at most one per target per second. `wake` when the
+target object's `wake` is false, or when the packet cannot be sent, is `error` `no_wake`.
+
+The server logs every power action and wake with the client's id and name.
+
+## Recording
+
+The server can record a display's video to files on its own disk. The frames written are the
+encoded frames viewers are sent (nothing is encoded twice), in fragmented MP4. Sound is not
+recorded. A recording never contains control messages: text sent with `paste` or `clipboard.set`,
+and pairing codes, are neither recorded nor logged. It does contain everything shown on screen,
+which can include passwords as they are typed or pasted into a visible field.
+
+`record` starts and stops it and needs control access, like `power`; it does not need control
+itself, so someone supervising can record a session another client is driving. It is refused with
+`no_recording` when the server's configuration does not let clients record (`canRecord` false), or
+when asked to stop a target the configuration says is always recorded.
+
+Everyone who can see a target is told that it is being recorded, whoever started it: `recording`
+in the target object (and on each display) changes, a `target` message goes to every client, and
+clients connecting later see it in `welcome`. A client must show it for as long as it is true.
+
+While a display is recorded its stream gets a keyframe at regular intervals (10 s by default),
+so that the file can be searched and split; viewers of that display receive those keyframes too.
 
 ## Future: relays and account identity
 

@@ -18,7 +18,8 @@ Working and tested end to end with a synthetic video source and a simulated HID 
 
 - **Server:** multiple targets, pairing, shared encoders per codec (HEVC 4:2:2, HEVC 4:2:0, H.264),
   control hand-over, paste-by-typing with keyboard layouts, optional TLS, built-in web server,
-  relay dial-out, client administration.
+  relay dial-out, client administration; several displays per target, Wake-on-LAN and a
+  server-run power cycle, and recording of sessions to MP4 with retention limits.
 - **Video behaviour:** about 6 ms from capture to decoded frame on a local connection at 1080p60;
   nothing is sent while the screen is still; bitrate and frame rate follow what each path can
   carry; a viewer far slower than the others gets its own stream; lost signal and resolution
