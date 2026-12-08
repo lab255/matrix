@@ -12,6 +12,7 @@
     "secret": "change-me"
   },
   "recording": {
+    "enabled": true,
     "maxAgeDays": 14,
     "maxGB": 50
   },

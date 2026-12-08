@@ -40,17 +40,28 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
         return "Display \((displays().firstIndex(of: id) ?? 0) + 1)"
     }
 
-    /// Resolve a display from configuration: nil or "main" is the main display, a number is either an
-    /// index into `displays()` (0, 1, …) or a CGDirectDisplayID.
+    /// Resolve a display from configuration: nil or "main" is the main display; "id:<n>" is the
+    /// display whose CGDirectDisplayID is n; a bare number is an index into `displays()` (0, 1, …)
+    /// if there is such an index, and otherwise a CGDirectDisplayID.
     public static func resolveDisplay(_ match: String?) throws -> CGDirectDisplayID {
-        let all = displays()
+        try resolveDisplay(match, among: displays(), main: CGMainDisplayID())
+    }
+
+    /// The same, for a given list of displays (main display first).
+    ///
+    /// A bare number is ambiguous where a display's identifier is itself a small number (with
+    /// displays 1 and 5, "1" as an index is display 5). It stays an index first, as configurations
+    /// written by hand have always meant it; whatever knows the identifier says "id:<n>".
+    public static func resolveDisplay(_ match: String?, among all: [CGDirectDisplayID], main: CGDirectDisplayID) throws -> CGDirectDisplayID {
         guard !all.isEmpty else { throw MediaError.source("no active display") }
-        guard let match, match != "main" else { return CGMainDisplayID() }
-        if let n = UInt32(match) {
+        guard let match, match != "main" else { return main }
+        if match.hasPrefix("id:") {
+            if let n = UInt32(match.dropFirst(3)), all.contains(n) { return n }
+        } else if let n = UInt32(match) {
             if Int(n) < all.count { return all[Int(n)] }
             if all.contains(n) { return n }
         }
-        throw MediaError.source("no display matching \(match) (active: \(all.map(String.init)))")
+        throw MediaError.source("no display matching \(match) (active: \(all.map(String.init).joined(separator: ", ")))")
     }
 
     /// Whether this process may record the screen. Asking (`request: true`) shows the system prompt once.

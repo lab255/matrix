@@ -89,7 +89,11 @@ struct Harness {
     let port: UInt16
     let dir: URL
 
-    init(targets: [TargetConfig]? = nil, recording: RecordingConfig? = nil, hid: MatrixServer.HIDFactory? = nil) throws {
+    /// - Parameters:
+    ///   - source: builds the sources, in place of the pausable test patterns.
+    ///   - prepare: called with the server before it starts.
+    init(targets: [TargetConfig]? = nil, recording: RecordingConfig? = nil, hid: MatrixServer.HIDFactory? = nil,
+         source: MatrixServer.SourceFactory? = nil, prepare: (MatrixServer) -> Void = { _ in }) throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("matrix-test-\(UUID().uuidString)")
         let store = try ServerStore(directory: dir)
         let targets = targets ?? [TargetConfig(id: "t1", name: "Test", source: SourceConfig(kind: "test", width: 640, height: 360, fps: 60), serial: "sim",
@@ -97,7 +101,7 @@ struct Harness {
         var config = ServerConfig(port: 0, bitrate: 3_000_000, typingInterval: 0.001, targets: targets)
         config.recording = recording
         server = MatrixServer(config: config, store: store,
-                              sourceFactory: { [sources] t in
+                              sourceFactory: source ?? { [sources] t in
                                   let size = sources.nextSize ?? (t.source.width ?? 640, t.source.height ?? 360)
                                   let s = PausableSource(TestPatternSource(width: size.0, height: size.1, fps: t.source.fps ?? 60, variants: 6))
                                   s.refusesToStart = { [sources] in sources.blocked }
@@ -105,6 +109,9 @@ struct Harness {
                                   return s
                               },
                               hidFactory: hid ?? { t in t.serial == "sim" ? SimulatedBridge() : nil })
+        // Whatever disk the tests run on, it has room to record; tests of a full one say so themselves.
+        server.recordings.volumeSpace = { _ in (1 << 40, 1 << 41) }
+        prepare(server)
         port = try server.start()
     }
 

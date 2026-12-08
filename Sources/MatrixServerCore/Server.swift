@@ -78,6 +78,10 @@ final class DisplayRuntime {
     var activity = 1.0
     var signalLost = false
     var lastRestart: UInt64 = 0
+    /// The source is built, started and stopped here, in that order and never on the server's
+    /// queue: a capture card can take hundreds of milliseconds to open, and listing displays can
+    /// take seconds. Each display has a queue of its own, so one that is slow holds up no other.
+    let work: DispatchQueue
     /// A rebuild of the video source is in progress on the worker queue.
     var restarting = false
     var lastStartError: String?
@@ -85,11 +89,20 @@ final class DisplayRuntime {
     var recorder: StreamRecorder?
     /// When the recorder last tried to get a stream to record, for trying again while there is none.
     var recordAttachAt: UInt64 = 0
+    /// A recording the configuration asks for that had to stop (the disk filled up, or would not be
+    /// written): when it began and stopped, how many times in a row it stopped soon after
+    /// beginning, and whether the disk is being asked right now if it may begin again.
+    var recordStartedAt: UInt64 = 0, recordStoppedAt: UInt64 = 0, recordStops = 0, recordResuming = false
+    /// What to do once the source being built is there (or turns out not to be). See `withSource`.
+    var sourceWaiters = [(FrameSource?) -> Void]()
+    /// Attempts to build the source that failed, in a row, and when the next may be made.
+    var buildFailures = 0, nextBuildAt: UInt64 = 0
     /// How log lines name it: by its target alone when that has only this display.
     var label: String { target.displays.count > 1 ? "target \(target.config.id) display \(id)" : "target \(target.config.id)" }
     init(target: TargetRuntime, index: Int) {
         self.target = target; self.index = index
         id = target.config.displayID(index); name = target.config.displayName(index); config = target.config.display(index)
+        work = DispatchQueue(label: "matrix.server.source.\(target.config.id).\(id)")
     }
 }
 
@@ -106,6 +119,8 @@ final class TargetRuntime {
     /// tells its timers apart from those of a cycle that was cancelled.
     var powerCycle: (step: String, generation: UInt64)?
     var powerGeneration: UInt64 = 0
+    /// Per line of the bridge (0 power, 1 reset): when the press it was last asked for is over.
+    var pulseEnds = [UInt8: UInt64]()
     var lastWake: UInt64 = 0
     // Audio: one Opus stream per target, started for the first listener.
     var audioSource: AudioSource?
@@ -137,6 +152,11 @@ final class Session {
     var graceUntil = [UInt16: UInt64]()
     /// Per target (`tid`): which of its displays this viewer is watching, by position.
     var viewing = [Int: Int]()
+    /// Per target (`tid`): counts its `subscribe` and `unsubscribe` messages, so that one still
+    /// waiting for its display's source can tell it has been overtaken.
+    var subscribeRequests = [Int: Int]()
+    /// It has been sent `welcome`, and from then on hears what changes about its targets.
+    var welcomed = false
     /// Asked to be paired; waiting for a person at the server to answer.
     var awaitingApproval = false
     var kind = ""
@@ -288,8 +308,18 @@ public final class MatrixServer {
     public var downscaleAfter: UInt64 = 2_500_000
     /// How long a half-size stream's path must stay clear before the full size is tried again (microseconds).
     public var fullSizeProbeAfter: UInt64 = 30_000_000
-    /// While a target has no signal, its source is rebuilt this often (microseconds).
+    /// While a target has no signal, its source is rebuilt this often (microseconds). A source that
+    /// cannot even be built (no such display, no such card) is tried less and less often, the wait
+    /// doubling up to `restartIntervalLimit`: it is unlikely to be back within seconds, and each
+    /// try costs the worker queue time other targets are waiting for.
     public var restartInterval: UInt64 = 3_000_000
+    public var restartIntervalLimit: UInt64 = 30_000_000
+    /// A client is welcomed once the sources of its targets have been built, so that `welcome` can
+    /// say what each shows, but waits no longer than this (seconds) for ones that are slow to answer.
+    public var welcomeWait = 2.0
+    /// A recording the configuration asks for that had to stop is tried again after this long
+    /// (microseconds), doubling up to an hour while it keeps stopping.
+    public var recordRetryInterval: UInt64 = 60_000_000
     /// Do not encode frames identical to the one before, once the picture has been still for `settleFrames` frames.
     public var skipUnchangedFrames = true
     public var settleFrames = 30
@@ -302,8 +332,9 @@ public final class MatrixServer {
     public var recordings: RecordingStore
     private var allDisplays: [DisplayRuntime] { targets.flatMap(\.displays) }
     private var watchdog: DispatchSourceTimer?
-    /// Capture devices can take hundreds of milliseconds to open, start and stop. That work happens
-    /// here, so it never holds up video distribution or input for other targets.
+    /// Audio devices can take hundreds of milliseconds to open, start and stop. That work happens
+    /// here, so it never holds up video distribution or input. (Video sources have a queue per
+    /// display: `DisplayRuntime.work`.)
     private let sourceWork = DispatchQueue(label: "matrix.server.sources")
     /// Reduce bitrate for viewers on slow paths instead of only skipping frames.
     public var adaptiveBitrate = true
@@ -352,6 +383,7 @@ public final class MatrixServer {
         if let failure { throw failure }
         listener = l
         port = l.port?.rawValue ?? 0
+        recordings.warn = { [weak self] line in self?.log(line) }
         queue.sync {
             for t in targets {
                 startHID(t)
@@ -452,8 +484,11 @@ public final class MatrixServer {
                     log("\(s.clientId): no longer paired, disconnecting")
                     s.link.close("unpaired"); continue
                 }
+                let was = s.client
                 s.client = fresh
                 for t in targets where t.controller == s.number && !Authorizer.can(fresh, .control, t.config) { setController(t, nil) }
+                // What it may do is part of what it is told about each target.
+                if was?.access != fresh.access, s.welcomed { for t in visibleTargets(fresh) { s.link.send(.target(info(t, for: fresh))) } }
             }
         }
     }
@@ -601,7 +636,13 @@ public final class MatrixServer {
         targets.filter { Authorizer.can(client, .view, $0.config) }
     }
 
-    private func info(_ t: TargetRuntime) -> TargetInfo {
+    /// Clients with control access may start and stop recordings (`recording.enabled`).
+    private var clientsMayRecord: Bool { config.recording?.enabled ?? false }
+
+    /// - Parameter client: who is being told, which decides what it is told it may do. Nil is the
+    ///   server's own view (the status display).
+    private func info(_ t: TargetRuntime, for client: ClientRecord? = nil) -> TargetInfo {
+        let mayControl = client.map { Authorizer.can($0, .control, t.config) } ?? true
         let displays = t.displays.map { d in
             DisplayInfo(id: d.id, name: d.name, video: d.signalLost ? nil : d.source.map { VideoInfo(width: $0.width, height: $0.height, fps: $0.fps) },
                         recording: d.recorder != nil)
@@ -610,10 +651,12 @@ public final class MatrixServer {
         return TargetInfo(tid: t.tid, id: t.config.id, name: t.config.name, video: displays[0].video, hid: t.hid != nil, hidReady: t.hid?.ready ?? false,
                           controller: t.controller.map { "c\($0)" }, layout: t.config.layout, daemon: t.daemonSeen, audio: t.config.audio != nil, power: t.config.power && t.hid != nil,
                           wake: t.config.wakeMAC != nil, powerStep: t.powerCycle?.step, displays: displays,
-                          canRecord: config.recording?.enabled ?? true, recording: t.displays.contains { $0.recorder != nil })
+                          // `record` would be refused for a target that is always recorded, and for a client that may only watch.
+                          canRecord: clientsMayRecord && !t.config.record && mayControl,
+                          recording: t.displays.contains { $0.recorder != nil }, viewOnly: mayControl ? nil : true)
     }
 
-    private func announce(_ t: TargetRuntime) { broadcast(t) { _ in .target(self.info(t)) } }
+    private func announce(_ t: TargetRuntime) { broadcast(t) { s in .target(self.info(t, for: s.client)) } }
 
     /// A client's name for the log: its own claim, and possibly edited by hand in clients.json.
     private func who(_ session: Session) -> String { "\(session.clientId) (\(MatrixServer.displayName(session.client?.name ?? "?")))" }
@@ -628,7 +671,7 @@ public final class MatrixServer {
 
     private func broadcast(_ t: TargetRuntime, _ make: (Session) -> ControlMessage) {
         for s in sessions.values {
-            guard let c = s.client, Authorizer.can(c, .view, t.config) else { continue }
+            guard let c = s.client, s.welcomed, Authorizer.can(c, .view, t.config) else { continue }
             s.link.send(make(s))
         }
     }
@@ -817,9 +860,21 @@ public final class MatrixServer {
         session.link.setReceiveLimits(Reassembler.serverLimits)
         session.kind = kind; session.connectedAt = Date()
         log("\(session.clientId) connected: \(client.name) [\(kind)]")
-        for t in visibleTargets(client) { t.displays.forEach(ensureSource) }
-        session.link.send(.welcome(Welcome(server: config.name, clientId: session.clientId, tenant: client.tenant,
-                                           targets: visibleTargets(client).map(info))))
+        // `welcome` says what each target shows, which takes its sources. They are built on the
+        // worker queue, and the welcome follows when the last is there, or after `welcomeWait` if
+        // one is slow: a display that does not answer holds up neither this client for long nor
+        // anybody else at all. What comes later is told in `target` messages.
+        var waiting = 0, sent = false
+        let welcome = { [weak self, weak session] in
+            guard let self, let session, !sent, self.sessions[session.number] === session, let client = session.client else { return }
+            sent = true; session.welcomed = true
+            session.link.send(.welcome(Welcome(server: self.config.name, clientId: session.clientId, tenant: client.tenant,
+                                               targets: self.visibleTargets(client).map { self.info($0, for: client) })))
+        }
+        let displays = visibleTargets(client).flatMap(\.displays)
+        waiting = displays.count
+        for d in displays { withSource(d) { _ in waiting -= 1; if waiting == 0 { welcome() } } }
+        if displays.isEmpty { welcome() } else if !sent { queue.asyncAfter(deadline: .now() + welcomeWait, execute: welcome) }
     }
 
     private func control(_ session: Session, _ msg: ControlMessage) {
@@ -829,6 +884,7 @@ public final class MatrixServer {
             subscribe(session, t, display: s.display, codecs: s.codecs)
         case .unsubscribe(let r):
             guard let t = target(session, r.tid, .view) else { return }
+            session.subscribeRequests[t.tid, default: 0] += 1      // a subscribe still waiting for its source is withdrawn
             unsubscribe(session, t)
             session.link.send(.streamEnd(TargetRef(tid: t.tid)))
         case .keyframe(let r):
@@ -910,20 +966,41 @@ public final class MatrixServer {
             log("\(who(session)): power cycle of \(t.config.id) cancelled")
             return
         }
-        guard t.config.power, let hid = t.hid, hid.ready else { fail(session, "no_power", "this target's power buttons are not wired to its HID bridge"); return }
+        guard t.config.power, t.hid?.ready == true else { fail(session, "no_power", "this target's power buttons are not wired to its HID bridge"); return }
         guard ["press", "hold", "reset", "cycle"].contains(p.action) else { fail(session, "bad_message", "unknown power action \(p.action)"); return }
-        // Two presses at once would cut each other short, and a press in the middle of a cycle would undo it.
+        // A press in the middle of a cycle would undo it.
         guard t.powerCycle == nil else { fail(session, "busy", "a power cycle is running on \(t.config.id); cancel it first"); return }
         // Fixed, bounded pulses: clients choose what to do, never for how long a button is held.
+        let line: UInt8 = p.action == "reset" ? 1 : 0
+        let seconds = p.action == "hold" ? 6 : p.action == "cycle" ? powerCycleTiming.hold : 0.25
+        // A press must not end a longer one of the same button that is still under way: the bridge
+        // starts a line's timer afresh with every pulse (docs/hid-uart.md), so a short press sent
+        // during a six-second hold would let the button go after a quarter of a second, and the
+        // machine being forced off would stay on. The same goes for the hold of a cycle that was
+        // cancelled part-way. (One that lasts longer only extends the press, which does no harm.)
+        if let left = pulseLeft(t, line: line), left > seconds {
+            fail(session, "busy", "the \(line == 0 ? "power" : "reset") button of \(t.config.id) is being held for another \(Int(left.rounded(.up))) s, and a press now would let it go early; try again then"); return
+        }
         switch p.action {
-        case "press": hid.pulse(line: 0, milliseconds: 250)
-        case "hold": hid.pulse(line: 0, milliseconds: 6000)
-        case "reset": hid.pulse(line: 1, milliseconds: 250)
+        case "press", "hold", "reset": pulse(t, line: line, seconds: seconds)
         default:
             guard p.confirm == true else { fail(session, "confirm", "a power cycle switches \(t.config.id) off; ask the person first, then send confirm"); return }
             startPowerCycle(t)
         }
         log("\(who(session)): power \(p.action) on \(t.config.id)")
+    }
+
+    /// Press a button of the target, and remember until when the bridge holds it.
+    private func pulse(_ t: TargetRuntime, line: UInt8, seconds: Double) {
+        t.hid?.pulse(line: line, milliseconds: Int(seconds * 1000))
+        t.pulseEnds[line] = hostMicros() + UInt64(seconds * 1e6)
+    }
+
+    /// For how many more seconds the bridge is pressing this button of the target; nil if it is not.
+    private func pulseLeft(_ t: TargetRuntime, line: UInt8) -> Double? {
+        let now = hostMicros()
+        guard let end = t.pulseEnds[line], end > now else { return nil }
+        return Double(end - now) / 1e6
     }
 
     /// Off and on again: hold the power button until the machine cuts power, wait, press it to
@@ -941,16 +1018,16 @@ public final class MatrixServer {
             }
         }
         step("off")
-        t.hid?.pulse(line: 0, milliseconds: Int(timing.hold * 1000))
+        pulse(t, line: 0, seconds: timing.hold)
         after(timing.hold) {
             step("wait")
             after(timing.wait) {
-                guard let hid = t.hid, hid.ready else {
+                guard t.hid?.ready == true else {
                     self.log("target \(t.config.id): power cycle stopped before switching on again: the HID bridge is not connected")
                     self.endPowerCycle(t); return
                 }
                 step("on")
-                hid.pulse(line: 0, milliseconds: Int(timing.press * 1000))
+                self.pulse(t, line: 0, seconds: timing.press)
                 after(timing.press) {
                     self.log("target \(t.config.id): power cycle finished")
                     self.endPowerCycle(t)
@@ -959,8 +1036,9 @@ public final class MatrixServer {
         }
     }
 
-    /// Stop a cycle where it is. A press already under way finishes by itself in the bridge;
-    /// nothing further is pressed.
+    /// Stop a cycle where it is. A press already under way finishes by itself in the bridge (and
+    /// until it has, no shorter press of that button is accepted); nothing further is pressed. A
+    /// cycle stopped while the button is held to switch the machine off leaves it off.
     private func endPowerCycle(_ t: TargetRuntime) {
         guard t.powerCycle != nil else { return }
         t.powerCycle = nil; t.powerGeneration &+= 1
@@ -1151,12 +1229,25 @@ public final class MatrixServer {
 
     // MARK: video
 
-    private func ensureSource(_ d: DisplayRuntime) {
-        guard d.source == nil, !d.restarting else { return }
-        do { d.source = try sourceFactory(d.config) } catch {
-            // Said once, not every time a recording or a viewer tries again.
-            if d.lastStartError != "\(error)" { d.lastStartError = "\(error)"; log("\(d.label): source unavailable: \(error)") }
+    /// Call `then` with the display's source: at once if there is one, otherwise when it has been
+    /// built, or with nil if it cannot be. Building is never done on this queue: listing displays
+    /// or opening a capture card can take seconds, and for those seconds no viewer of any target
+    /// would get a frame or have a key pressed. `then` runs on this queue, possibly before
+    /// `withSource` returns.
+    private func withSource(_ d: DisplayRuntime, _ then: @escaping (FrameSource?) -> Void) {
+        if let source = d.source { then(source); return }
+        if !d.restarting {
+            // One that could not be built a moment ago is not tried again for everyone who asks.
+            guard d.buildFailures == 0 || hostMicros() >= d.nextBuildAt else { then(nil); return }
+            restartSource(d)
         }
+        d.sourceWaiters.append(then)
+    }
+
+    /// How long to leave a display alone before building its source again: `restartInterval`,
+    /// doubling with each attempt in a row that could not build one at all.
+    private func restartDelay(_ d: DisplayRuntime) -> UInt64 {
+        min(max(restartInterval, restartIntervalLimit), restartInterval << UInt64(min(d.buildFailures, 16)))
     }
 
     /// The closure a source delivers frames to. It runs on the source's own thread.
@@ -1192,21 +1283,38 @@ public final class MatrixServer {
         let old = d.source
         d.source = nil; d.running = false
         let targetConfig = d.config, factory = sourceFactory
-        sourceWork.async { [weak self] in
+        d.work.async { [weak self] in
             old?.stop()
-            let fresh = try? factory(targetConfig)
-            self?.queue.async { self?.installRebuiltSource(d, fresh) }
+            let built = Result { try factory(targetConfig) }
+            self?.queue.async { self?.installRebuiltSource(d, built) }
         }
     }
 
-    private func installRebuiltSource(_ d: DisplayRuntime, _ fresh: FrameSource?) {
+    private func installRebuiltSource(_ d: DisplayRuntime, _ built: Result<FrameSource, Error>) {
         d.restarting = false
         d.lastRestart = hostMicros()            // the next attempt is timed from here, not from when this one was asked for
-        guard let fresh, listener != nil else { return }        // not there yet: try again at the next interval
+        let waiters = d.sourceWaiters; d.sourceWaiters = []
+        guard case .success(let fresh) = built, listener != nil else {
+            // Not there yet: try again later, and later still each time it cannot be built at all.
+            if case .failure(let error) = built {
+                d.buildFailures += 1; d.nextBuildAt = d.lastRestart + restartDelay(d)
+                // Said once, not every time a recording or a viewer tries again.
+                if d.lastStartError != "\(error)" { d.lastStartError = "\(error)"; log("\(d.label): source unavailable: \(error)") }
+            }
+            waiters.forEach { $0(nil) }
+            return
+        }
+        d.buildFailures = 0
         d.source = fresh
-        // Nobody is watching any more: keep the source ready, unstarted, for whoever comes next.
-        guard !d.slots.isEmpty else { announce(d.target); return }
-        launchSource(d)
+        // Nobody is watching: the source is kept ready, unstarted, for whoever comes next, and
+        // those already here learn what the display shows. (With viewers it is a rebuild after the
+        // signal went, and the watchdog says when the picture is back.)
+        let idle = d.slots.isEmpty
+        if idle { announce(d.target) }
+        // Then whoever was waiting for it: viewers subscribing, a recorder, a client about to be
+        // welcomed (which reads it in its welcome, and so was not told just now).
+        waiters.forEach { $0(fresh) }
+        if !idle { launchSource(d) }
     }
 
     /// Start `d.source` for the display's encoders, on the worker queue. First any encoder built for
@@ -1226,7 +1334,7 @@ public final class MatrixServer {
         if resized { log("\(d.label): video is now \(source.width)x\(source.height)") }
         for slot in d.slots.values where !slot.subscribers.isEmpty { slot.encoder.requestKeyframe() }
         let handler = sourceHandler(d)
-        sourceWork.async { [weak self] in
+        d.work.async { [weak self] in
             let failure: Error?
             do { try source.start(handler); failure = nil } catch { failure = error }
             self?.queue.async {
@@ -1246,7 +1354,7 @@ public final class MatrixServer {
                     // Everyone left while it was starting. Drop it, so that nothing starts this object again
                     // while its stop is still waiting on the worker queue.
                     if d.source === source { d.source = nil }
-                    self.sourceWork.async { source.stop() }
+                    d.work.async { source.stop() }
                 }
             }
         }
@@ -1348,8 +1456,17 @@ public final class MatrixServer {
         guard let d = display.map({ id in t.displays.first { $0.id == id } }) ?? t.displays.first else {
             fail(session, "no_display", "target \(t.config.id) has no display \(MatrixServer.displayName(display ?? "", limit: 40))"); return
         }
-        ensureSource(d)
-        guard let source = d.source else { fail(session, "no_signal", "\(d.label) has no video source"); return }
+        session.subscribeRequests[t.tid, default: 0] += 1
+        let request = session.subscribeRequests[t.tid]
+        withSource(d) { [weak self, weak session] source in
+            // The answer may come a moment later: by then the client may have gone, or asked for something else.
+            guard let self, let session, self.sessions[session.number] === session, session.subscribeRequests[t.tid] == request else { return }
+            guard let source else { self.fail(session, "no_signal", "\(d.label) has no video source"); return }
+            self.subscribe(session, t, to: d, source: source, codecs: codecs)
+        }
+    }
+
+    private func subscribe(_ session: Session, _ t: TargetRuntime, to d: DisplayRuntime, source: FrameSource, codecs: [VideoCodec]) {
         // Settle on the new stream before touching the existing subscription, so a request that
         // cannot be met leaves the client with what it had.
         var chosen: EncoderSlot?
@@ -1532,8 +1649,16 @@ public final class MatrixServer {
         }
         reviveHID(now: now)
         // A display that is to be recorded but had no picture to record (no permission yet, no card) is tried again.
+        // (How often the source itself is tried is `withSource`'s business.)
         for d in allDisplays where d.recorder != nil && !d.slots.values.contains(where: \.recorded) {
             if now > d.recordAttachAt && now - d.recordAttachAt > restartInterval { attachRecorder(d) }
+        }
+        // A recording the configuration asks for that had to stop begins again when it can.
+        for t in targets where t.config.record {
+            for d in t.displays where d.recorder == nil && !d.recordResuming && now > d.recordStoppedAt {
+                let wait = min(3_600_000_000, recordRetryInterval << UInt64(min(max(d.recordStops, 1) - 1, 16)))
+                if now - d.recordStoppedAt > wait { resumeRecording(d) }
+            }
         }
         for d in allDisplays where !d.slots.isEmpty {
             // Judged by frames arriving from the source, not frames sent: an unchanging screen sends nothing.
@@ -1547,7 +1672,7 @@ public final class MatrixServer {
                 d.signalLost = true; d.lastRestart = now
                 log("\(d.label): no signal")
                 announce(d.target)
-            } else if silent && now > d.lastRestart && now - d.lastRestart > restartInterval {
+            } else if silent && now > d.lastRestart && now - d.lastRestart > restartDelay(d) {
                 d.lastRestart = now
                 restartSource(d)
             } else if !silent && d.signalLost {
@@ -1567,7 +1692,7 @@ public final class MatrixServer {
     // MARK: recording
 
     private func record(_ session: Session, _ t: TargetRuntime, _ r: RecordRequest) {
-        guard config.recording?.enabled ?? true else { fail(session, "no_recording", "\(config.name) does not let viewers start or stop recordings"); return }
+        guard clientsMayRecord else { fail(session, "no_recording", "\(config.name) does not let viewers start or stop recordings"); return }
         var chosen = t.displays
         if let id = r.display {
             guard let d = t.displays.first(where: { $0.id == id }) else {
@@ -1579,9 +1704,29 @@ public final class MatrixServer {
         guard r.on || !t.config.record else { fail(session, "no_recording", "\(t.config.id) is always recorded; only the server's configuration can change that"); return }
         let changing = chosen.filter { ($0.recorder != nil) != r.on }
         guard !changing.isEmpty else { return }
-        log("\(who(session)): recording of \(changing.map(\.label).joined(separator: ", ")) \(r.on ? "started" : "stopped")")
-        changing.forEach(r.on ? startRecording : stopRecording)
-        announce(t)                 // everyone watching is told, not only whoever asked
+        let asker = who(session)
+        guard r.on else {
+            log("\(asker): recording of \(changing.map(\.label).joined(separator: ", ")) stopped")
+            changing.forEach(stopRecording)
+            announce(t)             // everyone watching is told, not only whoever asked
+            return
+        }
+        // Not onto a disk that is nearly full. The disk is asked on the recordings' queue, never this one.
+        recordings.checkSpace { [weak self, weak session] problem in
+            self?.queue.async {
+                guard let self, self.listener != nil else { return }
+                if let problem {
+                    self.log("\(asker): recording of \(changing.map(\.label).joined(separator: ", ")) not started: \(problem)")
+                    if let session, self.sessions[session.number] === session { self.fail(session, "no_recording", "\(self.config.name) cannot record now: \(problem)") }
+                    return
+                }
+                let starting = changing.filter { $0.recorder == nil }
+                guard !starting.isEmpty else { return }
+                self.log("\(asker): recording of \(starting.map(\.label).joined(separator: ", ")) started")
+                starting.forEach(self.startRecording)
+                self.announce(t)    // everyone watching is told, not only whoever asked
+            }
+        }
     }
 
     private func startRecording(_ d: DisplayRuntime) {
@@ -1592,8 +1737,46 @@ public final class MatrixServer {
         recorder.onNeedKeyframe = { [weak self, weak d] in
             self?.queue.async { if let self, let slot = d?.slots.values.first(where: \.recorded) { slot.recorderWaiting = true; self.requestKeyframe(slot) } }
         }
+        recorder.onStopped = { [weak self, weak d, weak recorder] why in
+            self?.queue.async { if let self, let d, let recorder { self.recordingStopped(d, recorder, why) } }
+        }
         d.recorder = recorder
+        d.recordStartedAt = hostMicros()
         attachRecorder(d)
+    }
+
+    /// A recorder gave up (the disk is nearly full, or cannot be written). The recording is over,
+    /// and everyone who can see the target is told so and why: a recording that has quietly
+    /// stopped is worse than none. One the configuration asks for is tried again later.
+    private func recordingStopped(_ d: DisplayRuntime, _ recorder: StreamRecorder, _ why: String) {
+        guard d.recorder === recorder else { return }
+        let now = hostMicros()
+        // Stopping soon after starting, again and again, is a disk that is not getting better:
+        // the next try waits longer, and viewers are not told each time.
+        d.recordStops = now - d.recordStartedAt < recordRetryInterval ? d.recordStops + 1 : 1
+        d.recordStoppedAt = now
+        stopRecording(d)
+        log("\(d.label): recording stopped: \(why)")
+        announce(d.target)
+        guard d.recordStops == 1 else { return }
+        let what = d.target.displays.count > 1 ? "\(d.name) of \(d.target.config.name)" : d.target.config.name
+        broadcast(d.target) { _ in .error(ErrorInfo(code: "recording_stopped", message: "the recording of \(what) has stopped: \(why)")) }
+    }
+
+    /// Begin a recording the configuration asks for again, if the disk now has room for it.
+    private func resumeRecording(_ d: DisplayRuntime) {
+        d.recordResuming = true
+        recordings.checkSpace { [weak self, weak d] problem in
+            self?.queue.async {
+                guard let self, let d else { return }
+                d.recordResuming = false
+                guard self.listener != nil, d.recorder == nil else { return }
+                if problem != nil { d.recordStoppedAt = hostMicros(); return }          // still no room: ask again later
+                self.log("\(d.label): recording again")
+                self.startRecording(d)
+                self.announce(d.target)
+            }
+        }
     }
 
     /// Give a display's recorder a stream: the one its viewers already share, so that nothing is
@@ -1601,8 +1784,14 @@ public final class MatrixServer {
     private func attachRecorder(_ d: DisplayRuntime) {
         guard d.recorder != nil, listener != nil, !d.slots.values.contains(where: \.recorded) else { return }
         d.recordAttachAt = hostMicros()
-        ensureSource(d)
-        guard let source = d.source else { return }             // no picture yet: the watchdog tries again
+        withSource(d) { [weak self, weak d] source in
+            // No picture yet: the watchdog tries again.
+            guard let self, let d, let source, d.recorder != nil, self.listener != nil, !d.slots.values.contains(where: \.recorded) else { return }
+            self.attachRecorder(d, source: source)
+        }
+    }
+
+    private func attachRecorder(_ d: DisplayRuntime, source: FrameSource) {
         // 4:2:0 for preference, which every player reads.
         var slot = [VideoCodec.hevc, .h264, .hevc422].lazy.compactMap { d.slots[EncoderSlot.key($0)] }.first
         let shared = slot != nil
@@ -1628,7 +1817,7 @@ public final class MatrixServer {
         if d.signalLost { d.signalLost = false; announce(d.target) }
         if d.running, let source = d.source {
             d.running = false
-            sourceWork.async { source.stop() }       // same serial queue as every start, so the order holds
+            d.work.async { source.stop() }           // same serial queue as every start, so the order holds
         }
         for slot in d.slots.values { slot.encoder.invalidate() }
         d.slots.removeAll(); syncEncoders(d)

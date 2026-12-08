@@ -184,7 +184,7 @@ the life of the connection.
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `welcome` | `v`, `server`, `clientId`, `tenant`, `targets` | Sent once after a valid `hello`. |
+| `welcome` | `v`, `server`, `clientId`, `tenant`, `targets` | Sent once after a valid `hello`. A target whose video source the server is still opening is listed without `video`; a `target` message follows when it is known. |
 | `target` | a target object | A target changed (signal, HID state, a power cycle's progress, recording). Sent to every client that can see the target. |
 | `stream` | `tid`, `stream`, `codec`, `width`, `height`, `fps`, `display`? | Video for `tid` follows on the video channel with this stream number. `display` is the `id` of the display it shows. |
 | `stream.end` | `tid` | No more video for `tid`. |
@@ -195,7 +195,7 @@ the life of the connection.
 | `leds` | `tid`, `leds` | Target keyboard LEDs: 1 Num Lock, 2 Caps Lock, 4 Scroll Lock. |
 | `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. Sent only to a client that held control of the target continuously from the text's first byte to its end; otherwise (nobody in control, or any change of controller during the text, including release and retake) the whole text is discarded and never sent later. |
 | `pong` | `id`, `ts` (echo), `st` | `st` is the server clock in microseconds, the clock used by video timestamps. |
-| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `rate_limited`, `bad_code`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `no_wake`, `confirm`, `no_display`, `no_recording`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
+| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `rate_limited`, `bad_code`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `no_wake`, `confirm`, `no_display`, `no_recording`, `recording_stopped`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
 
 A target object: `tid`, `id`, `name`, `video`? (`width`, `height`, `fps`; absent without a signal),
 `hid`, `hidReady`, `controller`? (a `clientId`), `layout`, `daemon` (the clipboard daemon has been heard from), `audio` (the target has sound), `power` (its power and reset buttons can be pressed).
@@ -208,8 +208,12 @@ treat an absent one as "no" (or, for `displays`, as one display described by `vi
 | `wake`? | `power` with `wake` will work: the server knows the target's network address. |
 | `powerStep`? | A power cycle is running: `off` (the button is held), `wait`, or `on` (the button is pressed again). Absent when none is. |
 | `displays`? | The target's displays, in order: each `id`, `name`, `video`? (as above; absent without a signal) and `recording`?. `video` of the target is the first display's. |
-| `canRecord`? | `record` will work: the server lets clients start and stop recordings. |
+| `canRecord`? | `record` will work for this client: the server lets clients start and stop recordings, the target is not one it always records, and the client may do more than watch. |
 | `recording`? | At least one display of the target is being recorded. |
+| `viewOnly`? | This client may only watch the target (see [Input events](#input-events)). Absent for a client that may control it. |
+
+`canRecord` and `viewOnly` describe the client the message is sent to, so two clients can be sent
+different target objects for the same target.
 
 Codecs: `hevc422` (HEVC Main 4:2:2 10), `hevc` (HEVC Main 4:2:0), `h264` (H.264 High 4:2:0).
 
@@ -302,7 +306,8 @@ When control of a target changes hands, the server releases every key and button
 A client whose record on the server says `"access": "view"` can watch and listen but not take
 control: `control.request`, `paste`, `clipboard.set`, `power` (every action, `wake` included) and
 `record` are answered with `error` `no_control`, and its input is dropped like anyone's who is
-not the controller.
+not the controller. The server tells such a client so, with `viewOnly` in each target object it
+is sent (and `canRecord` false), so that it need not offer what would be refused.
 
 ## Displays
 
@@ -336,7 +341,7 @@ clients get `no_control`). Beyond that:
 
 | Action | Needs | What happens |
 |---|---|---|
-| `press`, `hold`, `reset` | to be the controller; `power` true | One pulse on the bridge's power or reset line (250 ms, 6 s, 250 ms). Clients choose the action, never the duration. |
+| `press`, `hold`, `reset` | to be the controller; `power` true | One pulse on the bridge's power or reset line (250 ms, 6 s, 250 ms). Clients choose the action, never the duration. Refused with `busy` while a longer press of the same button is still under way. |
 | `cycle` | to be the controller; `power` true; `confirm: true` | Off and on again: the power button is held for 6 s, left alone for 4 s, then pressed for 250 ms. |
 | `cancel` | to be the controller | Stops a running cycle before its next step. |
 | `wake` | control access; `wake` true | A Wake-on-LAN magic packet for the target's configured hardware address: UDP to ports 9 and 7, broadcast on each of the server's local networks (or to the configured broadcast address). |
@@ -345,9 +350,19 @@ A power cycle is timed by the server, not the client: once started it runs to th
 the client that asked for it disconnects or loses control, so a dropped connection cannot leave
 the machine switched off. Its progress is `powerStep` in the target object, sent to everyone
 watching. While one runs, `press`, `hold`, `reset` and `cycle` are refused with `busy`. `cancel`
-stops it where it is: during `off` the hold already under way still completes (the bridge ends a
-pulse by itself and cannot be told to stop one), but the machine is not switched on again; during
-`wait` nothing more is pressed. `cycle` without `confirm: true` is refused with `error`
+stops it where it is, and **leaves the machine switched off** unless the cycle had already reached
+`on`: during `off` the hold already under way still completes (the bridge ends a pulse by itself
+and cannot be told to stop one), but the machine is not switched on again; during `wait` nothing
+more is pressed. A client offering `cancel` must say so, not merely "cancel".
+
+The bridge starts a line's timer afresh with every pulse, so a short press sent during a longer
+one would end it early: a `press` during a `hold` would let the button go after 250 ms, and the
+machine being forced off would stay on. The server therefore refuses, with `busy`, any press that
+would end before the one under way on the same line does, also after a cycle was cancelled during
+`off`. A press that lasts at least as long is accepted and simply keeps the button down. Power and
+reset are separate lines and do not affect each other.
+
+`cycle` without `confirm: true` is refused with `error`
 `confirm`: the flag says a person was asked, and keeps a client from switching a machine off by
 sending one wrong word.
 
@@ -370,9 +385,18 @@ and pairing codes, are neither recorded nor logged. It does contain everything s
 which can include passwords as they are typed or pasted into a visible field.
 
 `record` starts and stops it and needs control access, like `power`; it does not need control
-itself, so someone supervising can record a session another client is driving. It is refused with
-`no_recording` when the server's configuration does not let clients record (`canRecord` false), or
-when asked to stop a target the configuration says is always recorded.
+itself, so someone supervising can record a session another client is driving. Clients may record
+only where the server's configuration says so (`"recording": { "enabled": true }`; the default is
+that they may not). It is refused with `no_recording` when it does not (`canRecord` false), when
+asked to stop a target the configuration says is always recorded, or when the disk the recordings
+go to is nearly full.
+
+A recording ends by itself when that disk runs low (less than `recording.minFreeGB` free, 5 GB by
+default, or 5% of a volume smaller than that allows) or when writing fails five times in a row.
+The server then sends `error` `recording_stopped`, with the reason in `message`, to every client
+that can see the target, as well as the `target` message that says it is no longer recorded: a
+recording that stopped unnoticed is worse than none. A target the configuration says is always
+recorded is recorded again when the disk allows.
 
 Everyone who can see a target is told that it is being recorded, whoever started it: `recording`
 in the target object (and on each display) changes, a `target` message goes to every client, and
@@ -380,6 +404,9 @@ clients connecting later see it in `welcome`. A client must show it for as long 
 
 While a display is recorded its stream gets a keyframe at regular intervals (10 s by default),
 so that the file can be searched and split; viewers of that display receive those keyframes too.
+A recorder that lost frames asks for one more to resume from. After failures in a row it waits
+before asking, 1 s and then twice as long each time up to a minute, so that a disk in trouble does
+not turn into a run of keyframes for everyone watching.
 
 ## Future: relays and account identity
 

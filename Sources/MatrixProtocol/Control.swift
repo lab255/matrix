@@ -69,16 +69,21 @@ public struct TargetInfo: Codable, Equatable, Sendable {
     public var powerStep: String?
     /// The target's displays, first the one `video` describes and `subscribe` shows by default.
     public var displays: [DisplayInfo]?
-    /// `record` will work: the server lets clients start and stop recordings of this target.
+    /// `record` will work for the client being told: the server lets clients start and stop
+    /// recordings, this target is not one it always records, and the client may do more than watch.
     public var canRecord: Bool?
     /// At least one display of the target is being recorded on the server.
     public var recording: Bool?
+    /// The client being told may only watch this target: taking control, typing, the power
+    /// buttons and recording would all be refused. Absent for a client that may control it.
+    public var viewOnly: Bool?
     public init(tid: Int, id: String, name: String, video: VideoInfo?, hid: Bool, hidReady: Bool, controller: String?, layout: String,
                 daemon: Bool = false, audio: Bool = false, power: Bool = false, wake: Bool? = nil, powerStep: String? = nil,
-                displays: [DisplayInfo]? = nil, canRecord: Bool? = nil, recording: Bool? = nil) {
+                displays: [DisplayInfo]? = nil, canRecord: Bool? = nil, recording: Bool? = nil, viewOnly: Bool? = nil) {
         self.tid = tid; self.id = id; self.name = name; self.video = video; self.hid = hid
         self.hidReady = hidReady; self.controller = controller; self.layout = layout; self.daemon = daemon; self.audio = audio; self.power = power
         self.wake = wake; self.powerStep = powerStep; self.displays = displays; self.canRecord = canRecord; self.recording = recording
+        self.viewOnly = viewOnly
     }
 }
 

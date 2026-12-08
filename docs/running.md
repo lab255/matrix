@@ -57,8 +57,10 @@ and the log carries pairing links. To let a paired client watch without controll
 
 A Mac can also serve itself, without a capture card or HID bridge: a target with
 `"source": { "kind": "screen" }` streams one of its displays (`"device"`: `"main"`, a display index
-or a CGDirectDisplayID), and `"serial": "local"` sends the viewer's keyboard and pointer to it as
-macOS input events. `"device": "all"` stands for every display connected when the server starts,
+`"0"`, `"1"`, …, or `"id:<n>"` for the display whose CGDirectDisplayID is n), and `"serial": "local"`
+sends the viewer's keyboard and pointer to it as macOS input events. (A bare number that is not an
+index is still taken as a CGDirectDisplayID, as it always was. Identifiers are often small numbers
+themselves, so `"id:1"` is the way to say display 1 and not the second display.) `"device": "all"` stands for every display connected when the server starts,
 each offered as a display of the one target, named as macOS names it; viewers pick which to
 watch, and the pointer goes to the one the controller is watching. `install-host` writes that, and
 `--serve --screen` does the same without a configuration file (`--display n` for one display
@@ -138,7 +140,7 @@ Give each capture card its own USB 3 port: uncompressed 1080p60 is about 2 Gbit/
 | `wakeMAC` | The target's network hardware address, `aa:bb:cc:dd:ee:ff`, for Wake-on-LAN. Enables Wake in the clients. |
 | `wakeBroadcast` | Where to send the wake packet, for example `192.168.1.255`. Default: the broadcast address of every network the server is on. |
 | `record` | `true` to record the target's picture for as long as the server runs (see Recording). |
-| `recording` | Top level: `{ "enabled": true, "dir": "…", "maxAgeDays": 30, "maxGB": 20, "segmentMinutes": 10, "keyframeSeconds": 10 }`, all optional (see Recording). |
+| `recording` | Top level: `{ "enabled": false, "dir": "…", "maxAgeDays": 30, "maxGB": 20, "minFreeGB": 5, "segmentMinutes": 10, "keyframeSeconds": 10 }`, all optional (see Recording). |
 | `tenant` | Targets are only visible to clients paired for the same tenant. Default `default`. |
 | `typingInterval` | Seconds between keyboard reports during a paste. Raise it if a target drops characters. |
 
@@ -179,6 +181,10 @@ fractions of the desktop's width and height, and the pointer follows on all of t
 ]
 ```
 
+Give every display a region or none. When it starts, the server prints a `note:` for a target
+with several displays behind a bridge where some or all have no region, since the pointer then
+lands where it is aimed on one display at most.
+
 ### Wake-on-LAN and power cycle
 
 With `"wakeMAC": "aa:bb:cc:dd:ee:ff"` on a target, clients with control access can wake it: the
@@ -189,23 +195,43 @@ set `"wakeBroadcast"` to that network's broadcast address.
 
 With `"power": true` (the bridge wired to the front-panel header, see HID bridge below), clients
 also offer a power cycle: the power button held for 6 s, a 4 s pause, then a short press. The
-server times the steps itself, so it finishes even if the viewer that started it goes away; it
-can be cancelled before the machine is switched on again. Power actions and wakes are written to
-the server's log with the name of the client that asked.
+server times the steps itself, so it finishes even if the viewer that started it goes away. It
+can be stopped before the machine is switched on again, and **the machine then stays off**: the
+hold that switches it off cannot be taken back once it has begun, so stopping a cycle only skips
+the press that would start the machine again. While the bridge is holding a button, a shorter
+press of the same button is refused: it would let the button go early (the hold of Force Off cut
+to a quarter of a second, say, and the machine left running). Power actions and wakes are written
+to the server's log with the name of the client that asked.
 
 ### Recording
 
 The server can record what a target shows, as MP4 files of the same encoded video the viewers
-get (no sound). Either a client with control access starts and stops it, or a target with
-`"record": true` is recorded for as long as the server runs, viewers or not, and cannot be stopped
-by clients. Every viewer of a target that is being recorded is shown that it is.
+get (no sound). A target with `"record": true` is recorded for as long as the server runs, viewers
+or not, and cannot be stopped by clients. Clients can start and stop recordings themselves only
+where you allow it: `"recording": { "enabled": true }` in the configuration (or `--client-recording`
+on the command line) lets every client with control access record the targets it can see. It is
+off by default, because a recording keeps everything a screen showed, on your disk. Every viewer
+of a target that is being recorded is shown that it is.
 
 Files go to `recordings/` in the state directory (`~/.matrix/server/recordings`), or to
-`recording.dir`, named `<target>_<display>_<UTC time>.mp4`. A recording continues in a new file
-every `segmentMinutes` (10), and whenever the picture changes size. The oldest files are deleted
-once they are older than `maxAgeDays` (30) or all files together exceed `maxGB` (20); 0 turns a
-limit off. `"recording": { "enabled": false }` stops clients from starting recordings; targets
-with `"record": true` are recorded regardless.
+`recording.dir`, named `<target>_<display>_<UTC time>.mp4` (with `_2`, `_3`, … for a second file in
+the same second). A recording continues in a new file every `segmentMinutes` (10), and whenever
+the picture changes size.
+
+**Retention.** The oldest files are deleted once they are older than `maxAgeDays` (30), or once
+the recordings of one target together exceed `maxGB` (20); 0 turns a limit off. `maxGB` is each
+target's own budget: recording one target never deletes another's files, so a recording somebody
+starts cannot push out those of a target that is always recorded, nor one tenant's those of
+another. Allow for `maxGB` times the number of targets that get recorded. Only files with the
+names above are counted or deleted. Anything else in the directory, other `.mp4` files included,
+is left alone, so `recording.dir` may be a folder that holds other things.
+
+**A full disk.** Nothing is recorded while the volume has less than `minFreeGB` (5) free, or less
+than 5% on a volume too small for that to be fair; 0 turns the check off. A recording in progress
+stops when the disk gets that full, and so does one whose files cannot be written five times in a
+row. The reason is written to the log, and everyone watching the target is told that the recording
+has stopped and why. A target with `"record": true` is recorded again when there is room: the
+server looks again after a minute, then less and less often, up to once an hour.
 
 The recording shares the stream of whoever is watching, so it has their picture quality: if
 several viewers are on slow connections and the server lowers the stream's bitrate or size for
@@ -218,7 +244,10 @@ written to a recording or to the log, only its effect on the picture. The files 
 encrypted** by Matrix: the directory is created with mode 0700 and each file 0600, so other
 accounts on the server cannot read them, and FileVault protects them when the Mac is off. Anyone
 who can read the server account's files can read them; if `recording.dir` points to an external
-or network volume, make sure that volume is encrypted and honours permissions.
+or network volume, make sure that volume is encrypted and honours permissions. A `recording.dir`
+that already exists keeps the permissions it has (it may be shared on purpose); if other accounts
+can get into it the server says so in its log, and `chmod 700` closes it. The files in it are
+0600 either way.
 
 ### Browsers and TLS
 

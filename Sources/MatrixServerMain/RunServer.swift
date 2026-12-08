@@ -10,6 +10,7 @@ import MatrixHID
 ///               [--relay wss://relay.example [--relay-secret s]]
 ///               [--screen [--display n]] [--no-advertise] [--no-pairing-prompt]
 ///               [--log file] [--list-devices] [--list-clients] [--unpair <key prefix or name>] [--bitrate n] [--calm]
+///               [--client-recording]
 /// Without --config it serves one synthetic test-pattern target with a simulated HID bridge.
 /// Capture cards need camera permission, which macOS only grants to app bundles: run the bundled
 /// Matrix.app (scripts/bundle) with --serve for targets with a "uvc" or "screen" source.
@@ -74,6 +75,10 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
     if let p12 = opt("tls-p12") { config.tls = TLSConfig(p12: p12, password: opt("tls-password") ?? "") }
     if let dir = opt("web-dir") { config.webDir = dir }
     if let relay = opt("relay") { config.relay = RelayConfig(url: relay, secret: opt("relay-secret")) }
+    // --client-recording: clients with control access may start and stop recordings, as
+    // `"recording": { "enabled": true }` says in a configuration file. Off unless asked for.
+    if args.contains("--client-recording") { var r = config.recording ?? RecordingConfig(); r.enabled = true; config.recording = r }
+    for warning in config.warnings { print("note: \(warning)") }
     // A "screen" source with device "all" stands for every display connected now.
     if config.targets.contains(where: { $0.sources.contains { $0.kind == "screen" && $0.device == "all" } }) {
         config = config.expandingScreens(ScreenSource.displays().map { ($0, ScreenSource.displayName($0)) })

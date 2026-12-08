@@ -182,6 +182,49 @@ final class Wakes: @unchecked Sendable {
         #expect(await waitUntil { sim.pulsesSnapshot().count == 2 })
         #expect(errorCodes(seen).isEmpty)
     }
+
+    /// The bridge starts a line's timer afresh with every pulse, so a short press sent while the
+    /// button is held would end the hold early: the machine being forced off would stay on.
+    @Test func aPressNeverCutsShortALongerPressOfTheSameButton() async throws {
+        let (h, sim, c, seen) = try await cycleHarness()
+        defer { h.tearDown() }
+        func pulses() -> [String] { sim.pulsesSnapshot().map { "\($0.line):\($0.milliseconds)" } }
+        c.send(.power(PowerAction(tid: 1, action: "hold")))                  // six seconds
+        #expect(await waitUntil { pulses() == ["0:6000"] })
+        c.send(.power(PowerAction(tid: 1, action: "press")))
+        c.send(.power(PowerAction(tid: 1, action: "cycle", confirm: true)))  // its hold is 0.3 s here
+        #expect(await waitUntil { errorCodes(seen) == ["busy", "busy"] })
+        #expect(seen.last(errorInfo)?.message.contains("being held for another 6 s") == true && seen.last(targetInfo)?.powerStep == nil)
+        // The reset button is another line, with a timer of its own.
+        c.send(.power(PowerAction(tid: 1, action: "reset")))
+        #expect(await waitUntil { pulses() == ["0:6000", "1:250"] })
+        // A press that lasts at least as long only keeps the button down, which is what was asked for anyway.
+        c.send(.power(PowerAction(tid: 1, action: "reset")))
+        c.send(.power(PowerAction(tid: 1, action: "hold")))
+        #expect(await waitUntil { pulses() == ["0:6000", "1:250", "1:250", "0:6000"] })
+        #expect(errorCodes(seen) == ["busy", "busy"])
+    }
+
+    @Test func aCycleCancelledWhileSwitchingOffLeavesTheHoldToFinish() async throws {
+        let (h, sim, c, seen) = try await cycleHarness()
+        defer { h.tearDown() }
+        h.server.configure { $0.powerCycleTiming = (hold: 0.8, wait: 0.3, press: 0.1) }
+        c.send(.power(PowerAction(tid: 1, action: "cycle", confirm: true)))
+        #expect(await waitUntil { seen.last(targetInfo)?.powerStep == "off" })
+        let began = Date()
+        c.send(.power(PowerAction(tid: 1, action: "cancel")))
+        #expect(await waitUntil { seen.last(targetInfo)?.powerStep == nil })
+        // The cycle is over, but the bridge is still holding the button: a press now is refused.
+        c.send(.power(PowerAction(tid: 1, action: "press")))
+        #expect(await waitUntil { errorCodes(seen) == ["busy"] })
+        #expect(sim.pulsesSnapshot().map(\.milliseconds) == [800])
+        // When the hold has run its course the machine is off, and stays off until somebody presses.
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        #expect(sim.pulsesSnapshot().count == 1)
+        c.send(.power(PowerAction(tid: 1, action: "press")))
+        #expect(await waitUntil { sim.pulsesSnapshot().map(\.milliseconds) == [800, 250] })
+        #expect(Date().timeIntervalSince(began) >= 0.8)
+    }
 }
 
 /// Encodes a test pattern and hands the frames to `sink`, for feeding a recorder without a server.
@@ -317,7 +360,7 @@ func recordings(in dir: URL) -> [URL] {
         #expect(doomed(age: 0.5, megabytes: 5, keeping: []) == ["a", "b", "c", "live"])
         #expect(doomed(age: 40, megabytes: 25) == ["a", "b"])                   // both limits at once
 
-        // And on a real directory.
+        // And on a real directory: only files named the way the recorder names them, each target against its own budget.
         let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
         let store = RecordingStore(directory: dir, maxAge: 86_400, maxBytes: 2500)
         let live = try store.queue.sync { try store.newFile(target: "t", display: "0") }
@@ -327,21 +370,212 @@ func recordings(in dir: URL) -> [URL] {
             try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-daysOld * 86_400)], ofItemAtPath: url.path)
         }
         try put(live.lastPathComponent, daysOld: 3)
-        try put("old.mp4", daysOld: 2); try put("one.mp4", daysOld: 0.3); try put("two.mp4", daysOld: 0.2); try put("three.mp4", daysOld: 0.1)
-        try put("notes.txt", daysOld: 9); try put(".hidden.mp4", daysOld: 9)
-        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("link.mp4"), withDestinationURL: dir.appendingPathComponent("notes.txt"))
+        try put("t_0_20260101T000000Z.mp4", daysOld: 2); try put("t_0_20260102T000000Z.mp4", daysOld: 0.3)
+        try put("t_1_20260102T000001Z.mp4", daysOld: 0.2); try put("t_0_20260102T000002Z_2.mp4", daysOld: 0.1)
+        // Somebody else's files, which happen to be here: never counted, never deleted.
+        let others = ["holiday.mp4", "t_0.mp4", "t_0_2026.mp4", "t_0_20260101T000000Z.mov", "t_0_20260101T000000Z_x.mp4", "a_b_c_20260101T000000Z.mp4", "notes.txt", ".t_0_20260101T000000Z.mp4"]
+        for name in others { try put(name, daysOld: 9, bytes: 5000) }
+        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("t_0_20250101T000000Z.mp4"), withDestinationURL: dir.appendingPathComponent("notes.txt"))
         // Too old goes; then the oldest until the rest (the live file included) fits in 2500 bytes.
-        #expect(store.pruneNow() == ["old.mp4", "one.mp4", "two.mp4"])
+        #expect(store.pruneNow() == ["t_0_20260101T000000Z.mp4", "t_0_20260102T000000Z.mp4", "t_1_20260102T000001Z.mp4"])
         let left = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
-        #expect(left == [".hidden.mp4", "link.mp4", live.lastPathComponent, "notes.txt", "three.mp4"].sorted())
+        #expect(left == (others + ["t_0_20250101T000000Z.mp4", live.lastPathComponent, "t_0_20260102T000002Z_2.mp4"]).sorted())
         store.queue.sync { store.release(live) }
         #expect(store.pruneNow() == [live.lastPathComponent])
+    }
+
+    @Test func onlyTheRecordersOwnFileNamesAreRecordings() throws {
+        func target(_ name: String) -> String? { RecordingStore.target(ofRecordingNamed: name) }
+        #expect(target("office_0_20261209T142501Z.mp4") == "office" && target("office-..-pc_left_20261209T142501Z_2.mp4") == "office-..-pc")
+        #expect(target("a.b_1_20261209T142501Z_12.mp4") == "a.b")
+        for other in ["holiday.mp4", "office_0_20261209T142501Z.mov", "office_0_20261209T142501Z", "office_0_20261209T142501.mp4", "office_0_2026-12-09T142501Z.mp4",
+                      "office_0_20261209T1425Z.mp4", "office__20261209T142501Z.mp4", "_0_20261209T142501Z.mp4", "office_0_20261209T142501Z_.mp4",
+                      "office_0_20261209T142501Z_2_3.mp4", "of fice_0_20261209T142501Z.mp4", ".office_0_20261209T142501Z.mp4", "office_0_20261209t142501z.mp4", ""] {
+            #expect(target(other) == nil, "\(other)")
+        }
+        // Whatever the recorder names a file is recognised as its own.
+        let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RecordingStore(directory: dir)
+        try store.queue.sync {
+            for (t, d) in [("office", "0"), ("Büro 2/../x", "left monitor"), ("...", ""), (String(repeating: "x", count: 90), "1")] {
+                let first = try store.newFile(target: t, display: d), second = try store.newFile(target: t, display: d)
+                #expect(target(first.lastPathComponent) == RecordingStore.fileNameComponent(t) && target(second.lastPathComponent) == RecordingStore.fileNameComponent(t), "\(first.lastPathComponent)")
+            }
+        }
+    }
+
+    /// One target's recordings never push out another's: what a client starts recording cannot
+    /// cost the files of a target the configuration says is always recorded, or of another tenant's.
+    @Test func eachTargetHasItsOwnBudget() throws {
+        let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RecordingStore(directory: dir, maxBytes: 3000)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func put(_ name: String, hoursOld: Double, bytes: Int = 1000) throws {
+            let url = dir.appendingPathComponent(name)
+            try Data(count: bytes).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-hoursOld * 3600)], ofItemAtPath: url.path)
+        }
+        // "audit" is always recorded and sits at its limit; its files are the oldest here.
+        for i in 1...3 { try put("audit_0_2026010\(i)T000000Z.mp4", hoursOld: 100 - Double(i)) }
+        #expect(store.pruneNow().isEmpty)
+        // A client records "lab", far more than its share.
+        for i in 1...6 { try put("lab_0_2026020\(i)T000000Z.mp4", hoursOld: 10 - Double(i)) }
+        #expect(store.pruneNow() == ["lab_0_20260201T000000Z.mp4", "lab_0_20260202T000000Z.mp4", "lab_0_20260203T000000Z.mp4"])
+        #expect(recordings(in: dir).map(\.lastPathComponent).filter { $0.hasPrefix("audit_") }.count == 3)
+        // And the other way about: the audit target growing takes only from itself.
+        try put("audit_0_20260104T000000Z.mp4", hoursOld: 1, bytes: 1500)
+        #expect(store.pruneNow() == ["audit_0_20260101T000000Z.mp4", "audit_0_20260102T000000Z.mp4"])
+        #expect(recordings(in: dir).map(\.lastPathComponent).filter { $0.hasPrefix("lab_") }.count == 3)
+    }
+
+    @Test func aDirectoryTheOwnerNamedKeepsItsPermissions() throws {
+        let base = scratch(); defer { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+        final class Notes: @unchecked Sendable { var all = [String]() }
+        func firstFile(in dir: URL, owned: Bool) throws -> [String] {
+            let store = RecordingStore(directory: dir, ownsDirectory: owned)
+            let notes = Notes(); store.warn = { notes.all.append($0) }
+            try store.queue.sync { _ = try store.newFile(target: "t", display: "0"); _ = try store.newFile(target: "t", display: "0") }
+            return notes.all
+        }
+        // A shared archive somebody set up on purpose: used as it is, and said so once.
+        let shared = base.appendingPathComponent("archive")
+        try fm.createDirectory(at: shared, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o750])
+        let notes = try firstFile(in: shared, owned: false)
+        #expect(mode(shared) == 0o750)
+        #expect(notes.count == 1 && notes[0].contains("mode 750") && notes[0].contains(shared.path), "\(notes)")
+        // One already private needs no remark; one that is not there yet is made private.
+        let closed = base.appendingPathComponent("closed"), missing = base.appendingPathComponent("new/deeper")
+        try fm.createDirectory(at: closed, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        #expect(try firstFile(in: closed, owned: false).isEmpty && firstFile(in: missing, owned: false).isEmpty)
+        #expect(mode(closed) == 0o700 && mode(missing) == 0o700)
+        // The server's own directory in its state directory is always made private.
+        let own = base.appendingPathComponent("recordings")
+        try fm.createDirectory(at: own, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        #expect(try firstFile(in: own, owned: true).isEmpty && mode(own) == 0o700)
+        #expect(RecordingStore(config: nil, stateDirectory: base).ownsDirectory && !RecordingStore(config: RecordingConfig(dir: shared.path), stateDirectory: base).ownsDirectory)
+    }
+
+    // MARK: a disk that fills up or fails
+
+    /// A volume whose free space the test decides.
+    final class Volume: @unchecked Sendable {
+        private let lock = NSLock(); private var _free: Int64
+        let total: Int64
+        init(free: Int64, total: Int64 = 500 << 30) { _free = free; self.total = total }
+        var free: Int64 { get { lock.lock(); defer { lock.unlock() }; return _free } set { lock.lock(); _free = newValue; lock.unlock() } }
+    }
+    final class Reasons: @unchecked Sendable {
+        private let lock = NSLock(); private var items = [String]()
+        func add(_ r: String) { lock.lock(); items.append(r); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return items }
+    }
+
+    @Test func nothingIsRecordedOntoANearlyFullDisk() async throws {
+        // Five gigabytes, or a twentieth of a volume too small for that to be fair.
+        #expect(RecordingStore.spaceFloor(minimum: 5 << 30, total: 500 << 30) == 5 << 30)
+        #expect(RecordingStore.spaceFloor(minimum: 5 << 30, total: 64 << 30) == (64 << 30) / 20)
+        #expect(RecordingStore(config: nil, stateDirectory: URL(fileURLWithPath: "/state")).minFreeBytes == 5 << 30)
+        #expect(RecordingStore(config: RecordingConfig(minFreeGB: 0), stateDirectory: URL(fileURLWithPath: "/state")).minFreeBytes == nil)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(RecordingConfig.self, from: Data(#"{"minFreeGB":-1}"#.utf8)) }
+        // The real volume answers, also for a directory that does not exist yet.
+        let real = try #require(RecordingStore.spaceOnVolume(scratch().appendingPathComponent("not/yet")))
+        #expect(real.total > 0 && real.free > 0 && real.free <= real.total)
+
+        let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let volume = Volume(free: 4 << 30)
+        let store = RecordingStore(directory: dir, maxBytes: 1 << 30, minFreeBytes: 5 << 30)
+        store.volumeSpace = { _ in (volume.free, volume.total) }
+        #expect(store.queue.sync { store.spaceProblem() }?.contains("4.0 GB free") == true)
+        // Too full to begin: no file, and the recorder says why, once.
+        let stopped = Reasons()
+        let refused = StreamRecorder(store: store, target: "t", display: "0")
+        refused.onStopped = { stopped.add($0) }
+        try encodeTestPattern(codec: .h264, width: 320, height: 180, frames: 30, keyframeEvery: 10) { refused.append($0, stream: 1, codec: .h264) }
+        refused.finishAndWait()
+        #expect(stopped.all.count == 1 && stopped.all[0].contains("needs 5.0 GB") && recordings(in: dir).isEmpty, "\(stopped.all)")
+
+        // Room at first, then the disk fills while a file is being written: what was recorded is kept and completed.
+        volume.free = 50 << 30
+        store.spaceCheckInterval = 0.05
+        let recorder = StreamRecorder(store: store, target: "t", display: "0")
+        recorder.onStopped = { stopped.add($0) }
+        final class Frames: @unchecked Sendable { var all = [EncodedFrame]() }
+        let frames = Frames()
+        try encodeTestPattern(codec: .h264, width: 320, height: 180, frames: 40, keyframeEvery: 10) { frames.all.append($0) }
+        for f in frames.all.prefix(20) { recorder.append(f, stream: 1, codec: .h264) }
+        store.queue.sync {}
+        #expect(stopped.all.count == 1 && recordings(in: dir).count == 1)
+        volume.free = 1 << 30
+        try await Task.sleep(nanoseconds: 100_000_000)
+        for f in frames.all.dropFirst(20) { recorder.append(f, stream: 1, codec: .h264) }
+        store.queue.sync {}
+        #expect(stopped.all.count == 2 && stopped.all[1].contains("1.0 GB free"), "\(stopped.all)")
+        let files = recordings(in: dir)
+        try #require(files.count == 1)
+        let found = try await inspect(files[0])
+        #expect(found.frames >= 20 && found.frames < 40, "\(found)")
+
+        // Old recordings are given up before the new one is: with those gone there is room again.
+        try Data(count: 1000).write(to: dir.appendingPathComponent("t_0_20200101T000000Z.mp4"))
+        let tight = RecordingStore(directory: dir, maxBytes: 500, minFreeBytes: 5 << 30)
+        tight.volumeSpace = { _ in (FileManager.default.fileExists(atPath: dir.appendingPathComponent("t_0_20200101T000000Z.mp4").path) ? 1 << 30 : 50 << 30, 500 << 30) }
+        #expect(tight.queue.sync { tight.spaceProblem() } == nil)
+    }
+
+    /// A disk that will not be written is not asked again at once, and not for ever: each try
+    /// costs every viewer of the stream a keyframe.
+    @Test func aRecorderThatCannotWriteBacksOffAndThenStops() async throws {
+        #expect((1...9).map { StreamRecorder.retryDelay(failures: $0) } == [0, 1, 2, 4, 8, 16, 32, 60, 60])
+        #expect(StreamRecorder.retryDelay(failures: 3, base: 0.1) == 0.2 && StreamRecorder.retryDelay(failures: 1_000_000) == 60)
+
+        // Where the recordings should go there is a file: nothing can be created in it.
+        let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("in the way".utf8).write(to: dir)
+        let store = RecordingStore(directory: dir)
+        let recorder = StreamRecorder(store: store, target: "t", display: "0")
+        recorder.retryBase = 0.2                                              // waits of 0, 0.2, 0.4 and 0.8 s, then it gives up
+        final class Asked: @unchecked Sendable {
+            private let lock = NSLock(); private var times = [Date]()
+            func now() { lock.lock(); times.append(Date()); lock.unlock() }
+            var all: [Date] { lock.lock(); defer { lock.unlock() }; return times }
+        }
+        let asked = Asked(), stopped = Reasons(), log = LogLines()
+        recorder.onNeedKeyframe = { asked.now() }
+        recorder.onStopped = { stopped.add($0) }
+        recorder.log = { log.add($0) }
+        final class Frames: @unchecked Sendable { var all = [EncodedFrame]() }
+        let frames = Frames()
+        try encodeTestPattern(codec: .h264, width: 320, height: 180, frames: 2, keyframeEvery: 1) { frames.all.append($0) }
+        let key = try #require(frames.all.first { $0.isKeyframe })
+        // Keyframes keep coming, as they would from a server that grants every request: 100 a second.
+        let began = Date()
+        var sent = 0
+        while stopped.all.isEmpty && Date().timeIntervalSince(began) < 6 {
+            sent += 1
+            recorder.append(EncodedFrame(data: key.data, isKeyframe: true, ptsMicros: key.ptsMicros + UInt64(sent) * 10_000), stream: 1, codec: .h264)
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let took = Date().timeIntervalSince(began)
+        // Five tries at the disk in all, a keyframe asked for after each of the first four, and later each time.
+        #expect(stopped.all.count == 1 && stopped.all[0].contains("5 times in a row"), "\(stopped.all)")
+        #expect(sent > 100 && asked.all.count == 4, "asked \(asked.all.count) times for \(sent) keyframes offered")
+        let gaps = zip(asked.all.dropFirst(), asked.all).map { $0.timeIntervalSince($1) }
+        #expect(gaps.count == 3 && gaps[0] >= 0.19 && gaps[1] >= 0.39 && gaps[2] >= 0.79, "\(gaps)")
+        #expect(took >= 1.4 && took < 5, "\(took) s")
+        #expect(log.all.count == 1 && log.all[0].contains("cannot start a file"), "\(log.all)")
+        // It has given up for good: nothing more is asked for or written.
+        recorder.append(key, stream: 1, codec: .h264)
+        recorder.finishAndWait()
+        #expect(asked.all.count == 4 && stopped.all.count == 1)
     }
 
     @Test func recordingLimitsComeFromTheConfiguration() throws {
         let json = #"{"targets":[{"id":"a","source":{"kind":"test"},"record":true}],"recording":{"dir":"/tmp/x","maxAgeDays":7,"maxGB":0.5}}"#
         let c = try JSONDecoder().decode(ServerConfig.self, from: Data(json.utf8))
-        #expect(c.targets[0].record && c.recording == RecordingConfig(dir: "/tmp/x", maxAgeDays: 7, maxGB: 0.5))
+        // Clients may record only where the configuration says so.
+        #expect(c.targets[0].record && c.recording == RecordingConfig(enabled: false, dir: "/tmp/x", maxAgeDays: 7, maxGB: 0.5, minFreeGB: 5))
+        #expect(try JSONDecoder().decode(RecordingConfig.self, from: Data(#"{"enabled":true,"minFreeGB":2}"#.utf8)) == RecordingConfig(enabled: true, minFreeGB: 2))
         let store = RecordingStore(config: c.recording, stateDirectory: URL(fileURLWithPath: "/state"))
         #expect(store.directory.path == "/tmp/x" && store.maxAge == 7 * 86_400 && store.maxBytes == 536_870_912)
         let byDefault = RecordingStore(config: nil, stateDirectory: URL(fileURLWithPath: "/state"))
@@ -353,7 +587,7 @@ func recordings(in dir: URL) -> [URL] {
     }
 
     @Test func recordingIsStartedByAControllerAndEveryoneWatchingIsTold() async throws {
-        let h = try Harness(); defer { h.tearDown() }
+        let h = try Harness(recording: RecordingConfig(enabled: true)); defer { h.tearDown() }
         let log = LogLines()
         h.server.configure { $0.log = { log.add($0) } }
         let (c, seen) = h.client("admin", token: h.server.createPairingToken())
@@ -361,7 +595,10 @@ func recordings(in dir: URL) -> [URL] {
         #expect(await waitUntil { seen.first(welcome) != nil && seenV.first(welcome) != nil })
         try h.makeViewOnly("watcher")
         let before = try #require(seenV.first(welcome)).targets[0]
-        #expect(before.canRecord == true && before.recording == false && before.displays?.first?.recording == false)
+        #expect(before.canRecord == true && before.viewOnly == nil && before.recording == false && before.displays?.first?.recording == false)
+        // Once it may only watch it is told so, and no longer offered what it would be refused.
+        #expect(await waitUntil { seenV.last(targetInfo)?.viewOnly == true && seenV.last(targetInfo)?.canRecord == false })
+        #expect(seen.last(targetInfo) == nil)
 
         v.send(.record(RecordRequest(tid: 1, on: true)))                    // may only watch
         #expect(await waitUntil { errorCodes(seenV) == ["no_control"] })
@@ -374,6 +611,8 @@ func recordings(in dir: URL) -> [URL] {
         c.send(.record(RecordRequest(tid: 1, on: true)))
         #expect(await waitUntil { seenV.last(targetInfo)?.recording == true && seen.last(targetInfo)?.recording == true })
         #expect(seenV.last(targetInfo)?.displays?.first?.recording == true)
+        // Each is told what it may do itself: the same news, not the same message.
+        #expect(seen.last(targetInfo)?.canRecord == true && seen.last(targetInfo)?.viewOnly == nil && seenV.last(targetInfo)?.canRecord == false && seenV.last(targetInfo)?.viewOnly == true)
         // Someone connecting later learns it from the welcome.
         let (late, seenLate) = h.client("late", token: h.server.createPairingToken())
         defer { late.close() }
@@ -421,14 +660,167 @@ func recordings(in dir: URL) -> [URL] {
         #expect(found.frames > 30 && found.keyframes >= 3, "\(found)")
     }
 
-    @Test func viewersCannotRecordWhereTheServerForbidsIt() async throws {
-        let h = try Harness(recording: RecordingConfig(enabled: false)); defer { h.tearDown() }
+    /// Whether clients may record is the server owner's decision, and the answer is no until the
+    /// configuration says otherwise.
+    @Test(arguments: [nil, RecordingConfig(), RecordingConfig(enabled: false)])
+    func viewersCannotRecordUnlessTheServerAllowsIt(recording: RecordingConfig?) async throws {
+        let h = try Harness(recording: recording); defer { h.tearDown() }
         let (c, seen) = h.client("admin", token: h.server.createPairingToken())
         #expect(await waitUntil { seen.first(welcome) != nil })
         #expect(seen.first(welcome)?.targets.first?.canRecord == false)
         c.send(.record(RecordRequest(tid: 1, on: true)))
         #expect(await waitUntil { errorCodes(seen) == ["no_recording"] })
         #expect(seen.last(targetInfo)?.recording != true && recordings(in: h.dir.appendingPathComponent("recordings")).isEmpty)
+    }
+}
+
+extension RecordingTests {
+    @Test func aClientIsToldWhenTheDiskHasNoRoomAndWhenARecordingStopsForIt() async throws {
+        let volume = Volume(free: 1 << 30)
+        let h = try Harness(recording: RecordingConfig(enabled: true)) { server in
+            server.recordings.volumeSpace = { _ in (volume.free, volume.total) }
+            server.recordings.spaceCheckInterval = 0.1
+        }
+        defer { h.tearDown() }
+        let log = LogLines()
+        h.server.configure { $0.log = { log.add($0) } }
+        let (c, seen) = h.client("admin", token: h.server.createPairingToken())
+        let (v, seenV) = h.client("watcher", token: h.server.createPairingToken())
+        defer { v.close() }
+        #expect(await waitUntil { seen.first(welcome) != nil && seenV.first(welcome) != nil })
+        let dir = h.dir.appendingPathComponent("recordings")
+
+        // No room: it does not begin, whoever asked hears why, and nobody is told it is recording.
+        c.send(.record(RecordRequest(tid: 1, on: true)))
+        #expect(await waitUntil { errorCodes(seen) == ["no_recording"] })
+        #expect(seen.last(errorInfo)?.message.contains("1.0 GB free") == true && seen.last(targetInfo)?.recording != true && recordings(in: dir).isEmpty)
+        #expect(errorCodes(seenV).isEmpty)
+        #expect(log.all.contains { $0.contains("(admin): recording of target t1 not started") })
+
+        // Room: it records. Then the disk fills: it stops, and everyone who can see the target is told, and why.
+        volume.free = 50 << 30
+        c.send(.record(RecordRequest(tid: 1, on: true)))
+        #expect(await waitUntil { seen.last(targetInfo)?.recording == true && !recordings(in: dir).isEmpty })
+        volume.free = 2 << 30
+        #expect(await waitUntil { seen.last(targetInfo)?.recording == false && seenV.last(targetInfo)?.recording == false })
+        #expect(await waitUntil { errorCodes(seen) == ["no_recording", "recording_stopped"] && errorCodes(seenV) == ["recording_stopped"] })
+        #expect(seenV.last(errorInfo)?.message.contains("2.0 GB free") == true && seenV.last(errorInfo)?.message.contains("Test") == true)
+        #expect(log.all.contains { $0.contains("target t1: recording stopped: the disk that holds the recordings has 2.0 GB free") })
+        // What was recorded until then is a whole file, and nothing is written after it.
+        #expect(await waitUntil { log.all.contains { $0.hasPrefix("recorded t1_0_") } })
+        let files = recordings(in: dir)
+        try #require(files.count == 1)
+        #expect(try await inspect(files[0]).frames > 0)
+        try await Task.sleep(nanoseconds: 400_000_000)
+        #expect(recordings(in: dir) == files && h.server.status().targets[0].recording == false)
+    }
+
+    @Test func aTargetRecordedAlwaysIsRecordedAgainOnceTheDiskHasRoom() async throws {
+        let volume = Volume(free: 1 << 30)
+        let h = try Harness(targets: [TargetConfig(id: "audit", name: "Audit", source: SourceConfig(kind: "test", width: 320, height: 180, fps: 30), serial: "sim", record: true)]) { server in
+            server.recordings.volumeSpace = { _ in (volume.free, volume.total) }
+            server.recordRetryInterval = 300_000
+        }
+        defer { h.tearDown() }
+        let log = LogLines()
+        h.server.configure { $0.log = { log.add($0) } }
+        let dir = h.dir.appendingPathComponent("recordings")
+        // No room when the server starts: it says so and records nothing.
+        #expect(await waitUntil { h.server.status().targets[0].recording == false })
+        let (c, seen) = h.client("admin", token: h.server.createPairingToken())
+        defer { c.close() }
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        try await Task.sleep(nanoseconds: 900_000_000)                        // several retries' worth
+        #expect(recordings(in: dir).isEmpty && h.server.status().targets[0].recording == false)
+        #expect(errorCodes(seen).isEmpty)                                     // it was told in the welcome; not again for each try
+        volume.free = 50 << 30
+        #expect(await waitUntil { seen.last(targetInfo)?.recording == true && !recordings(in: dir).isEmpty })
+        #expect(log.all.contains("target audit: recording again"))
+    }
+}
+
+/// Counts how often a source was asked for, and can make the asking slow or fail.
+final class SourceAttempts: @unchecked Sendable {
+    private let lock = NSLock(); private var times = [String: [Date]]()
+    func add(_ id: String) { lock.lock(); times[id, default: []].append(Date()); lock.unlock() }
+    func count(_ id: String) -> Int { lock.lock(); defer { lock.unlock() }; return times[id]?.count ?? 0 }
+    func times(_ id: String) -> [Date] { lock.lock(); defer { lock.unlock() }; return times[id] ?? [] }
+}
+
+@Suite(.serialized) struct SourceTests {
+    /// Listing displays or opening a capture card can take seconds. Nobody else waits for it.
+    @Test func aSourceThatIsSlowToBuildHoldsUpNobodyElse() async throws {
+        let attempts = SourceAttempts()
+        let targets = [TargetConfig(id: "quick", name: "Quick", source: SourceConfig(kind: "test", width: 320, height: 180, fps: 30), serial: "sim"),
+                       TargetConfig(id: "slow", name: "Slow", source: SourceConfig(kind: "test", width: 320, height: 180, fps: 30), record: true)]
+        let h = try Harness(targets: targets, source: { t in
+            attempts.add(t.id)
+            if t.id == "slow" { Thread.sleep(forTimeInterval: 1.5) }
+            return TestPatternSource(width: 320, height: 180, fps: 30, variants: 4)
+        }, prepare: { $0.welcomeWait = 0.3 })
+        defer { h.tearDown() }
+        // The recording of "slow" asked for its source as the server started, and that is still going on.
+        let began = Date()
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        defer { c.close() }
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        let welcomed = Date().timeIntervalSince(began)
+        #expect(welcomed < 1.2, "welcome after \(welcomed) s")
+        // The server answers while the source is being built, and says what it knows so far.
+        c.send(.ping(Ping(id: 7, ts: 1)))
+        #expect(await waitUntil(0.5) { seen.control.contains { if case .pong(let p) = $0 { return p.id == 7 }; return false } })
+        #expect(Date().timeIntervalSince(began) < 1.4 && attempts.count("slow") == 1)
+        // The other target's source was built meanwhile; the slow one's size is not known yet.
+        let first = try #require(seen.first(welcome)).targets
+        #expect(first.map(\.id) == ["quick", "slow"] && first[0].video == VideoInfo(width: 320, height: 180, fps: 30) && first[1].video == nil)
+        // A viewer asking for the display whose source is still being built gets its stream when it is there.
+        c.send(.subscribe(Subscribe(tid: 2, codecs: [.h264])))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(seen.first(stream) == nil && errorCodes(seen).isEmpty)
+        #expect(await waitUntil { seen.first(stream)?.tid == 2 && !seen.frames.isEmpty })
+        #expect(Date().timeIntervalSince(began) >= 1.4)
+        // So does the recording that was waiting for it, and everyone is told what the target shows.
+        #expect(await waitUntil { seen.control.compactMap(targetInfo).contains { $0.id == "slow" && $0.video == VideoInfo(width: 320, height: 180, fps: 30) && $0.recording == true } })
+        #expect(await waitUntil { !recordings(in: h.dir.appendingPathComponent("recordings")).isEmpty })
+        #expect(attempts.count("slow") == 1 && attempts.count("quick") == 1)
+    }
+
+    /// A display that is not there is not asked for every few seconds for ever.
+    @Test func aSourceThatCannotBeBuiltIsTriedLessAndLessOften() async throws {
+        let attempts = SourceAttempts()
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock(); private var _open = false
+            var open: Bool { get { lock.lock(); defer { lock.unlock() }; return _open } set { lock.lock(); _open = newValue; lock.unlock() } }
+        }
+        let gate = Gate()
+        let log = LogLines()
+        let targets = [TargetConfig(id: "gone", name: "Gone", source: SourceConfig(kind: "test", width: 320, height: 180, fps: 30), record: true)]
+        let h = try Harness(targets: targets, recording: RecordingConfig(keyframeSeconds: 0.5), source: { t in
+            attempts.add(t.id)
+            guard gate.open else { throw MediaError.source("no display matching id:7") }
+            return TestPatternSource(width: 320, height: 180, fps: 30, variants: 4)
+        }, prepare: { $0.restartInterval = 50_000; $0.restartIntervalLimit = 400_000; $0.log = { log.add($0) } })
+        defer { h.tearDown() }
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        // The recording asks again at every tick of the watchdog, five times a second: fifteen tries
+        // if each were made. Waits of 100, 200 and then 400 ms leave about seven.
+        let tries = attempts.times("gone")
+        #expect(tries.count >= 4 && tries.count <= 9, "\(tries.count) tries")
+        let gaps = zip(tries.dropFirst(), tries).map { $0.timeIntervalSince($1) }
+        #expect((gaps.last ?? 0) >= 0.35, "\(gaps)")
+        #expect(log.all.filter { $0.contains("source unavailable") } == ["target gone: source unavailable: no display matching id:7"])
+        // Clients asking in the meantime do not each set off a try of their own, and are not kept waiting.
+        let before = attempts.count("gone")
+        let (c, seen) = h.client("c", token: h.server.createPairingToken())
+        defer { c.close() }
+        #expect(await waitUntil(1) { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.h264])))
+        #expect(await waitUntil(1) { errorCodes(seen) == ["no_signal"] })
+        #expect(attempts.count("gone") <= before + 2)
+        // When the display is back it is found at the next try, and the recording that was waiting begins.
+        gate.open = true
+        #expect(await waitUntil { !recordings(in: h.dir.appendingPathComponent("recordings")).isEmpty })
+        #expect(await waitUntil { seen.last(targetInfo)?.video != nil })
     }
 }
 
@@ -475,10 +867,56 @@ final class DisplayLink: HIDLink, DisplaySelecting, @unchecked Sendable {
                                             TargetConfig(id: "pc", name: "PC", source: SourceConfig(kind: "uvc", device: "all"))])
         let expanded = config.expandingScreens([(id: 1, name: "Built-in Retina Display"), (id: 5, name: "DELL U2723QE")])
         let mac = expanded.targets[0]
-        #expect(mac.sources.map(\.device) == ["1", "5"] && mac.sources.map(\.fps) == [30, 30])
+        #expect(mac.sources.map(\.device) == ["id:1", "id:5"] && mac.sources.map(\.fps) == [30, 30])
         #expect((0..<2).map(mac.displayID) == ["1", "5"] && (0..<2).map(mac.displayName) == ["Built-in Retina Display", "DELL U2723QE"])
         #expect(expanded.targets[1] == config.targets[1])                    // only screens
         #expect(config.expandingScreens([]).targets[0].sources.map(\.device) == ["main"])
+    }
+
+    /// A display's identifier is often a small number, and a small number is also a position in
+    /// the list. Each display found must come out as itself, for the picture and for the pointer.
+    @Test(arguments: [[1, 2], [1, 5], [5, 1], [2, 1, 0], [69734662, 1, 2]] as [[UInt32]])
+    func everyDisplayOfAllResolvesToItself(ids: [UInt32]) throws {
+        func resolve(_ match: String?) throws -> UInt32 { try ScreenSource.resolveDisplay(match, among: ids, main: ids[0]) }
+        let config = ServerConfig(targets: [TargetConfig(id: "screen", name: "Mac", source: SourceConfig(kind: "screen", device: "all"), serial: "local")])
+        let sources = config.expandingScreens(ids.map { (id: $0, name: "Display \($0)") }).targets[0].sources
+        // The source factory and the local pointer link both resolve `device` this way (see `Factories`).
+        #expect(try sources.map { try resolve($0.device) } == ids)
+        #expect(sources.map(\.id) == ids.map(String.init))
+        for id in ids { #expect(try resolve("id:\(id)") == id) }
+    }
+
+    @Test func displaysAreNamedByPositionOrByIdentifier() throws {
+        func resolve(_ match: String?, among ids: [UInt32]) throws -> UInt32 { try ScreenSource.resolveDisplay(match, among: ids, main: ids[0]) }
+        // Configurations written by hand: a bare number is a position first, as it always was.
+        #expect(try resolve("0", among: [1, 5]) == 1 && resolve("1", among: [1, 5]) == 5 && resolve("1", among: [1, 2]) == 2)
+        #expect(try resolve("5", among: [1, 5]) == 5 && resolve("69734662", among: [69734662, 2]) == 69734662)   // no such position: an identifier
+        #expect(try resolve(nil, among: [4, 1]) == 4 && resolve("main", among: [4, 1]) == 4)
+        // "id:" is an identifier and nothing else, which is what tells display 1 from position 1.
+        #expect(try resolve("id:1", among: [1, 5]) == 1 && resolve("id:5", among: [1, 5]) == 5 && resolve("id:2", among: [1, 2]) == 2)
+        for (bad, ids) in [("id:0", [1, 5]), ("id:7", [1, 5]), ("7", [1, 5]), ("id:", [1, 5]), ("id:x", [1, 5]), ("left", [1, 5]), ("-1", [1, 5]), ("id:1", [])] as [(String, [UInt32])] {
+            #expect(throws: MediaError.self, "\(bad)") { try ScreenSource.resolveDisplay(bad, among: ids, main: 1) }
+        }
+    }
+
+    @Test func aBridgeWithSeveralDisplaysAndNoPointerRegionsIsRemarkedOn() throws {
+        func warnings(_ sources: [SourceConfig], serial: String?) -> [String] {
+            ServerConfig(targets: [TargetConfig(id: "desk", name: "Desk", sources: sources, serial: serial)]).warnings
+        }
+        let plain = [SourceConfig(kind: "uvc", device: "HD60", id: "left"), SourceConfig(kind: "uvc", device: "Cam Link", id: "right")]
+        let none = warnings(plain, serial: "/dev/cu.usbserial-1")
+        #expect(none.count == 1 && none[0].hasPrefix("target desk: none of its 2 displays has a \"pointer\" region") && none[0].contains("docs/running.md"))
+        let some = warnings(DisplayTests.two, serial: "/dev/cu.usbserial-1")
+        #expect(some.count == 1 && some[0].hasPrefix("target desk: display left has no \"pointer\" region"), "\(some)")
+        let half = PointerRegion(x: 0, y: 0, width: 0.5, height: 1)
+        #expect(warnings(DisplayTests.two.map { var s = $0; s.pointer = s.pointer ?? half; return s }, serial: "/dev/cu.usbserial-1").isEmpty)
+        // Nothing to say where there is no bridge to map, where this Mac places the pointer itself, or for one display.
+        #expect(warnings(plain, serial: nil).isEmpty && warnings(plain, serial: "local").isEmpty && warnings(plain, serial: "sim").isEmpty)
+        #expect(warnings([plain[0]], serial: "/dev/cu.usbserial-1").isEmpty)
+        // The examples say nothing that needs remarking on.
+        for file in try FileManager.default.contentsOfDirectory(at: ConfigTests.examples, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
+            #expect(try JSONDecoder().decode(ServerConfig.self, from: Data(contentsOf: file)).warnings.isEmpty, "\(file.lastPathComponent)")
+        }
     }
 
     @Test func pointerPositionsAreMappedToTheDisplayShown() {

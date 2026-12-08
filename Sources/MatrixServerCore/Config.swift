@@ -11,7 +11,8 @@ public struct SourceConfig: Codable, Equatable, Sendable {
     /// Pixel format fourcc for test and uvc sources, for example "420v" or "yuvs".
     public var format: String?
     /// File path for "file"; device name substring or unique ID for "uvc"; for "screen", "main" (default),
-    /// a display index (0, 1, …) or a CGDirectDisplayID.
+    /// a display index (0, 1, …), a CGDirectDisplayID, or "id:<n>" for the CGDirectDisplayID n and
+    /// nothing else (a bare number that is both an index and an identifier is read as the index).
     public var path: String?
     public var device: String?
     /// For "test": true shows a mostly static, desktop-like picture instead of the busy default.
@@ -62,23 +63,28 @@ public struct PointerRegion: Codable, Equatable, Sendable {
 
 /// Recording of targets' video on the server (see `StreamRecorder`).
 public struct RecordingConfig: Codable, Equatable, Sendable {
-    /// Clients with control access may start and stop recordings. Targets with `"record": true`
-    /// are recorded either way.
+    /// Clients with control access may start and stop recordings. Off unless asked for: a
+    /// recording shows everything on the screen, and whether clients may make one is the server
+    /// owner's decision. Targets with `"record": true` are recorded either way.
     public var enabled: Bool
     /// Where the files go. Nil is `recordings` in the server's state directory.
     public var dir: String?
     /// Recordings older than this many days are deleted; 0 keeps them whatever their age.
     public var maxAgeDays: Double
-    /// When all recordings together exceed this many gigabytes the oldest are deleted; 0 sets no limit.
+    /// When the recordings of one target together exceed this many gigabytes its oldest are deleted;
+    /// 0 sets no limit. Each target has this much to itself, so recording one never costs another its files.
     public var maxGB: Double
+    /// Nothing is recorded while the volume has less free space than this many gigabytes (or than
+    /// a twentieth of its size, if that is less); 0 turns the check off.
+    public var minFreeGB: Double
     /// A recording continues in a new file after this many minutes, so that old parts can be deleted.
     public var segmentMinutes: Double
     /// A stream being recorded gets a keyframe this often (seconds), which is where playback can
     /// seek to and where a new file can begin.
     public var keyframeSeconds: Double
 
-    public init(enabled: Bool = true, dir: String? = nil, maxAgeDays: Double = 30, maxGB: Double = 20, segmentMinutes: Double = 10, keyframeSeconds: Double = 10) {
-        self.enabled = enabled; self.dir = dir; self.maxAgeDays = maxAgeDays; self.maxGB = maxGB
+    public init(enabled: Bool = false, dir: String? = nil, maxAgeDays: Double = 30, maxGB: Double = 20, minFreeGB: Double = 5, segmentMinutes: Double = 10, keyframeSeconds: Double = 10) {
+        self.enabled = enabled; self.dir = dir; self.maxAgeDays = maxAgeDays; self.maxGB = maxGB; self.minFreeGB = minFreeGB
         self.segmentMinutes = segmentMinutes; self.keyframeSeconds = keyframeSeconds
     }
     public init(from decoder: Decoder) throws {
@@ -88,9 +94,10 @@ public struct RecordingConfig: Codable, Equatable, Sendable {
         dir = try c.decodeIfPresent(String.self, forKey: .dir)
         maxAgeDays = try c.decodeIfPresent(Double.self, forKey: .maxAgeDays) ?? d.maxAgeDays
         maxGB = try c.decodeIfPresent(Double.self, forKey: .maxGB) ?? d.maxGB
+        minFreeGB = try c.decodeIfPresent(Double.self, forKey: .minFreeGB) ?? d.minFreeGB
         segmentMinutes = try c.decodeIfPresent(Double.self, forKey: .segmentMinutes) ?? d.segmentMinutes
         keyframeSeconds = try c.decodeIfPresent(Double.self, forKey: .keyframeSeconds) ?? d.keyframeSeconds
-        guard maxAgeDays >= 0, maxGB >= 0, segmentMinutes > 0, keyframeSeconds > 0 else {
+        guard maxAgeDays >= 0, maxGB >= 0, minFreeGB >= 0, segmentMinutes > 0, keyframeSeconds > 0 else {
             throw DecodingError.dataCorruptedError(forKey: .enabled, in: c, debugDescription: "recording limits cannot be negative, and segmentMinutes and keyframeSeconds must be above 0")
         }
     }
@@ -264,6 +271,8 @@ public struct ServerConfig: Codable, Equatable, Sendable {
     /// Replace each "screen" source whose `device` is "all" by one source per display in `displays`
     /// (identifier and name, main display first), so that one configuration fits whatever is plugged
     /// in when the server starts. With no display to be found, the main display stands in.
+    /// Each source names its display as "id:<n>": a bare number would be read as a position among
+    /// the displays first, and a display's identifier is often a small number too.
     public func expandingScreens(_ displays: [(id: UInt32, name: String)]) -> ServerConfig {
         var out = self
         for i in out.targets.indices {
@@ -272,9 +281,29 @@ public struct ServerConfig: Codable, Equatable, Sendable {
                 guard !displays.isEmpty else { var one = s; one.device = "main"; return [one] }
                 return displays.map { d in
                     var one = s
-                    one.device = String(d.id); one.id = String(d.id); one.name = d.name
+                    one.device = "id:\(d.id)"; one.id = String(d.id); one.name = d.name
                     return one
                 }
+            }
+        }
+        return out
+    }
+
+    /// Things in the configuration that are allowed but probably not meant, in words for the
+    /// person who wrote it. Said once, when the server starts.
+    public var warnings: [String] {
+        var out = [String]()
+        for t in targets where t.sources.count > 1 {
+            // One absolute pointing device, several pictures: without a region the server cannot
+            // know which part of the bridge's space a display is.
+            guard let serial = t.serial, serial != "local", serial != "sim" else { continue }
+            let without = t.sources.indices.filter { t.sources[$0].pointer == nil }.map(t.displayID)
+            guard !without.isEmpty else { continue }
+            let see = "(see Several displays in docs/running.md)"
+            if without.count == t.sources.count {
+                out.append("target \(t.id): none of its \(t.sources.count) displays has a \"pointer\" region. The pointer follows the picture only on the display the target maps the HID bridge to; on the others use Capture Pointer, or give each source a \"pointer\" region \(see).")
+            } else {
+                out.append("target \(t.id): display\(without.count == 1 ? "" : "s") \(without.joined(separator: ", ")) \(without.count == 1 ? "has" : "have") no \"pointer\" region, so a pointer position there is spread over the bridge's whole space and lands somewhere else. Give every source a \"pointer\" region, or none \(see).")
             }
         }
         return out

@@ -178,7 +178,7 @@ function showTarget(t) {
   $('clip').hidden = !t.daemon;                     // exact clipboard transfer only works with the daemon on the target
   $('audio').hidden = !t.audio;
   const menu = (cls, on) => { for (const li of document.querySelectorAll(`#keys .${cls}`)) li.hidden = !on; };
-  menu('power', t.power); menu('cycling', !!t.powerStep); menu('wake', !!t.wake); menu('record', !!t.canRecord);
+  menu('power', t.power); menu('cycling', !!t.powerStep && !t.viewOnly); menu('wake', !!t.wake); menu('record', !!t.canRecord);
   $('record').textContent = t.recording ? 'Stop recording' : 'Start recording';
   $('rec').hidden = !t.recording;                   // everyone watching sees it, whoever started it
   if (t.powerStep) setStatus(`${t.name}: power cycle, ${{ off: 'switching off', wait: 'waiting', on: 'switching on' }[t.powerStep] ?? t.powerStep}…`);
