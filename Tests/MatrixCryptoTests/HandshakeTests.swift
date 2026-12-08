@@ -69,7 +69,43 @@ import MatrixProtocol
         #expect(throws: HandshakeError.handshakeNotComplete) { try i.split() }
         let m1 = try i.writeMessage()
         #expect(throws: HandshakeError.outOfTurn) { try i.writeMessage() }
-        #expect(throws: HandshakeError.truncated) { try r.readMessage(m1.prefix(10)) }
+        let (_, r2, _, _) = pair()
+        #expect(throws: HandshakeError.truncated) { try r2.readMessage(m1.prefix(10)) }
+        // Once failed, always failed: the whole, valid message is refused too.
+        #expect(throws: HandshakeError.decryptFailed) { try r2.readMessage(m1) }
+    }
+
+    /// Signatures inside the handshake, under valid encryption: one by a key other than the one
+    /// presented, or with the other role's context, ends it, in message 2 and in message 3.
+    @Test func handshakeSignaturesAreChecked() throws {
+        for message in [2, 3] {
+            for wrongKey in [true, false] {
+                let (i, r, _, _) = pair()
+                let signer = message == 2 ? r : i
+                if wrongKey { signer.signerForTests = .generate() }
+                else { signer.contextForTests = message == 2 ? Handshake.initiatorContext : Handshake.responderContext }
+                _ = try r.readMessage(try i.writeMessage())
+                let m2 = try r.writeMessage()
+                if message == 2 {
+                    #expect(throws: HandshakeError.badSignature) { try i.readMessage(m2) }
+                    #expect(i.remoteKeyID == nil)
+                } else {
+                    _ = try i.readMessage(m2)
+                    #expect(throws: HandshakeError.badSignature) { try r.readMessage(try i.writeMessage()) }
+                    #expect(r.remoteKeyID == nil && !r.isComplete)
+                }
+            }
+        }
+    }
+
+    /// An encapsulation key that parses but is not a valid ML-KEM key (coefficients at or above
+    /// the modulus) is refused as a bad key, not with an unexpected error.
+    @Test func refusesNonCanonicalKEMKeys() throws {
+        let r = Handshake(initiator: false, identity: .generate(), prologue: Data())
+        let i = Handshake(initiator: true, identity: .generate(), prologue: Data())
+        var m1 = try i.writeMessage()
+        m1.replaceSubrange(m1.startIndex ..< m1.startIndex + 1536, with: Data(repeating: 0xFF, count: 1536))
+        #expect(throws: HandshakeError.badKey) { _ = try r.readMessage(m1); _ = try r.writeMessage() }
     }
 
     @Test func refusesMalformedKeys() throws {
@@ -93,6 +129,25 @@ import MatrixProtocol
         #expect(back.keyID == id.keyID && back.publicKey == id.publicKey)
         #expect(DeviceIdentity(fileRepresentation: Data(count: 32)) == nil)          // a generation-1 X25519 key
         #expect(id.keyID == Data(SHA384.hash(data: id.publicKey)))
+    }
+
+    /// A missing file makes a new identity and an old (32-byte) one is set aside and replaced; any
+    /// other file is an error, never a reason to become a different device.
+    @Test func identityIsOnlyReplacedWhenMissingOrOld() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("matrix-id-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try PrivateFile.prepare(directory: dir)
+        let url = dir.appendingPathComponent("identity.key")
+        let made = try DeviceIdentity.loadOrCreate(at: url)
+        #expect(try DeviceIdentity.loadOrCreate(at: url).keyID == made.keyID)
+        let old = Data(repeating: 5, count: 32)
+        try PrivateFile.write(old, to: url)
+        let fresh = try DeviceIdentity.loadOrCreate(at: url)
+        let kept = try Data(contentsOf: url.appendingPathExtension("gen1"))
+        #expect(fresh.keyID != made.keyID && kept == old)
+        try PrivateFile.write(Data("damaged".utf8), to: url)
+        #expect(throws: DeviceIdentity.LoadError.self) { try DeviceIdentity.loadOrCreate(at: url) }
+        #expect(try Data(contentsOf: url) == Data("damaged".utf8))      // left as it was, for a person to look at
     }
 
     @Test func privateFilesAreNeverReadableByOthers() throws {

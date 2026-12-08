@@ -13,6 +13,9 @@ const RESPONDER_CONTEXT = te.encode('matrix handshake: responder');
 const INITIATOR_CONTEXT = te.encode('matrix handshake: initiator');
 export const KEY_ID_LENGTH = 48;
 export const MAX_PAYLOAD = 65535 - 16 - 2;
+/** Largest message reassembled from records, as in the native client. */
+export const MAX_MESSAGE = 32 * 1024 * 1024;
+const KEY_ID_HEX = /^[0-9a-f]{96}$/i;
 export const Channel = { control: 0, input: 1, video: 2, clipboard: 3, audio: 4 };
 
 export const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -123,6 +126,7 @@ export class HandshakeInitiator {
     const idEnd = KEM_CIPHERTEXT + EC_PUBLIC + ID_LEN + TAG, sigEnd = idEnd + SIG_LEN + TAG;
     if (msg.length < sigEnd + TAG) throw new Error('handshake message 2 is too short (is the server an older Matrix?)');
     const ct = msg.subarray(0, KEM_CIPHERTEXT), ep = msg.subarray(KEM_CIPHERTEXT, KEM_CIPHERTEXT + EC_PUBLIC);
+    if (ep[0] !== 4) throw new Error('handshake message 2 has a malformed P-384 key');      // uncompressed points only, as CryptoKit sends
     await this.mixHash(ct);
     await this.mixHash(ep);
     const kemSecret = ml_kem1024.decapsulate(ct, this.kem.secretKey);
@@ -151,10 +155,13 @@ export class HandshakeInitiator {
 
 // ---- messages ----
 
+/** A pairing link always names the server's key: without it, whoever answers would be trusted. */
 export function parseLink(link) {
   const u = new URL(link.replace(/^matrix:/, 'http:'));
   const q = u.hash.length > 1 ? new URLSearchParams(u.hash.slice(1)) : u.searchParams;
-  return { host: u.hostname, port: Number(u.port), path: u.pathname || '/', serverKey: q.get('pk') ?? '', token: q.get('token') ?? '', tls: q.get('tls') === '1' };
+  const serverKey = q.get('pk') ?? '';
+  if (!KEY_ID_HEX.test(serverKey)) throw new Error('the link has no valid server key (pk)');
+  return { host: u.hostname, port: Number(u.port), path: u.pathname || '/', serverKey, token: q.get('token') ?? '', tls: q.get('tls') === '1' };
 }
 
 export function parseVideoFrame(msg) {
@@ -202,7 +209,17 @@ export const Input = {
  *   const welcome = await s.connect();
  */
 export class MatrixSession {
-  constructor({ url, identity, serverKey, pairToken = null, name = 'web', kind = 'web', WebSocketImpl = globalThis.WebSocket }) {
+  /**
+   * `serverKey` (96 hex digits, the server's key ID) is required. `allowUnpinned: true` accepts any
+   * server instead, for a direct connection on a trusted network with no pairing token: a token or
+   * a relay must never be handed to a server whose key was not checked.
+   */
+  constructor({ url, identity, serverKey, pairToken = null, name = 'web', kind = 'web', allowUnpinned = false, WebSocketImpl = globalThis.WebSocket }) {
+    if (serverKey) {
+      if (!KEY_ID_HEX.test(serverKey)) throw new Error('serverKey must be the server key ID, 96 hex digits');
+    } else if (!allowUnpinned || pairToken || /\/v1\/client\//.test(new URL(url).pathname)) {
+      throw new Error('a session needs the server key (serverKey) to pin');
+    }
     Object.assign(this, { url, identity, serverKey, pairToken, name, kind, WebSocketImpl });
     this.onControl = null; this.onVideo = null; this.onAudio = null; this.onClose = null;
     this.partial = new Map();
@@ -228,7 +245,7 @@ export class MatrixSession {
             step = 1;
             await hs.read2(data);
             // Pin the server key before revealing anything, including this device's identity and the pairing token.
-            if (this.serverKey && !equal(hs.remoteKeyID, unhex(this.serverKey))) throw new Error('server key does not match the pinned key');
+            if (this.serverKey && !equal(hs.remoteKeyID, unhex(this.serverKey.toLowerCase()))) throw new Error('server key does not match the pinned key');
             this.remoteKeyID = hs.remoteKeyID;
             ws.send(await hs.message3());
             this.sendCipher = hs.send; this.recvCipher = hs.recv;
@@ -262,6 +279,8 @@ export class MatrixSession {
     const pending = this.partial.get(channel);
     if (pending || !fin) {
       const parts = pending ?? [];
+      parts.size = (parts.size ?? 0) + payload.length;
+      if (parts.size > MAX_MESSAGE) { this.partial.delete(channel); throw new Error('message too large'); }
       parts.push(payload);
       if (!fin) { this.partial.set(channel, parts); return; }
       this.partial.delete(channel);

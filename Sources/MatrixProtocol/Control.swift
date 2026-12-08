@@ -12,8 +12,12 @@ public struct Hello: Codable, Equatable, Sendable {
     /// An unpaired client without a token asks to be paired; the server may ask a person at its
     /// screen to approve, showing a random code (`PairingCode.random`). Ignored for clients already paired.
     public var pairRequest: Bool?
-    public init(v: Int = MatrixVersion.proto, name: String, kind: String, pairToken: String? = nil, pairRequest: Bool? = nil) {
-        self.v = v; self.name = name; self.kind = kind; self.pairToken = pairToken; self.pairRequest = pairRequest
+    /// The client learnt the server's key from something it cannot trust (Bonjour, an address typed
+    /// in): the server shows a code even if this client is paired already, so that the client can
+    /// check, through the code exchange, that it reached the Mac whose screen the person is looking at.
+    public var proveServer: Bool?
+    public init(v: Int = MatrixVersion.proto, name: String, kind: String, pairToken: String? = nil, pairRequest: Bool? = nil, proveServer: Bool? = nil) {
+        self.v = v; self.name = name; self.kind = kind; self.pairToken = pairToken; self.pairRequest = pairRequest; self.proveServer = proveServer
     }
 }
 
@@ -154,12 +158,26 @@ public struct PairPrompt: Codable, Equatable, Sendable {
     public init(server: String) { self.server = server }
 }
 
-/// Client to server: the code the user typed. One attempt per prompt.
-public struct PairCode: Codable, Equatable, Sendable {
-    public var code: String
-    public init(code: String) { self.code = code }
-    /// Digits only, so "123 456" and "123456" are the same code.
-    public static func normalize(_ s: String) -> String { String(s.filter(\.isNumber)) }
+/// Client to server, one round of proving the code (see `Passkey`): the commitment to bit `round`
+/// of the code the person typed, as hex.
+public struct PairCommit: Codable, Equatable, Sendable {
+    public var round: Int
+    public var c: String
+    public init(round: Int, c: String) { self.round = round; self.c = c }
+}
+
+/// Server to client, after `pair.commit`: the server's bit `round` of the code on its screen.
+public struct PairBit: Codable, Equatable, Sendable {
+    public var round: Int
+    public var bit: Int
+    public init(round: Int, bit: Int) { self.round = round; self.bit = bit }
+}
+
+/// Client to server, after a `pair.bit` that matched: the nonce opening the commitment, as hex.
+public struct PairOpen: Codable, Equatable, Sendable {
+    public var round: Int
+    public var n: String
+    public init(round: Int, n: String) { self.round = round; self.n = n }
 }
 
 public struct Ping: Codable, Equatable, Sendable {
@@ -194,7 +212,8 @@ public struct ClipboardText: Codable, Equatable, Sendable {
 public enum ControlMessage: Equatable, Sendable {
     // client -> server
     case hello(Hello)
-    case pairCode(PairCode)
+    case pairCommit(PairCommit)
+    case pairOpen(PairOpen)
     case subscribe(Subscribe)
     case unsubscribe(TargetRef)
     case keyframe(TargetRef)
@@ -212,6 +231,7 @@ public enum ControlMessage: Equatable, Sendable {
     case audioEnd(TargetRef)
     case welcome(Welcome)
     case pairPrompt(PairPrompt)
+    case pairBit(PairBit)
     case stream(StreamInfo)
     case streamEnd(TargetRef)
     case control(ControlState)
@@ -226,7 +246,8 @@ public enum ControlMessage: Equatable, Sendable {
 
     public var typeName: String {
         switch self {
-        case .pairPrompt: return "pair.prompt"; case .pairCode: return "pair.code"
+        case .pairPrompt: return "pair.prompt"; case .pairCommit: return "pair.commit"
+        case .pairBit: return "pair.bit"; case .pairOpen: return "pair.open"
         case .hello: return "hello"; case .subscribe: return "subscribe"; case .unsubscribe: return "unsubscribe"
         case .keyframe: return "keyframe"; case .controlRequest: return "control.request"
         case .controlRelease: return "control.release"; case .paste: return "paste"; case .pasteCancel: return "paste.cancel"
@@ -256,7 +277,9 @@ extension ControlMessage: Codable {
         switch self {
         case .hello(let p): try p.encode(to: encoder)
         case .pairPrompt(let p): try p.encode(to: encoder)
-        case .pairCode(let p): try p.encode(to: encoder)
+        case .pairCommit(let p): try p.encode(to: encoder)
+        case .pairBit(let p): try p.encode(to: encoder)
+        case .pairOpen(let p): try p.encode(to: encoder)
         case .subscribe(let p): try p.encode(to: encoder)
         case .unsubscribe(let p), .keyframe(let p), .controlRelease(let p), .pasteCancel(let p), .streamEnd(let p),
              .audioSubscribe(let p), .audioUnsubscribe(let p), .audioEnd(let p): try p.encode(to: encoder)
@@ -284,7 +307,9 @@ extension ControlMessage: Codable {
         switch t {
         case "hello": self = .hello(try Hello(from: decoder))
         case "pair.prompt": self = .pairPrompt(try PairPrompt(from: decoder))
-        case "pair.code": self = .pairCode(try PairCode(from: decoder))
+        case "pair.commit": self = .pairCommit(try PairCommit(from: decoder))
+        case "pair.bit": self = .pairBit(try PairBit(from: decoder))
+        case "pair.open": self = .pairOpen(try PairOpen(from: decoder))
         case "subscribe": self = .subscribe(try Subscribe(from: decoder))
         case "unsubscribe": self = .unsubscribe(try TargetRef(from: decoder))
         case "keyframe": self = .keyframe(try TargetRef(from: decoder))

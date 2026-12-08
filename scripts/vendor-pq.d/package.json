@@ -1,0 +1,10 @@
+{
+  "name": "matrix-vendor-pq",
+  "private": true,
+  "type": "module",
+  "description": "Pinned inputs for scripts/vendor-pq, which bundles ML-KEM-1024 and ML-DSA-87 into web/vendor.",
+  "dependencies": {
+    "@noble/post-quantum": "0.7.1",
+    "esbuild": "0.28.2"
+  }
+}

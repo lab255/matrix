@@ -101,7 +101,9 @@ final class Session {
     var awaitingApproval = false
     var kind = ""
     var connectedAt = Date()
-    init(number: Int, link: PeerLink) { self.number = number; self.link = link }
+    /// Where the connection came from, for limits on strangers: an address (an IPv6 /64), or "relay".
+    let source: String
+    init(number: Int, link: PeerLink, source: String) { self.number = number; self.link = link; self.source = source }
 }
 
 /// What the server is doing, for a status display. Written to a file by the server process so the
@@ -161,15 +163,29 @@ public final class MatrixServer {
     /// of them knows can only pair. Change through `configure` once the server has started.
     public var authenticators: [ClientAuthenticator]
     /// Connections that have not been admitted (still in the handshake, or refused and about to be
-    /// closed) are limited to this many, so that strangers cannot hold unlimited state here. Beyond
-    /// it the oldest gives way: an honest client is admitted within a few round trips.
+    /// closed) are limited to this many, so that strangers cannot hold unlimited state here, and to
+    /// `maxUnadmittedPerSource` from any one address. Beyond either, the oldest connection from the
+    /// address holding the most gives way: a flood from one place pushes out its own connections,
+    /// not other people's. An honest client is admitted within a few round trips.
     public var maxUnadmitted = 32
+    /// Tests only: behave like a server that ignores `proveServer`, to check that clients refuse it.
+    var admitsWithoutProofForTests = false
+    public var maxUnadmittedPerSource = 8
+    /// New connections are taken at these rates (burst, then per second), from each address and in
+    /// all. Beyond them a connection is closed before any handshake work: each costs the server
+    /// public-key operations, which a stranger must not be able to make it do without limit.
+    public var handshakeRate: (perSource: TokenBucket, total: TokenBucket) = (TokenBucket(burst: 32, perSecond: 8), TokenBucket(burst: 256, perSecond: 64)) {
+        didSet { limiter = HandshakeLimiter(perSource: handshakeRate.perSource, total: handshakeRate.total) }
+    }
+    private lazy var limiter = HandshakeLimiter(perSource: handshakeRate.perSource, total: handshakeRate.total)
+    /// Handshakes run here, beside the server's own queue (see `PeerLink.cryptoQueue`).
+    private let handshakeQueue = DispatchQueue(label: "matrix.handshake", qos: .userInitiated, attributes: .concurrent)
     /// Host name or address clients should use, published with the Bonjour advertisement. Set before `start`.
     public var advertisedHost: String?
     /// Advertise the server on the local network as `_matrix._tcp`, so viewers can find it.
     public var advertise = true
     /// The pairing request on show: whose, which session waits, the code, and how to take it down.
-    private var pendingPair: (key: Data, session: Session, code: String, close: () -> Void)?
+    private var pendingPair: (key: Data, session: Session, code: String, verifier: Passkey.Verifier, close: () -> Void)?
     private var approvalPending: Bool { pendingPair != nil }
     /// Waits between pairing requests after ones that failed, longer after each (the last repeats).
     /// Across all clients: keys and addresses cost an attacker nothing, so per-client limits would not hold.
@@ -268,7 +284,8 @@ public final class MatrixServer {
         }
         l.newConnectionHandler = { [weak self] c in self?.accept(c) }
         if advertise && config.port != 0 {
-            // Enough for a viewer to connect and pin the key; the key is checked again by the pairing code.
+            // Enough for a viewer to find the server. A viewer that has not paired cannot tell this key from
+            // an impostor's; pairing by code (`Passkey`) is what binds the two.
             var txt = NWTXTRecord()
             txt["pk"] = store.identity.keyID.hex
             txt["tls"] = config.tls != nil ? "1" : "0"
@@ -345,9 +362,14 @@ public final class MatrixServer {
 
     public func createPairingToken(tenant: String = ServerConfig.defaultTenant) -> String {
         var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        // A token is a password: never hand out a predictable one.
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { fatalError("no system randomness") }
         let token = Data(bytes).hex
-        queue.sync { pairingTokens[token] = (tenant, Date().addingTimeInterval(600)) }
+        queue.sync {
+            let now = Date()
+            pairingTokens = pairingTokens.filter { $0.value.expires > now }        // expired ones are of no use to anyone
+            pairingTokens[token] = (tenant, now.addingTimeInterval(600))
+        }
         return token
     }
 
@@ -425,6 +447,7 @@ public final class MatrixServer {
             let tls = url.scheme == "wss" ? NWProtocolTLS.Options() : nil        // a relay is a public server: verify its certificate
             let connection = NWConnection(to: .url(url), using: Transport.parameters(tls: tls, headers: headers))
             let link = PeerLink(connection: connection, role: .responder, identity: store.identity, queue: queue)
+            link.cryptoQueue = handshakeQueue
             relayIdle.append(link)
             let parkedAt = hostMicros()
             // The relay says "paired" when it joins a client to this connection (and the client's first
@@ -433,7 +456,7 @@ public final class MatrixServer {
             let taken: () -> Void = { [weak self, weak link] in
                 guard let self, let link, let i = self.relayIdle.firstIndex(where: { $0 === link }) else { return }
                 self.relayIdle.remove(at: i); self.relayBackoff = 1; self.relayConnected = true
-                self.adopt(link)
+                self.adopt(link, source: "relay")
                 self.dialRelay()
             }
             link.onNotice = { if $0 == "paired" { taken() } }
@@ -454,17 +477,28 @@ public final class MatrixServer {
     }
 
     private func accept(_ connection: NWConnection) {
+        let source = HandshakeLimiter.source(of: connection.endpoint)
+        guard limiter.allow(source, now: hostMicros()) else { connection.cancel(); return }
         let link = PeerLink(connection: connection, role: .responder, identity: store.identity, queue: queue)
-        adopt(link)
+        link.cryptoQueue = handshakeQueue
+        guard adopt(link, source: source) else { return }
         link.start()
     }
 
     /// Turn a link into a session. The link is already started when it comes from the relay.
-    private func adopt(_ link: PeerLink) {
+    @discardableResult
+    private func adopt(_ link: PeerLink, source: String) -> Bool {
+        // A relay's connections all share one source; only the overall rate applies to them.
+        if source == "relay", !limiter.allowTotal(now: hostMicros()) { link.close("too many connections"); return false }
         let waiting = sessions.values.filter { $0.client == nil && !$0.awaitingApproval }
-        if waiting.count >= maxUnadmitted, let oldest = waiting.min(by: { $0.number < $1.number }) { oldest.link.close("too many connections waiting") }
+        let mine = waiting.filter { $0.source == source }
+        let perSourceFull = source != "relay" && mine.count >= maxUnadmittedPerSource
+        if perSourceFull || waiting.count >= maxUnadmitted {
+            let heaviest = perSourceFull ? mine : Dictionary(grouping: waiting, by: \.source).values.max { $0.count < $1.count } ?? []
+            heaviest.min { $0.number < $1.number }?.link.close("too many connections waiting")
+        }
         let number = nextSession; nextSession += 1
-        let session = Session(number: number, link: link)
+        let session = Session(number: number, link: link, source: source)
         sessions[number] = session
         link.setReceiveLimits(Reassembler.unadmittedLimits)
         link.onMessage = { [weak self, weak session] channel, message in
@@ -479,6 +513,7 @@ public final class MatrixServer {
         queue.asyncAfter(deadline: .now() + 10) { [weak session] in
             if let session, session.client == nil, !session.awaitingApproval { session.link.close("handshake timeout") }
         }
+        return true
     }
 
     private func closed(_ session: Session, _ reason: String) {
@@ -563,7 +598,9 @@ public final class MatrixServer {
                 fail(session, "server_error", "the server could not save the pairing", close: true); return
             }
         }
-        if client == nil, h.pairRequest == true, let approve = approvePairing {
+        // A client that cannot trust the key it reached this server by asks for the code even when it is paired.
+        let wantsCode = h.pairRequest == true && (client == nil || (h.proveServer == true && h.pairToken == nil && !admitsWithoutProofForTests))
+        if wantsCode, let approve = approvePairing {
             // A new request (not the same client reconnecting to the one on show) waits out the back-off.
             if pendingPair?.key != key, let wait = throttle.wait(now: Date()) {
                 let s = Int(wait.rounded(.up))
@@ -572,15 +609,24 @@ public final class MatrixServer {
             askToPair(session, key: key, name: name, kind: kind, approve: approve); return
         }
         guard let client else { fail(session, "unauthorized", "this client is not paired with the server", close: true); return }
+        guard h.proveServer != true || h.pairToken != nil || admitsWithoutProofForTests else { fail(session, "unauthorized", "\(config.name) cannot show a pairing code", close: true); return }
         admit(session, client, kind: kind)
     }
 
-    /// Show a code on this Mac's screen and wait for the client to send it back.
+    /// Show a code on this Mac's screen and wait for the client to prove it has it (see `Passkey`).
     private func askToPair(_ session: Session, key: Data, name: String, kind: String, approve: PairingApproval) {
         if let p = pendingPair {
             guard p.key == key else { fail(session, "busy", "another pairing request is waiting for an answer", close: true); return }
-            // The same client again (it reconnected): the code on screen stays, this session takes over.
-            pendingPair = (key, session, p.code, p.close)
+            // The same client again (it reconnected). Before any of the code has been revealed, the code
+            // on screen stays and this session takes over. After, it is spent: a client could otherwise
+            // learn the code a bit at a time by reconnecting instead of answering.
+            guard !p.verifier.started, let verifier = verifier(code: p.code, session: session, key: key) else {
+                endPairing("request from \(name) restarted part-way")
+                fail(p.session, "unauthorized", "the pairing was interrupted", close: true)
+                fail(session, "unauthorized", "the pairing was interrupted; choose \(config.name) again for a new code", close: true)
+                return
+            }
+            pendingPair = (key, session, p.code, verifier, p.close)
             p.session.awaitingApproval = false; p.session.link.close("replaced by a newer connection")
             session.awaitingApproval = true; session.kind = kind
             pendingNames[session.number] = name
@@ -588,19 +634,20 @@ public final class MatrixServer {
             return
         }
         let code = PairingCode.random()
+        guard let verifier = verifier(code: code, session: session, key: key) else { fail(session, "server_error", "pairing is not available", close: true); return }
         session.awaitingApproval = true; session.kind = kind
         log("pairing request from \(name) (\(key.hex.prefix(12))); showing a code")        // never the code itself: logs get read and shared
         // Both end the request for this client, whichever of its connections is waiting by then.
         let close = approve(name, code) { [weak self] in
             self?.queue.async {
-                guard let self, let p = self.pendingPair, p.key == key else { return }
+                guard let self, let p = self.pendingPair, p.key == key, p.code == code else { return }
                 self.pendingPair = nil
                 self.log("pairing with \(name) cancelled on this Mac")
                 self.pairingFailed("cancelled")
                 self.fail(p.session, "unauthorized", "pairing was cancelled on \(self.config.name)", close: true)
             }
         }
-        pendingPair = (key, session, code, close)
+        pendingPair = (key, session, code, verifier, close)
         pendingNames[session.number] = name
         session.link.send(.pairPrompt(PairPrompt(server: config.name)))
         // Nobody finished it: take the code down.
@@ -612,18 +659,67 @@ public final class MatrixServer {
         }
     }
 
+    /// The code bound to this session: its handshake and the keys at both ends.
+    private func verifier(code: String, session: Session, key: Data) -> Passkey.Verifier? {
+        guard let h = session.link.handshakeHash else { return nil }
+        return Passkey.Verifier(code: code, transcript: h, clientKeyID: key, serverKeyID: store.identity.keyID)
+    }
+
+    /// Take the code down and count the attempt as failed.
+    /// The session stays marked as waiting, so it can say nothing more (not even a new `hello`)
+    /// before it is closed.
+    private func endPairing(_ why: String) {
+        guard let p = pendingPair else { return }
+        p.close(); pendingPair = nil
+        pairingFailed(why)
+    }
+
     private var pendingNames = [Int: String]()
 
-    /// While a pairing request waits, the only message that counts is the code.
+    /// While a pairing request waits, the only messages that count are the rounds proving the code.
+    /// Any failure is final and spends the code; the next request gets a new one.
     private func pairingMessage(_ session: Session, _ msg: ControlMessage) {
-        guard case .pairCode(let c) = msg else { return }                 // pings and the like: ignored, not fatal
         guard let p = pendingPair, p.session === session else { return }
+        let name = pendingNames[session.number] ?? "viewer"
+        do {
+            switch msg {
+            case .pairCommit(let c):
+                guard let commitment = Data(hex: c.c) else { throw Passkey.Failure.protocolError }
+                let wasStarted = p.verifier.started
+                let bit = try p.verifier.commit(round: c.round, commitment: commitment)
+                if !wasStarted {
+                    // Twenty quick round trips: a client that stalls part-way is not given time to
+                    // find out the rest of the code some other way.
+                    let verifier = p.verifier
+                    queue.asyncAfter(deadline: .now() + 30) { [weak self] in
+                        guard let self, let p = self.pendingPair, p.verifier === verifier else { return }
+                        self.endPairing("exchange with \(name) stalled")
+                        self.fail(p.session, "unauthorized", "the pairing took too long", close: true)
+                    }
+                }
+                session.link.send(.pairBit(PairBit(round: c.round, bit: bit)))
+                return
+            case .pairOpen(let o):
+                guard let nonce = Data(hex: o.n) else { throw Passkey.Failure.protocolError }
+                guard try p.verifier.open(round: o.round, nonce: nonce) else { return }
+            default:
+                return                                                     // pings and the like: ignored, not fatal
+            }
+        } catch {
+            pendingNames[session.number] = nil
+            endPairing(error as? Passkey.Failure == .wrongCode ? "wrong code from \(name)" : "bad pairing message from \(name)")
+            fail(session, "bad_code", "that is not the code \(config.name) showed", close: true)
+            return
+        }
+        // Every round passed.
         p.close(); pendingPair = nil
         session.awaitingApproval = false
-        let name = pendingNames.removeValue(forKey: session.number) ?? "viewer"
-        guard constantTimeEqual(PairCode.normalize(c.code), PairCode.normalize(p.code)) else {
-            pairingFailed("wrong code from \(name)")
-            fail(session, "bad_code", "that is not the code \(config.name) showed", close: true); return
+        pendingNames[session.number] = nil
+        if let known = authenticate(p.key, session.hello ?? Hello(name: name, kind: session.kind)) {
+            // Already paired, and asked for the code only to check this server: as it was, access unchanged.
+            log("\(name) checked this server with a code")
+            throttle.succeeded()
+            admit(session, known, kind: session.kind); return
         }
         do {
             let record = try store.pair(key: p.key, name: name, tenant: ServerConfig.defaultTenant)
@@ -1323,11 +1419,53 @@ public final class MatrixServer {
     }
 }
 
-/// Compares two codes without stopping at the first difference.
-private func constantTimeEqual(_ a: String, _ b: String) -> Bool {
-    let x = Array(a.utf8), y = Array(b.utf8)
-    guard x.count == y.count else { return false }
-    return zip(x, y).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+/// A rate: `burst` at once, refilled at `perSecond`.
+public struct TokenBucket: Sendable {
+    public var burst: Double, perSecond: Double
+    var tokens: Double, last: UInt64 = 0
+    public init(burst: Double, perSecond: Double) { self.burst = burst; self.perSecond = perSecond; tokens = burst }
+    mutating func take(now: UInt64) -> Bool {
+        if last != 0 { tokens = min(burst, tokens + Double(now &- last) / 1e6 * perSecond) }
+        last = now
+        guard tokens >= 1 else { return false }
+        tokens -= 1; return true
+    }
+}
+
+/// Rate limits on new connections, before any handshake work is done for them.
+struct HandshakeLimiter {
+    let perSourceTemplate: TokenBucket
+    var total: TokenBucket
+    private var sources = [String: TokenBucket]()
+    init(perSource: TokenBucket, total: TokenBucket) { perSourceTemplate = perSource; self.total = total }
+
+    /// Takes from both buckets, or from neither.
+    mutating func allow(_ source: String, now: UInt64) -> Bool {
+        var mine = sources[source] ?? perSourceTemplate
+        guard mine.take(now: now) else { sources[source] = mine; return false }
+        guard total.take(now: now) else { mine.tokens += 1; sources[source] = mine; return false }
+        sources[source] = mine
+        // Forget addresses whose buckets have refilled, so the table stays small.
+        if sources.count > 4096 {
+            sources = sources.filter { _, b in b.tokens + Double(now &- b.last) / 1e6 * b.perSecond < b.burst }
+        }
+        return true
+    }
+
+    mutating func allowTotal(now: UInt64) -> Bool { total.take(now: now) }
+
+    /// The address a connection came from; IPv6 addresses by their /64, which one subscriber usually holds whole.
+    static func source(of endpoint: NWEndpoint) -> String {
+        guard case .hostPort(let host, _) = endpoint else { return "\(endpoint)" }
+        switch host {
+        case .ipv4(let a): return "\(a)"
+        case .ipv6(let a):
+            if let v4 = a.asIPv4 { return "\(v4)" }
+            return a.rawValue.prefix(8).map { String(format: "%02x", $0) }.joined()
+        case .name(let n, _): return n
+        @unknown default: return "\(host)"
+        }
+    }
 }
 
 /// Back-off for pairing requests. Each request that ends without a pairing makes the next one wait

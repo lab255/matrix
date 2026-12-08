@@ -1,4 +1,4 @@
-// @noble/post-quantum 0.7.1 (with @noble/hashes, @noble/curves, @noble/ciphers 2.4.0), MIT licence,
+// @noble/post-quantum 0.7.1 with @noble/hashes 2.4.0 and @noble/curves 2.4.0, MIT licence,
 // Paul Miller (paulmillr.com). Only ml_kem1024 and ml_dsa87, bundled by scripts/vendor-pq; do not edit.
 // node_modules/@noble/hashes/_u64.js
 var U32_MASK64 = BigInt(4294967295), _32n = /* @__PURE__ */ BigInt(32);

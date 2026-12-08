@@ -113,6 +113,7 @@ extension SavedServer {
     func options(name: String, identity: DeviceIdentity, route: Route) -> MatrixClient.Options? {
         guard let key = Data(hex: serverKey), key.count == DeviceIdentity.keyIDLength else { return nil }
         var o = MatrixClient.Options(route: route, name: name, kind: "native", identity: identity, pinnedServerKey: key)
+        o.trustsServerKey = true        // pinned at an earlier pairing
         if verifyCertificate == true { o.verifyCertificate = true }
         o.pairRequest = true            // if that Mac has since unpaired this one, it asks for a code instead of refusing
         return o

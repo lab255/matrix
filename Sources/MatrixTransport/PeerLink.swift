@@ -40,10 +40,17 @@ public final class PeerLink {
     private var closed = false
 
     public private(set) var remoteKeyID: Data?
+    /// The handshake's transcript hash, the same on both ends of this session and no other. Pairing binds to it.
+    public private(set) var handshakeHash: Data?
     public private(set) var isReady = false
     /// Ciphertext bytes handed to the network stack but not yet written to the socket.
     public private(set) var pendingBytes = 0
     public private(set) var bytesSent = 0
+
+    /// Responder only: where the handshake's public-key work runs (about 2 ms a message), so that a
+    /// burst of strangers' handshakes does not hold up `queue`, which carries everyone's video.
+    /// Nil does it on `queue`. Set before `start`.
+    public var cryptoQueue: DispatchQueue?
 
     /// Initiator only: return false to reject the responder's static key (pinning).
     public var verifyRemoteKey: ((Data) -> Bool)?
@@ -133,7 +140,7 @@ public final class PeerLink {
 
     private func finishHandshake() {
         guard let hs = handshake, let rs = hs.remoteKeyID, let ciphers = try? hs.split() else { close("handshake incomplete"); return }
-        remoteKeyID = rs
+        remoteKeyID = rs; handshakeHash = hs.handshakeHash
         sendCipher = ciphers.send; recvCipher = ciphers.receive
         handshake = nil
         isReady = true
@@ -152,8 +159,34 @@ public final class PeerLink {
                 if !self.closed { self.receiveNext() }
                 return
             }
+            if self.handshake != nil, self.role == .responder, let cq = self.cryptoQueue {
+                self.handshakeOffQueue(data, cq) { if !self.closed { self.receiveNext() } }
+                return
+            }
             self.handle(data)
             if !self.closed { self.receiveNext() }
+        }
+    }
+
+    /// A responder's handshake step on `cq`. Nothing else touches the handshake meanwhile: the next
+    /// message is not read until this one has been answered.
+    private func handshakeOffQueue(_ data: Data, _ cq: DispatchQueue, then next: @escaping () -> Void) {
+        guard let hs = handshake else { return }
+        if let first = onFirstMessage { onFirstMessage = nil; first() }
+        guard data.count <= PeerLink.maxHandshakeMessage else { close("handshake failed: message too large"); return }
+        cq.async { [self] in
+            var reply: Data?, failure: String?
+            do {
+                _ = try hs.readMessage(data)
+                if !hs.isComplete { reply = try hs.writeMessage() }
+            } catch { failure = "handshake failed: \(error)" }
+            queue.async { [self] in
+                guard !closed else { return }
+                if let failure { close(failure); return }
+                if let reply { rawSend(reply) }
+                if hs.isComplete { finishHandshake() }
+                next()
+            }
         }
     }
 

@@ -173,16 +173,9 @@ public final class ServerStore {
         // The key is the server's identity and the client list says who may control this machine:
         // neither is anyone else's to read, and the list must not be anyone else's to write.
         try PrivateFile.prepare(directory: directory)
-        let keyURL = directory.appendingPathComponent("identity.key")
-        if let raw = try? Data(contentsOf: keyURL), let id = DeviceIdentity(fileRepresentation: raw) {
-            identity = id
-            PrivateFile.tighten(keyURL)
-        } else {
-            // None yet, or a generation-1 (X25519) key: a new post-quantum identity. Every client
-            // pairs again, since its pinned key no longer matches.
-            identity = DeviceIdentity.generate()
-            try PrivateFile.write(identity.fileRepresentation, to: keyURL)
-        }
+        // None yet, or a generation-1 (X25519) key: a new post-quantum identity, and every client
+        // pairs again since its pinned key no longer matches. Anything else unreadable stops here.
+        identity = try DeviceIdentity.loadOrCreate(at: directory.appendingPathComponent("identity.key"))
         PrivateFile.tighten(clientsURL)
         reload()
     }

@@ -35,9 +35,16 @@ async function supportedCodecs() {
 }
 
 async function loadIdentity() {
-  // A generation-1 (X25519) identity is replaced: servers refuse it, and this browser pairs again.
+  // A generation-1 identity (an X25519 JWK) is replaced: servers refuse it, and this browser pairs
+  // again. It is kept aside, not dropped. Anything else that does not load is an error: quietly
+  // becoming a different device would unpair this browser from everything.
   const saved = localStorage.getItem('matrix.identity');
-  if (saved) { try { return await Identity.fromJSON(JSON.parse(saved)); } catch { /* older or damaged: make a new one */ } }
+  if (saved) {
+    const o = JSON.parse(saved);
+    if (o?.v === 2) return Identity.fromJSON(o);
+    if (o?.kty !== 'OKP' || o?.crv !== 'X25519') throw new Error('the identity stored in this browser is not one Matrix knows');
+    localStorage.setItem('matrix.identity.gen1', saved);
+  }
   const id = await Identity.generate();
   localStorage.setItem('matrix.identity', JSON.stringify(id.toJSON()));
   return id;
@@ -59,7 +66,10 @@ function loadServer() {
   const pending = sessionStorage.getItem('matrix.pending');
   if (pending) return JSON.parse(pending);
   const saved = localStorage.getItem('matrix.server');
-  return { server: saved ? JSON.parse(saved) : null, token: null };
+  const server = saved ? JSON.parse(saved) : null;
+  // Saved under generation 1 (a 64-digit X25519 key): that server no longer has the key, so pair again.
+  if (server && !/^[0-9a-f]{96}$/i.test(server.serverKey ?? '')) { localStorage.removeItem('matrix.server'); return { server: null, token: null }; }
+  return { server, token: null };
 }
 
 async function start() {
@@ -73,13 +83,24 @@ async function start() {
     setStatus('Not paired'); return;
   }
   const codecs = await supportedCodecs();
-  const identity = await loadIdentity();
+  let identity;
+  try { identity = await loadIdentity(); } catch (e) {
+    console.error(e);
+    show('<h1>Cannot load this browser\'s identity</h1><p>The key Matrix keeps in this browser\'s storage could not be read. Clear this site\'s data to make a new one, then pair again.</p>');
+    setStatus('Identity unreadable'); return;
+  }
   connect(server, token, identity, codecs);
 }
 
 function connect(server, token, identity, codecs) {
   setStatus('Connecting…');
-  session = new MatrixSession({ url: server.url, identity, serverKey: server.serverKey, pairToken: token, name: navigator.platform || 'browser', kind: 'web' });
+  try {
+    session = new MatrixSession({ url: server.url, identity, serverKey: server.serverKey, pairToken: token, name: navigator.platform || 'browser', kind: 'web' });
+  } catch (e) {
+    sessionStorage.removeItem('matrix.pending');
+    show('<h1>That pairing link is not valid</h1><p>Open the pairing link from <code>matrix-server</code> again: it must carry the server\'s key.</p>');
+    setStatus('Not paired'); return;
+  }
   session.onControl = onControl;
   session.onVideo = onVideo;
   session.onAudio = onAudio;

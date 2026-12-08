@@ -22,8 +22,9 @@ Generation 2 of the session replaces generation 1 (`Noise_XX_25519_AESGCM_SHA256
 the two do not interoperate: a peer of the other generation fails the handshake. It was made in
 response to the December 2026 advisories (NSA "Immediate Actions to Push Toward Post-Quantum",
 CSA PP-26-4956, and others), which no longer approve 256-bit elliptic curves such as X25519 and
-ask for CNSA 2.0 algorithms. Every primitive here is one CNSA 2.0 lists, and the key exchange is
-a hybrid, so the session stays secret as long as either ML-KEM-1024 or P-384 holds.
+ask for CNSA 2.0 algorithms. ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384 are the CNSA 2.0
+algorithms. P-384 is CNSA 1.0, kept alongside ML-KEM as a hybrid, so the session stays secret as long
+as either ML-KEM-1024 or P-384 holds.
 
 | | |
 |---|---|
@@ -69,8 +70,10 @@ decrypt ends the session.
 
 Implementations: `Sources/MatrixCrypto/Handshake.swift` (CryptoKit, macOS 26 or later) and
 `web/matrix.js` (WebCrypto for P-384, AES-GCM and SHA-384; a vendored bundle of
-`@noble/post-quantum` 0.7.1 for ML-KEM-1024 and ML-DSA-87, rebuilt by `scripts/vendor-pq`, SHA-256
-`226197901ef67e461a49c93ebd413e5b256a2f7e334ad44e2fd31bf47933aa1f`). ML-KEM encapsulation and
+`@noble/post-quantum` 0.7.1 for ML-KEM-1024 and ML-DSA-87). `scripts/vendor-pq` rebuilds the bundle
+with `npm ci` from the lockfile in `scripts/vendor-pq.d`, and records its SHA-256 beside it
+(`web/vendor/noble-post-quantum.js.sha256`); `scripts/vendor-pq --check` confirms that a fresh build is
+identical, and `scripts/interop` checks the file against the recorded hash. ML-KEM encapsulation and
 ML-DSA signing are randomised, so there are no fixed test vectors; `scripts/interop` runs the
 JavaScript client against the Swift server.
 
@@ -80,8 +83,9 @@ Each device has a long-lived ML-DSA-87 identity, stored as its 32-byte seed. It 
 **key ID**, the SHA-384 hash of its public key (48 bytes, 96 hex digits): that is what links,
 Bonjour advertisements (`pk` in the TXT record), the server's paired list and the viewer's saved
 Macs hold, and what a client pins. Identity files hold the 4 bytes `MXI2` followed by the seed; a
-generation-1 file (a 32-byte X25519 key) is replaced by a new identity, so every device pairs
-again after the update, and a server drops generation-1 entries from its paired list. The
+generation-1 file (a 32-byte X25519 key) is kept as `<name>.gen1` and replaced by a new identity, so
+every device pairs again after the update, and a server drops generation-1 entries from its paired
+list. A file that is neither is an error: a device never quietly becomes another. The
 server's key ID and a one-time pairing token are given to a new client out of band, as a link:
 
 ```
@@ -101,6 +105,24 @@ matrix://HOST:PORT?pk=<server key ID, 96 hex digits>&token=<32 hex digits>
 - An unpaired client without a valid token gets `error` with code `unauthorized` and is disconnected.
 - Through a relay the client must already hold `pk`: a relay could answer as any server, so a
   server's key is never learnt (trusted on first use) over one.
+- Pairing by code (no link) is passkey entry, as in Bluetooth: the code is the value (below 10^6,
+  so below 2^20) of the six digits, proved one bit per round (`pair.commit`, `pair.bit`,
+  `pair.open`). Each commitment is bound to the session's handshake hash and both key IDs. A
+  device in the middle runs a separate session with each end, so it cannot pass the client's proof
+  on: it has to commit to each bit before the server reveals it, and a wrong guess ends the attempt
+  and takes the code down. Whether the client opens or stops still tells it one bit per attempt,
+  so its chance per code is at most 21/2^20 (about 1 in 50,000). Each failure is visible to the
+  person (the viewer reports possible interception) and counts towards the server's back-off.
+  Typing the same code into a second attempt would leak more, so a client refuses any code it has
+  already been given in the last half hour; an honest server never shows the same code twice. A
+  server allows 30 seconds for all 20 rounds once they start. The exchange uses SHA-384 alone, so
+  it holds against a quantum computer; classical PAKEs such as CPace rest on elliptic curves. A
+  pairing link (which carries `pk`) is stronger still and is preferred where it can be passed on.
+- A client that reached a server by a key it cannot trust (from Bonjour, or learnt in the
+  handshake after an address was typed) sets `proveServer` in `hello`. The server then shows a
+  code even if the client is paired already, and a paired client that proves it is admitted under
+  its existing record. Such a client treats a `welcome` that was not preceded by the whole
+  exchange as an impostor (`unverified_server`). A server that cannot show a code refuses it.
 - The `name` and `kind` in `hello` are the client's own claims. The server shows and logs them
   with control, formatting and line-breaking characters removed, cut to 80 and 16 characters.
 
@@ -138,9 +160,11 @@ the life of the connection.
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`), `pairToken`?, `pairRequest`? | Must be the first message. An unpaired client without a token may set `pairRequest: true`: the server then shows a 6-digit code on its screen and answers `pair.prompt`; nothing else is accepted (or answered) until `pair.code`. The code is random (system CSPRNG), new for each request and known only to the server, so typing it in proves the person can see the server's screen. It does not authenticate the server to the client: a first pairing trusts the server key it reaches (pinned from then on, as with a link without `pk`). Binding the code to the keys is the next step: a commit-then-code exchange over the post-quantum handshake (classical PAKEs such as CPace rest on elliptic curves). One attempt per code; a wrong one is `error` `bad_code`, a cancelled or expired one `unauthorized`. A second request from the same client takes over the one on show; one from another client meanwhile is `busy`. Every request that ends without a pairing (wrong code, cancelled, expired, or the client leaving) makes the next new request, from any client, wait: 2 s, 10 s, 1 min, 5 min, 15 min, then 1 h each time; until then requests get `error` `rate_limited`. A pairing resets it, as does a day without failures. The limit is server-wide because keys and addresses cost an attacker nothing; at one guess an hour, the chance of guessing a code is about 1% a year. |
-| `pair.code` | `code` | Client to server, only while a pairing request waits. |
+| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`), `pairToken`?, `pairRequest`?, `proveServer`? | Must be the first message. An unpaired client without a token may set `pairRequest: true`: the server then shows a random 6-digit code on its screen (system CSPRNG, new for each request, known only to the server) and answers `pair.prompt`; nothing else is accepted (or answered) until the client has proved it holds the code, over this session, with the passkey exchange below. A second request from the same client takes over the one on show, unless the exchange had started (then the code is spent and both are refused with `unauthorized`); one from another client meanwhile is `busy`. Every request that ends without a pairing (wrong code, cancelled, expired, or the client leaving) takes the code down and makes the next new request, from any client, wait: 2 s, 10 s, 1 min, 5 min, 15 min, then 1 h each time; until then requests get `error` `rate_limited`. A pairing resets it, as does a day without failures. The limit is server-wide because keys and addresses cost an attacker nothing. |
 | `pair.prompt` | `server` | Server to client: type in the code shown on `server`'s screen. |
+| `pair.commit` | `round`, `c` (hex) | Client to server, round `i` of 20: `c` = SHA-384(`matrix pair passkey v1` ‖ `h` ‖ client key ID ‖ server key ID ‖ `i` (1 byte) ‖ bit `i` of the typed code (1 byte) ‖ `n`), with `n` 32 fresh random bytes and `h` the handshake hash of this session. |
+| `pair.bit` | `round`, `bit` | Server to client: bit `round` of the code on its screen, sent only after that round's commitment. |
+| `pair.open` | `round`, `n` (hex) | Client to server: opens the commitment, sent only if the server's bit equals the client's. The server recomputes `c`; a mismatch (or any message out of order) is `error` `bad_code` and spends the code. After round 19 the client is paired and gets `welcome`. A client whose bit differs stops and sends nothing more. |
 | `subscribe` | `tid`, `codecs` (most preferred first) | Start video for a target. Replaces any earlier subscription to it. |
 | `unsubscribe` | `tid` | Stop video. Answered with `stream.end`. |
 | `keyframe` | `tid` | Ask for a keyframe (rate limited by the server). |
@@ -299,7 +323,6 @@ same `view`/`control` decision in `Authorizer`. Authenticators are asked again w
 reloaded, which is how an expired or revoked certificate ends a running session. The other
 direction, the viewer trusting a Mac it has never seen, works the same way with a certificate for
 the server's key in `welcome`, checked against the key pinned from the handshake before the Mac
-is saved. That also closes today's gap in a first pairing by code, which authenticates the
-person at the screen but not the server (the planned commit-then-code pairing closes it for
-pairing without an account). The account service never sees session keys or traffic, and a
+is saved; without an account, the passkey exchange of a pairing by code is what binds the two
+keys. The account service never sees session keys or traffic, and a
 server keeps working with its paired list when the service cannot be reached.

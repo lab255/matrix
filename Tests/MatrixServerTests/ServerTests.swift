@@ -191,12 +191,12 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
             return (c, seen)
         }
         func prompted(_ m: ControlMessage) -> PairPrompt? { if case .pairPrompt(let p) = m { return p }; return nil }
-        func wrong() -> String { String(format: "%06u", (Int(PairCode.normalize(lastCode() ?? "0"))! + 1) % 1_000_000) }
+        func wrong() -> String { String(format: "%06u", (Passkey.value(of: lastCode() ?? "0") ?? 0) ^ 1) }
 
         // A wrong code: the next request, from anyone (a new key here), is refused for a while.
         let (c1, s1) = request()
         #expect(await waitUntil { s1.first(prompted) != nil })
-        c1.send(.pairCode(PairCode(code: wrong())))
+        c1.submitPairingCode(wrong())
         #expect(await waitUntil { s1.closed != nil })
         let (c2, s2) = request()
         #expect(await waitUntil { s2.closed != nil })
@@ -230,7 +230,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         func count() -> (shown: Int, closed: Int) { shown.lock.lock(); defer { shown.lock.unlock() }; return (shown.codes.count, shown.closed) }
         func request(_ name: String, _ identity: DeviceIdentity) -> (MatrixClient, Seen) {
             var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: name, kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.keyID)
-            o.pairRequest = true
+            o.pairRequest = true; o.trustsServerKey = true
             let c = MatrixClient(options: o), seen = Seen()
             c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
             c.connect()
@@ -245,19 +245,22 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         c1.send(.ping(Ping(id: 1, ts: 0)))
         try await Task.sleep(nanoseconds: 300_000_000)
         #expect(s1.closed == nil)
-        // Anything but the code on show: what the code used to be derived from (the two public keys) is no help.
-        let onShow = PairCode.normalize(shown.codes[0])
-        c1.send(.pairCode(PairCode(code: String(format: "%06u", (Int(onShow)! + 1) % 1_000_000))))
+        // A wrong code: the client sees the server's first bit differ and stops, revealing nothing.
+        let onShow = try #require(Passkey.value(of: shown.codes[0]))
+        c1.submitPairingCode(String(format: "%06u", onShow ^ 1))
         #expect(await waitUntil { s1.closed != nil })
-        #expect(s1.first(errorInfo)?.code == "bad_code")
-        #expect(count().closed == 1 && h.server.store.allClients.isEmpty)
+        #expect(s1.first(errorInfo)?.code == "code_mismatch")
+        #expect(await waitUntil { count().closed == 1 })
+        #expect(h.server.store.allClients.isEmpty)
 
         // The right code pairs, and takes the code off the server's screen.
         let identity = DeviceIdentity.generate()
         let (c2, s2) = request("second", identity)
+        // Typing the same code twice is refused by the client itself: no honest server repeats one.
+        #expect(c1.submitPairingCode(String(format: "%06u", onShow ^ 1)) == .alreadyTried)
         #expect(await waitUntil { s2.first(prompted) != nil })
         let code = try #require(shown.codes.last)
-        c2.send(.pairCode(PairCode(code: code)))
+        c2.submitPairingCode(code)
         #expect(await waitUntil { s2.first(welcome) != nil })
         #expect(count().closed == 2 && h.server.store.allClients.map(\.name) == ["second"])
         c2.close()
@@ -283,6 +286,46 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(await waitUntil { s6.first(welcome) != nil })
         #expect(count().shown == 3)
         withExtendedLifetime((c3, c4, c5, c6, s3)) {}
+    }
+
+    /// The code proves the person saw it, over this session only: a client that cannot open its
+    /// commitment is refused, and one that starts over part-way spends the code.
+    @Test func pairingCodeIsProvedOverTheSession() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.pairingBackoff = [0]
+        h.server.approvePairing = { _, _, _ in {} }
+        func request(_ identity: DeviceIdentity) -> (MatrixClient, Seen) {
+            var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: "x", kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.keyID)
+            o.pairRequest = true
+            let c = MatrixClient(options: o), seen = Seen()
+            c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
+            c.connect()
+            return (c, seen)
+        }
+        func prompted(_ m: ControlMessage) -> PairPrompt? { if case .pairPrompt(let p) = m { return p }; return nil }
+        func bit(_ m: ControlMessage) -> PairBit? { if case .pairBit(let b) = m { return b }; return nil }
+        let zeros = Data(count: Passkey.commitmentLength).hex
+
+        // A commitment it cannot open (here: to nothing in particular, as a relaying device's would be).
+        let (c1, s1) = request(.generate())
+        #expect(await waitUntil { s1.first(prompted) != nil })
+        c1.send(.pairCommit(PairCommit(round: 0, c: zeros)))
+        #expect(await waitUntil { s1.first(bit) != nil })
+        c1.send(.pairOpen(PairOpen(round: 0, n: Data(count: Passkey.nonceLength).hex)))
+        #expect(await waitUntil { s1.closed != nil })
+        #expect(s1.first(errorInfo)?.code == "bad_code" && h.server.status().failedPairings == 1)
+
+        // Reconnecting after a bit has been revealed does not get another go at the same code.
+        let id = DeviceIdentity.generate()
+        let (c2, s2) = request(id)
+        #expect(await waitUntil { s2.first(prompted) != nil })
+        c2.send(.pairCommit(PairCommit(round: 0, c: zeros)))
+        #expect(await waitUntil { s2.first(bit) != nil })
+        let (c3, s3) = request(id)
+        #expect(await waitUntil { s3.closed != nil && s2.closed != nil })
+        #expect(s3.first(errorInfo)?.code == "unauthorized" && h.server.status().failedPairings == 2)
+        #expect(!h.server.status().pairingPending && h.server.store.allClients.isEmpty)
+        withExtendedLifetime((c1, c2, c3)) {}
     }
 
     @Test func strangersAreHeldToASmallHello() async throws {
@@ -318,6 +361,58 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(seen.closed == nil && h.server.currentStats().sessions <= 5)
         (silent + more).forEach { $0.cancel() }
         withExtendedLifetime(c) {}
+    }
+
+    /// A viewer that found the server by Bonjour or a typed address cannot trust the key it reached:
+    /// even when already paired, it is shown a code, and a server that lets it in without proving
+    /// the code is refused by the viewer.
+    @Test func untrustedServerKeysAreProvedByTheCode() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        h.server.pairingBackoff = [0]
+        final class Shown: @unchecked Sendable { let lock = NSLock(); var codes = [String]() }
+        let shown = Shown()
+        h.server.approvePairing = { _, code, _ in shown.lock.lock(); shown.codes.append(code); shown.lock.unlock(); return {} }
+        func last() -> String? { shown.lock.lock(); defer { shown.lock.unlock() }; return shown.codes.last }
+        let identity = DeviceIdentity.generate()
+        try h.server.store.pair(key: identity.keyID, name: "known", tenant: ServerConfig.defaultTenant)
+        func request() -> (MatrixClient, Seen) {
+            var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: "known", kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.keyID)
+            o.pairRequest = true                                  // trustsServerKey left false: as found by Bonjour
+            let c = MatrixClient(options: o), seen = Seen()
+            c.onControl = { seen.add($0) }; c.onClose = { seen.close($0) }
+            c.connect()
+            return (c, seen)
+        }
+        func prompted(_ m: ControlMessage) -> PairPrompt? { if case .pairPrompt(let p) = m { return p }; return nil }
+
+        // Paired already, but asked for the code; proving it lets it in with its record unchanged.
+        let (c1, s1) = request()
+        #expect(await waitUntil { s1.first(prompted) != nil })
+        #expect(c1.submitPairingCode(try #require(last())) == .sent)
+        #expect(await waitUntil { s1.first(welcome) != nil })
+        #expect(h.server.store.allClients.count == 1)
+        c1.close()
+
+        // A server that lets it in without the code (as an impostor would) is refused.
+        h.server.configure { $0.admitsWithoutProofForTests = true }
+        let (c2, s2) = request()
+        #expect(await waitUntil { s2.closed != nil })
+        #expect(s2.first(errorInfo)?.code == "unverified_server" && s2.first(welcome) == nil && c2.welcome == nil)
+    }
+
+    @Test func newConnectionsAreRateLimitedPerAddressAndInAll() {
+        var l = HandshakeLimiter(perSource: TokenBucket(burst: 3, perSecond: 1), total: TokenBucket(burst: 5, perSecond: 10))
+        let t: UInt64 = 1_000_000
+        var a = [Bool]()
+        for _ in 0..<4 { a.append(l.allow("a", now: t)) }
+        #expect(a == [true, true, true, false])                    // one address's burst
+        let b = l.allow("b", now: t), c = l.allow("c", now: t), d = l.allow("d", now: t)
+        #expect(b && c && !d)                                       // others still get in, up to the total
+        let later = l.allow("a", now: t + 1_000_000)
+        #expect(later)                                              // refilled after a second
+        let v6 = { HandshakeLimiter.source(of: .hostPort(host: .ipv6(IPv6Address($0)!), port: 1)) }
+        #expect(v6("2001:db8:1:2::1") == v6("2001:db8:1:2:ffff::9") && v6("2001:db8:1:2::1") != v6("2001:db8:1:3::1"))
+        #expect(HandshakeLimiter.source(of: .hostPort(host: "192.0.2.7", port: 9)) == "192.0.2.7")
     }
 
     @Test func namesFromClientsAreMadeSafeToShow() async throws {

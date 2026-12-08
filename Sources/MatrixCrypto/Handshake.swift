@@ -23,8 +23,8 @@ public enum HandshakeError: Error, Equatable {
 
 /// A device's long-term identity: an ML-DSA-87 signing key.
 public struct DeviceIdentity: @unchecked Sendable {
-    /// The 32-byte seed the key is derived from (FIPS 204 ξ). This is what is stored.
-    public let seed: Data
+    /// The 32-byte seed the key is derived from (FIPS 204 ξ). This is what is stored (`fileRepresentation`).
+    let seed: Data
     let signingKey: MLDSA87.PrivateKey
     /// The ML-DSA-87 public key (2592 bytes), sent in the handshake.
     public let publicKey: Data
@@ -182,6 +182,10 @@ public final class Handshake {
     /// The peer's ML-DSA-87 public key, with `remoteKeyID`.
     public private(set) var remotePublicKey: Data?
     private var step = 0
+    /// Set by any error: a handshake that has failed once refuses everything after.
+    private var failed = false
+    /// Tests only: sign with another identity or context, to check that the peer refuses it.
+    var signerForTests: DeviceIdentity?, contextForTests: Data?
 
     public init(initiator: Bool, identity: DeviceIdentity, prologue: Data) {
         self.initiator = initiator
@@ -196,6 +200,19 @@ public final class Handshake {
     public var handshakeHash: Data { sym.h }
 
     public func writeMessage(payload: Data = Data()) throws -> Data {
+        try once { try write(payload) }
+    }
+
+    public func readMessage(_ message: Data) throws -> Data {
+        try once { try read(message) }
+    }
+
+    private func once<T>(_ body: () throws -> T) throws -> T {
+        guard !failed else { throw HandshakeError.decryptFailed }
+        do { return try body() } catch { failed = true; kem = nil; ec = nil; throw error }
+    }
+
+    private func write(_ payload: Data) throws -> Data {
         guard !isComplete else { throw HandshakeError.handshakeComplete }
         guard myTurn else { throw HandshakeError.outOfTurn }
         var out = Data()
@@ -207,7 +224,8 @@ public final class Handshake {
             out += kp; sym.mixHash(kp)
             out += ep; sym.mixHash(ep)
         case 1:
-            let encapsulated = try remoteKEM!.encapsulate()
+            // CryptoKit checks an encapsulation key fully only here (FIPS 203 modulus check).
+            let encapsulated = try key { try remoteKEM!.encapsulate() }
             let e = P384.KeyAgreement.PrivateKey(); ec = e
             let ep = e.publicKey.x963Representation
             out += encapsulated.encapsulated; sym.mixHash(encapsulated.encapsulated)
@@ -222,7 +240,7 @@ public final class Handshake {
         return out
     }
 
-    public func readMessage(_ message: Data) throws -> Data {
+    private func read(_ message: Data) throws -> Data {
         guard !isComplete else { throw HandshakeError.handshakeComplete }
         guard !myTurn else { throw HandshakeError.outOfTurn }
         var rest = Data(message)
@@ -269,7 +287,7 @@ public final class Handshake {
     /// `{id}, {sig}`: this side's public key, then its signature over the transcript so far.
     private func authenticate(context: Data) throws -> Data {
         var out = try sym.encryptAndHash(identity.publicKey)
-        let signature = try identity.sign(sym.h, context: context)
+        let signature = try (signerForTests ?? identity).sign(sym.h, context: contextForTests ?? context)
         out += try sym.encryptAndHash(signature)
         return out
     }

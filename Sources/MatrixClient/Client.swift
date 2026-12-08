@@ -36,6 +36,11 @@ public final class MatrixClient {
         public var identity: DeviceIdentity
         /// Server static key to require. Nil accepts any server (only sensible for a first pairing on a trusted network).
         public var pinnedServerKey: Data?
+        /// The pinned key came from somewhere trustworthy: a pairing link, or an earlier pairing.
+        /// Otherwise (Bonjour, an address typed in) a pairing request asks the server to prove, by
+        /// the code on its screen, that it is the Mac the person is looking at, and `welcome` without
+        /// that proof ends the session.
+        public var trustsServerKey = false
         public var pairToken: String?
         /// Without a token, ask the server to pair (a person at the server approves it).
         public var pairRequest = false
@@ -74,6 +79,7 @@ public final class MatrixClient {
             let relayed = c.path.hasPrefix(Route.relayPrefix)
             self.init(host: host, port: UInt16(port), name: name, kind: kind, identity: identity, pinnedServerKey: pk, pairToken: q["token"],
                       tls: q["tls"] == "1", path: c.path, verifyCertificate: relayed)
+            trustsServerKey = true
         }
     }
 
@@ -82,6 +88,12 @@ public final class MatrixClient {
     private var link: PeerLink?
     private var attempts = 0
     private var closing = false
+    private var prover: Passkey.Prover?
+    /// The server proved the code on this connection.
+    private var serverProved = false
+    /// Codes typed into any client in this process: an honest server never shows the same code
+    /// twice, so one typed again is someone in the middle hoping to learn the rest of it.
+    private static let spent = SpentCodes()
     public private(set) var welcome: Welcome?
     public private(set) var serverKey: Data?
 
@@ -115,7 +127,10 @@ public final class MatrixClient {
                 self.serverKey = link.remoteKeyID
                 self.attempts = 0
                 if let key = link.remoteKeyID { self.onHandshake?(key) }
-                link.send(.hello(Hello(name: self.options.name, kind: self.options.kind, pairToken: self.options.pairToken, pairRequest: self.options.pairRequest ? true : nil)))
+                self.serverProved = false
+                let prove = self.options.pairRequest && self.options.pairToken == nil && !self.options.trustsServerKey
+                link.send(.hello(Hello(name: self.options.name, kind: self.options.kind, pairToken: self.options.pairToken,
+                                       pairRequest: self.options.pairRequest ? true : nil, proveServer: prove ? true : nil)))
             }
             link.onMessage = { [weak self] channel, message in self?.handle(channel, message) }
             link.onClose = { [weak self, weak link] reason in
@@ -135,6 +150,43 @@ public final class MatrixClient {
     }
 
     public func close() { queue.async { self.closing = true; self.link?.close("client closed") } }
+
+    /// After `pair.prompt`: prove to the server that the person typed the code on its screen, bound
+    /// to this session (see `Passkey`). Each code can be submitted once (`alreadyTried` after); a
+    /// second submission while one is running is ignored. The outcome arrives as
+    /// `welcome`, or as `error` (`bad_code` from the server, or `code_mismatch` from here when the
+    /// server's code differs, which a man in the middle would cause too).
+    public enum CodeSubmission: Equatable { case sent, notACode, alreadyTried }
+
+    @discardableResult
+    public func submitPairingCode(_ code: String) -> CodeSubmission {
+        guard let value = Passkey.value(of: code) else { return .notACode }
+        guard MatrixClient.spent.spend(value) else { return .alreadyTried }
+        queue.async { [self] in
+            guard prover == nil, let link, let h = link.handshakeHash, let server = link.remoteKeyID,
+                  let p = Passkey.Prover(code: code, transcript: h, clientKeyID: options.identity.keyID, serverKeyID: server) else { return }
+            prover = p
+            let c = p.commit()
+            link.send(.pairCommit(PairCommit(round: c.round, c: c.commitment.hex)))
+        }
+        return .sent
+    }
+
+    private func pairBit(_ b: PairBit) {
+        guard let p = prover, let link else { return }
+        do {
+            let nonce = try p.receive(round: b.round, bit: b.bit)
+            link.send(.pairOpen(PairOpen(round: b.round, n: nonce.hex)))
+            if p.finished { prover = nil; serverProved = true; return }
+            let c = p.commit()
+            link.send(.pairCommit(PairCommit(round: c.round, c: c.commitment.hex)))
+        } catch {
+            // Say nothing more to this server: opening the commitment would give away a bit of the code.
+            prover = nil
+            onControl?(.error(ErrorInfo(code: "code_mismatch", message: "the code did not match the one the server holds")))
+            link.close("pairing code did not match")
+        }
+    }
 
     /// Send a control message. Safe from any thread.
     public func send(_ message: ControlMessage) { queue.async { self.link?.send(message) } }
@@ -157,23 +209,44 @@ public final class MatrixClient {
             if let packet = try? AudioPacket.decode(message) { onAudio?(packet) }
         case .control:
             guard let msg = try? ControlMessage.decodeJSON(message) else { return }
-            if case .welcome(let w) = msg { welcome = w; onWelcome?(w) }
+            if case .welcome(let w) = msg {
+                prover = nil
+                let mustProve = options.pairRequest && options.pairToken == nil && !options.trustsServerKey
+                if mustProve && !serverProved {
+                    // Let in without showing the code: this is not a server that can prove who it is.
+                    onControl?(.error(ErrorInfo(code: "unverified_server", message: "the server did not prove the pairing code")))
+                    link?.close("server did not prove the pairing code")
+                    return
+                }
+                welcome = w; onWelcome?(w)
+            }
+            if case .pairBit(let b) = msg, prover != nil { pairBit(b); return }
             onControl?(msg)
         default: break
         }
     }
 }
 
-/// Loads or creates a client identity key file (see `DeviceIdentity.fileRepresentation`, mode 0600).
-/// A generation-1 (X25519) key in the file is replaced by a new post-quantum identity.
+/// Codes already typed in, kept for half an hour.
+final class SpentCodes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = [Int: Date]()
+    /// True the first time a code is offered.
+    func spend(_ value: Int, now: Date = Date()) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        used = used.filter { now.timeIntervalSince($0.value) < 1800 }
+        guard used[value] == nil else { return false }
+        used[value] = now; return true
+    }
+}
+
+/// Loads or creates a client identity key file (see `DeviceIdentity.loadOrCreate`, mode 0600).
 public enum ClientIdentity {
     public static func load(path: String) throws -> DeviceIdentity {
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-        if let raw = try? Data(contentsOf: url), let id = DeviceIdentity(fileRepresentation: raw) { PrivateFile.tighten(url); return id }
-        let key = DeviceIdentity.generate()
         // Not `PrivateFile.prepare`: the key may be kept in a directory that is not ours to close off.
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try PrivateFile.write(key.fileRepresentation, to: url)
-        return key
+        return try DeviceIdentity.loadOrCreate(at: url) {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
     }
 }

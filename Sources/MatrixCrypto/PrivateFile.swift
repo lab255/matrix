@@ -41,3 +41,36 @@ public enum RelayRoom {
         SHA256.hash(data: serverKey).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 }
+
+extension DeviceIdentity {
+    public enum LoadError: Error, CustomStringConvertible {
+        case unreadable(String, Error)
+        case unrecognised(String)
+        public var description: String {
+            switch self {
+            case .unreadable(let p, let e): return "cannot read the identity key \(p): \(e.localizedDescription)"
+            case .unrecognised(let p): return "\(p) is not a Matrix identity key; move it aside to make a new one (every paired device then pairs again)"
+            }
+        }
+    }
+
+    /// Reads the identity kept at `url`, or makes one if there is none. A generation-1 key (32 raw
+    /// bytes, X25519) is kept beside it as `<name>.gen1` and replaced. Anything else that cannot be
+    /// read is an error, never a reason to quietly become a different device: that would unpair it
+    /// from everything, and could hide a disk or permission fault.
+    public static func loadOrCreate(at url: URL, prepare: () throws -> Void = {}) throws -> DeviceIdentity {
+        let raw: Data
+        do { raw = try Data(contentsOf: url) } catch let e as CocoaError where e.code == .fileReadNoSuchFile {
+            try prepare()
+            let id = DeviceIdentity.generate()
+            try PrivateFile.write(id.fileRepresentation, to: url)
+            return id
+        } catch { throw LoadError.unreadable(url.path, error) }
+        if let id = DeviceIdentity(fileRepresentation: raw) { PrivateFile.tighten(url); return id }
+        guard raw.count == 32 else { throw LoadError.unrecognised(url.path) }
+        try PrivateFile.write(raw, to: url.appendingPathExtension("gen1"))
+        let id = DeviceIdentity.generate()
+        try PrivateFile.write(id.fileRepresentation, to: url)
+        return id
+    }
+}

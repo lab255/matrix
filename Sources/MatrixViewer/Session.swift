@@ -136,6 +136,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             // Paired: remember the server so the next launch needs no code.
             DispatchQueue.main.async {
                 guard let self, self.generation == gen else { return }
+                // Proved (or trusted already): reconnecting to this key needs no code.
+                self.options.trustsServerKey = true
                 var s = saved
                 s.serverKey = self.options.pinnedServerKey?.hex ?? s.serverKey
                 s.name = w.server; s.lastUsed = Date()
@@ -236,6 +238,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             let text: String
             switch refusal {
             case "bad_code": text = "That was not the code. Choose \(displayName) again to get a new one."
+            case "unverified_server": text = "The Mac that answered did not prove it holds the code on \(displayName)'s screen. Something on this network may be impersonating it. Do not use this connection."
+            case "code_mismatch": text = "The code did not match the one on \(displayName). If you typed it correctly, another device may be intercepting the connection: do not pair on this network. Otherwise choose \(displayName) again for a new code."
             case "busy": text = "Someone else is pairing with \(displayName) right now. Try again in a moment."
             case "rate_limited": text = "\(displayName) is not taking pairing requests for now: \(refusalMessage.map { $0.replacingOccurrences(of: "too many failed pairing attempts; ", with: "too many failed attempts. ") } ?? "too many failed attempts.")"
             case "version": text = "This Matrix and the one on \(displayName) are different versions. Update the older one."
@@ -263,13 +267,17 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if !self.ended, self.client != nil { self.connect() } }
     }
 
-    /// The person typed the code the server showed. Only that Mac knows it (it is random), so the
-    /// server is the one to check it; here it only has to look like a code.
+    /// The person typed the code the server showed. Each end proves to the other, a bit at a time,
+    /// that it holds the same code over this very session, so a device in between cannot pair (`Passkey`).
     func submitCode(_ typed: String) {
         guard let client else { return }
-        guard PairCode.normalize(typed).count == 6 else { app.pickerStatus(self, "The code has six digits."); return }
-        app.pickerStatus(self, "Pairing…")
-        client.send(.pairCode(PairCode(code: typed)))
+        switch client.submitPairingCode(typed) {
+        case .sent: app.pickerStatus(self, "Pairing…")
+        case .notACode: app.pickerStatus(self, "The code has six digits.")
+        case .alreadyTried:
+            // A Mac never shows the same code twice. Someone asking for it again may be trying to learn it.
+            app.sessionFailed(self, "That code was already used. A Mac shows a new code each time, so do not type an old one again: something on this network may be intercepting the connection. Choose \(displayName) again and use the new code.")
+        }
     }
 
     // MARK: messages (client queue)
@@ -334,7 +342,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         case .error(let e):
             print("server error: \(e.code): \(e.message)")
             switch e.code {
-            case "unauthorized", "version", "bad_code", "busy", "rate_limited":
+            case "unauthorized", "version", "bad_code", "code_mismatch", "unverified_server", "busy", "rate_limited":
                 finalRefusal = e.code; refusalMessage = e.message   // the server hangs up next; `disconnected` explains
             case "no_audio":
                 setAudio(false)                         // it will not start: do not leave the menu saying it is on

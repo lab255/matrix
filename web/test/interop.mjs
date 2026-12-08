@@ -1,6 +1,8 @@
 // Interoperability test: this JavaScript client against a running Swift matrix-server.
 // Usage: node web/test/interop.mjs '<pairing link>'
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { MatrixSession, Identity, Input, parseLink, hex, sha384, KEY_ID_LENGTH } from '../matrix.js';
 
 const link = process.argv[2];
@@ -22,6 +24,23 @@ await step('identities round-trip through storage and are named by SHA-384 of th
   assert.equal(id.keyID.length, KEY_ID_LENGTH);
   assert.equal(hex(id.keyID), hex(await sha384(id.publicKey)));
   await assert.rejects(Identity.fromJSON({ kty: 'OKP', crv: 'X25519' }), /generation-2/);   // a generation-1 identity
+});
+
+await step('the vendored post-quantum bundle is the one recorded', async () => {
+  const dir = new URL('../vendor/', import.meta.url);
+  const recorded = readFileSync(new URL('noble-post-quantum.js.sha256', dir), 'utf8').split(/\s/)[0];
+  assert.equal(createHash('sha256').update(readFileSync(new URL('noble-post-quantum.js', dir))).digest('hex'), recorded);
+});
+
+await step('a session always pins a valid server key', async () => {
+  const identity = await Identity.generate();
+  assert.throws(() => parseLink(`matrix://${host}:${port}?token=x`), /server key/);
+  assert.throws(() => parseLink(`matrix://${host}:${port}?pk=${'ab'.repeat(32)}`), /server key/);       // a generation-1 key
+  assert.throws(() => new MatrixSession({ url, identity }), /server key/);
+  assert.throws(() => new MatrixSession({ url, identity, serverKey: 'zz' }), /96 hex/);
+  assert.throws(() => new MatrixSession({ url, identity, allowUnpinned: true, pairToken: 't' }), /server key/);   // never a token to an unchecked server
+  assert.throws(() => new MatrixSession({ url: `ws://${host}:${port}/v1/client/room`, identity, allowUnpinned: true }), /server key/);
+  new MatrixSession({ url, identity, allowUnpinned: true });       // explicit, direct, no token: allowed
 });
 
 await step('a wrong pinned server key is rejected before hello', async () => {
