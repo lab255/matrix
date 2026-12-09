@@ -315,7 +315,7 @@ choosing one asks for a code and replaces the old entry.
 
 
 Open Matrix.app. Its window has a sidebar: **Home**, your favourites (each one stays listed
-whether it is open or not), and the other Macs open now.
+whether it is open or not), and the other Macs open now; **Settings** stays at its foot.
 Home lists **Favourites** (starred), **Recent** (every other Mac this one has paired with; they
 connect without a code, and are kept in `~/.matrix/viewer/servers.json`) and **On This Network**
 (Bonjour, `_matrix._tcp`, not paired yet). Star a Mac to make it a favourite, or take the star
@@ -337,7 +337,9 @@ where you are; Home is only brought forward when no Mac is on show.
 Every row on Home can be reached with Tab and pressed with Return or Space. In the sidebar the
 arrow keys only move the selection: Return (or Tab) on an open Mac sends the keyboard into its
 picture, and a favourite that is not open shows a page with a Connect button (Return, or a double
-click on its row, connects).
+click on its row, connects). Tab from the list (from any row but an open Mac's) reaches
+Settings at the foot of the sidebar, which Return or Space opens; VoiceOver reads it as the
+button "Settings".
 
 Several Macs can be open, and controlled, at once. Each one gets a row in the sidebar (its target,
 whether you are in control, and a mark: a green disc in control, an eye viewing, orange arrows
@@ -353,7 +355,7 @@ window and every Mac in it), ⌃⌘S shows or hides the sidebar and ⌘K goes to
 
 In full screen the sidebar hides and tabs for Home and the open Macs take its place, each with its
 Mac's signal bars and a red dot while it is recorded. **Settings**
-(⌘,, saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
+(the button at the foot of the sidebar, or Matrix > Settings…, ⌘,; saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
 bottom, or not at all; whether macOS's own shortcuts go to the target (below); whether a newly opened Mac goes into the main window's sidebar or a window
 of its own; whether the Macs open when Matrix quits are opened again at the next launch
 (`~/.matrix/viewer/open.json`); whether quitting asks first; and where screenshots are saved. ⌘Q stays with the viewer even
