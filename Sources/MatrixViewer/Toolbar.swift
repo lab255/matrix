@@ -10,7 +10,8 @@ import MatrixProtocol
 /// lists (`ViewerMenus`).
 final class WorkspaceToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
     private unowned let workspace: Workspace
-    let toolbar = NSToolbar(identifier: "matrix.workspace.2")
+    // A new identifier when the default set changes, so that a saved arrangement does not hide what is new.
+    let toolbar = NSToolbar(identifier: "matrix.workspace.3")
     private var session: ViewerSession? { workspace.selectedSession }
 
     private enum ID {
@@ -28,6 +29,7 @@ final class WorkspaceToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
         static let power = NSToolbarItem.Identifier("power")
         static let quality = NSToolbarItem.Identifier("quality")
         static let recording = NSToolbarItem.Identifier("recording")
+        static let fullScreen = NSToolbarItem.Identifier("fullScreen")
     }
 
     /// The items in the toolbar now (not the copies the customisation sheet shows).
@@ -51,7 +53,7 @@ final class WorkspaceToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [.toggleSidebar, .sidebarTrackingSeparator, ID.connect, ID.target, ID.display, .flexibleSpace,
-         ID.recording, ID.quality, ID.input, ID.keys, ID.media, ID.capture, ID.power]
+         ID.recording, ID.quality, ID.input, ID.keys, ID.media, ID.capture, ID.power, ID.fullScreen]
     }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         toolbarDefaultItemIdentifiers(toolbar) + [.space]
@@ -103,6 +105,13 @@ final class WorkspaceToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
         case ID.quality:
             let item = button(id, "Connection", palette: "Connection Quality", symbol: "cellularbars", action: #selector(Workspace.showQuality(_:)), tip: "Connection quality")
             item.target = workspace
+            return item
+        case ID.fullScreen:
+            // The window's, not the Mac's: ⌃⌘F goes to a target that has the keyboard, and this does not.
+            let item = button(id, "Full Screen", palette: "Full Screen", symbol: "arrow.up.left.and.arrow.down.right",
+                              action: #selector(NSWindow.toggleFullScreen(_:)), tip: "Enter full screen")
+            item.target = workspace.window
+            item.visibilityPriority = .high
             return item
         case ID.recording:
             let item = NSToolbarItem(itemIdentifier: id)
@@ -239,6 +248,12 @@ final class WorkspaceToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
                 item.image = QualityIcon.image(stats.quality, description: summary)
             }
             item.isEnabled = s != nil
+        }
+        if let item = items[ID.fullScreen] {
+            let full = workspace.inFullScreen
+            set(item, label: full ? "Exit Full Screen" : "Full Screen",
+                symbol: full ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                tip: full ? "Exit full screen" : "Enter full screen")
         }
         if popover?.isShown == true { refreshDetails() }
     }

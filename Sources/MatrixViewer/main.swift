@@ -18,6 +18,8 @@ import MatrixServerMain
 // Test hooks: --exit-after <seconds> prints statistics as JSON and quits; --audio-volume 0 plays silently;
 //             --appearance light|dark overrides the system's; --preview <state> shows one of Home's banners,
 //             or (live-…) does something to the first open Mac once it has a picture.
+//             --snapshot <png>|window [--snapshot-after s] draws the main window to a file and quits, or prints its
+//             window number for `screencapture -l` (which also draws the sidebar's glass).
 
 if CommandLine.arguments.contains("--check-permissions") { checkPermissionsAndExit() }
 if CommandLine.arguments.contains("--serve") {
@@ -543,7 +545,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         if opt("exit-after") == nil { tray.install() }
         if !trayMode { NSApp.setActivationPolicy(.regular) }       // Info.plist starts Matrix without a Dock icon (server, tray)
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.sessions.forEach { $0.tick() } }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.sessions.forEach { $0.tick() }; self?.updateSystemShortcuts() }
+        // macOS's shortcuts follow the keyboard (the 1 s tick above is only a backstop).
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                     NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, ViewerSettings.changed] {
+            NotificationCenter.default.addObserver(self, selector: #selector(updateSystemShortcuts), name: name, object: nil)
+        }
         if trayMode {
             NSApp.setActivationPolicy(.accessory)
             // Started at login (or by the installer): only speak up when this Mac's sharing needs something.
@@ -579,6 +586,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             DispatchQueue.main.asyncAfter(deadline: .now() + s) { self.reportAndExit() }
         }
         if let state = opt("preview") { preview(state) }
+        if let path = opt("snapshot") { snapshot(to: path) }
+    }
+
+    /// Test hook (`--snapshot <png> [--snapshot-after <seconds>]`): the main window as it is drawn,
+    /// written to a file, and then quit. For looking at a layout without a screen recording.
+    private func snapshot(to path: String) {
+        let delay = opt("snapshot-after").flatMap(Double.init) ?? 2
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in
+            // `--snapshot window`: print the window's number for `screencapture -l`, which also draws the sidebar's glass.
+            if path == "window" { print("window: \(main.window.windowNumber)"); return }
+            guard let view = main.window.contentView?.superview ?? main.window.contentView,
+                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            let ok = (try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))) != nil
+            exit(ok ? 0 : 1)
+        }
     }
 
     /// Test hook (`--preview progress|code|pairing|error|security|favourite`): Home's banner in one
@@ -634,6 +657,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         default: break
         }
     }
+
+    func applicationWillTerminate(_ notification: Notification) { SystemShortcuts.held = false }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !tray.isInstalled }
 
@@ -945,21 +970,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // MARK: system shortcuts
 
-    /// Route shortcuts macOS normally keeps (Command+Tab, Command+Space, Mission Control keys) to the
-    /// target in front while it is being controlled. Needs the Accessibility permission, which macOS asks for.
+    /// Control > Send System Shortcuts to Target, and the same in Settings.
     @objc func toggleSystemShortcuts() {
-        if let tap = eventTap {
+        ViewerSettings.current.systemShortcuts.toggle()
+        updateSystemShortcuts()
+    }
+
+    /// The shortcuts macOS keeps for itself (⌘Tab, ⌘Space, Mission Control and Spaces, the
+    /// screenshot keys) go to the target while it has the keyboard, and are this Mac's again the
+    /// moment it does not: after the ⌃⌥⌘ escape, on Home, in another window or another app, or
+    /// once control is given up. Called whenever any of that may have changed.
+    @objc func updateSystemShortcuts() {
+        let s = keySession
+        let grab = ViewerSettings.current.systemShortcuts && NSApp.isActive && s?.haveControl == true && s?.hasKeyboard == true
+        SystemShortcuts.held = grab
+        // The event tap is a second net under the same shortcuts, for any the window server still
+        // keeps. It needs the Accessibility permission, which is used here when it has been given,
+        // never asked for: the shortcuts work without it.
+        if grab, eventTap == nil, AXIsProcessTrusted() { installEventTap() }
+        if !ViewerSettings.current.systemShortcuts, let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap); eventTap = nil
-            return
         }
-        let trusted = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-        guard trusted else {
-            let a = NSAlert()
-            a.messageText = "Accessibility permission is needed"
-            a.informativeText = "To send Command+Tab and similar shortcuts to the target, allow Matrix under System Settings > Privacy & Security > Accessibility, then choose this menu item again."
-            a.runModal()
-            return
-        }
+    }
+
+    private func installEventTap() {
         let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             let me = Unmanaged<AppDelegate>.fromOpaque(refcon!).takeUnretainedValue()
@@ -967,8 +1001,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 if let tap = me.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
                 return Unmanaged.passUnretained(event)
             }
-            // Only while a Matrix window is in front and controlling; otherwise the Mac behaves normally.
-            guard let s = me.keySession, s.haveControl, s.hasKeyboard, let ns = NSEvent(cgEvent: event) else {
+            // Only while the shortcuts are the target's; otherwise the Mac behaves normally.
+            guard SystemShortcuts.held, let s = me.keySession, s.haveControl, s.hasKeyboard, let ns = NSEvent(cgEvent: event) else {
                 return Unmanaged.passUnretained(event)
             }
             // Keep the viewer's own shortcuts local.
@@ -983,16 +1017,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                           eventsOfInterest: CGEventMask(mask), callback: callback,
-                                          userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            print("could not create the event tap"); return
-        }
+                                          userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         eventTap = tap
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(toggleSystemShortcuts) { item.state = eventTap != nil ? .on : .off }
+        if item.action == #selector(toggleSystemShortcuts) { item.state = ViewerSettings.current.systemShortcuts ? .on : .off }
         if item.action == #selector(nextSession) || item.action == #selector(previousSession) { return workspaces.contains { !$0.sessions.isEmpty } }
         return true
     }
@@ -1106,7 +1138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func nextSession() { stepSession(1) }
     @objc func previousSession() { stepSession(-1) }
     private func stepSession(_ by: Int) {
-        let open = workspaces.flatMap(\.sessions)
+        let open = workspaces.flatMap(\.orderedSessions)
         guard !open.isEmpty else { return }
         let i = open.firstIndex { $0 === keySession }.map { ($0 + by + open.count) % open.count } ?? (by > 0 ? 0 : open.count - 1)
         show(open[i])

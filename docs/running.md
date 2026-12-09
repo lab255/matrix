@@ -303,7 +303,8 @@ the old one; Home marks Macs saved before the update with "Pair again: security 
 choosing one asks for a code and replaces the old entry.
 
 
-Open Matrix.app. Its window has a sidebar: **Home**, the Macs open now, and your favourites.
+Open Matrix.app. Its window has a sidebar: **Home**, your favourites (each one stays listed
+whether it is open or not), and the other Macs open now.
 Home lists **Favourites** (starred), **Recent** (every other Mac this one has paired with; they
 connect without a code, and are kept in `~/.matrix/viewer/servers.json`) and **On This Network**
 (Bonjour, `_matrix._tcp`, not paired yet). Star a Mac to make it a favourite, or take the star
@@ -336,13 +337,13 @@ keyboard and pointer go to the Mac on show, and so do the Control, Power and Tar
 toolbar; each keeps control of its own Mac while another is on show. ⌘` and ⇧⌘` (Window > Next Mac,
 Previous Mac) move between them, and like ⌘Q and ⇧⌘V they stay with the viewer instead of going to
 the target. Other Command shortcuts go to the target while it has the keyboard; on Home, or after
-the ⌃⌥⌘ escape, ⌘0 is Home, ⌘1…⌘9 the open Macs, ⌘W disconnects the Mac on show (⇧⌘W closes the
+the ⌃⌥⌘ escape, ⌘0 is Home, ⌘1…⌘9 the open Macs in sidebar order, ⌘W disconnects the Mac on show (⇧⌘W closes the
 window and every Mac in it), ⌃⌘S shows or hides the sidebar and ⌘K goes to the address field.
 
 In full screen the sidebar hides and tabs for Home and the open Macs take its place, each with its
 Mac's signal bars and a red dot while it is recorded. **Settings**
 (⌘,, saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
-bottom, or not at all; whether a newly opened Mac goes into the main window's sidebar or a window
+bottom, or not at all; whether macOS's own shortcuts go to the target (below); whether a newly opened Mac goes into the main window's sidebar or a window
 of its own; whether the Macs open when Matrix quits are opened again at the next launch
 (`~/.matrix/viewer/open.json`); whether quitting asks first; and where screenshots are saved. ⌘Q stays with the viewer even
 while a target has the keyboard, so with Macs open it asks before disconnecting them, and offers
@@ -383,8 +384,12 @@ started with `--no-pairing-prompt` (then only links pair).
 - Control > Send Keys has the key combinations macOS keeps for itself (Ctrl+Alt+Delete, Alt+Tab,
   the GUI key, Print Screen) and the keys firmware asks for during start-up (Esc, Delete, F2, F12).
   They need control of the target.
-- Control > Send System Shortcuts to Target also routes Command+Tab, Command+Space and the like to
-  the target while the viewer is in front. macOS asks for the Accessibility permission the first time.
+- The shortcuts macOS keeps for itself (⌘Tab, ⌘Space, Mission Control and the Spaces keys, the
+  screenshot keys, Force Quit) go to the target while it has the keyboard and you are in control,
+  and are this Mac's again as soon as it does not: after the ⌃⌥⌘ escape, on Home, in another window
+  or app, or once control is given up. No permission is needed (where Accessibility has been
+  granted, an event tap catches anything the window server would still keep). Control > Send
+  System Shortcuts to Target, or the same in Settings, turns this off.
 - Control > Capture Pointer switches to relative mouse movement, for targets that ignore absolute
   pointing devices (many firmware setup screens). The escape (below) releases it.
 - **The escape: press ⌃⌥⌘ (Control+Option+Command) together and let go, with no other key.** It is
@@ -414,6 +419,7 @@ target does not have is not shown for it. From the left:
 | **Record** | Start or stop a recording on the server (see Recording), where the server allows this client to | Control > Start Recording (⇧⌘R) |
 | **Camera** | Save Screenshot, Copy Screenshot, Copy Text from Screen | View (⇧⌘S, ⌃⇧⌘S, ⇧⌘T) |
 | **Power** | The power menu (below), where the target has power buttons or Wake-on-LAN and this client may use them | Power |
+| **Full Screen** | Enter or leave full screen. Unlike ⌃⌘F, it works while the target has the keyboard. | View > Enter Full Screen (⌃⌘F) |
 
 View > Customize Toolbar… rearranges it. Apart from ⇧⌘V, these shortcuts are the viewer's only
 while the keyboard is on this Mac (on Home, or after the ⌃⌥⌘ escape): while a target has the

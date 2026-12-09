@@ -44,7 +44,9 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
     /// Test hook (`--preview tabs`): show the full-screen tabs in a window, to look at them.
     static var showsTabsInWindow = false
 
-    private enum Row { case header(String), home, session(ViewerSession), favorite(SavedServer) }
+    private enum Row { case header(String), note(String), home, session(ViewerSession), favorite(SavedServer) }
+    /// The open Macs in sidebar order (favourites first), which ⌘1…⌘9 and the tabs follow.
+    private(set) var orderedSessions = [ViewerSession]()
 
     init(app: AppDelegate, home: HomeView?) {
         self.app = app; self.home = home
@@ -188,7 +190,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         case .favorite(let f): select(.favorite(f.serverKey), focus: false); app.choose(.saved(f))
         case .session(let s): select(.session(s))
         case .home: select(.home); home?.focusAddress()
-        case .header: break
+        case .header, .note: break
         }
     }
 
@@ -199,7 +201,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
     }
 
     /// Everything that can be selected, in sidebar order.
-    var items: [Item] { (home != nil ? [Item.home] : []) + sessions.map { .session($0) } }
+    var items: [Item] { (home != nil ? [Item.home] : []) + orderedSessions.map { .session($0) } }
 
     // MARK: titles
 
@@ -247,6 +249,9 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         sidebarItem.isCollapsed = sidebarCollapsedBeforeFullScreen
         updateTabs()
     }
+    func windowDidEnterFullScreen(_ notification: Notification) { bar.update() }
+    func windowDidExitFullScreen(_ notification: Notification) { bar.update() }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { inFullScreen = false; sidebarItem.isCollapsed = sidebarCollapsedBeforeFullScreen; updateTabs(); bar.update() }
     func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposed: NSApplication.PresentationOptions = []) -> NSApplication.PresentationOptions {
         proposed.union([.autoHideToolbar, .autoHideMenuBar, .fullScreen])
     }
@@ -270,15 +275,15 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
     @objc func showQuality(_ sender: Any?) { bar.showQuality() }
     /// ⌘1…⌘9: the open Macs in sidebar order.
     @objc func selectNumbered(_ sender: NSMenuItem) {
-        if sessions.indices.contains(sender.tag - 1) { select(.session(sessions[sender.tag - 1])) }
+        if orderedSessions.indices.contains(sender.tag - 1) { select(.session(orderedSessions[sender.tag - 1])) }
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(selectNumbered(_:)):
             let i = item.tag - 1
-            item.isHidden = !sessions.indices.contains(i)
-            if !item.isHidden { item.title = sessions[i].displayName; item.state = selectedSession === sessions[i] ? .on : .off }
+            item.isHidden = !orderedSessions.indices.contains(i)
+            if !item.isHidden { item.title = orderedSessions[i].displayName; item.state = selectedSession === orderedSessions[i] ? .on : .off }
             return !item.isHidden
         case #selector(showHomeItem(_:)):
             item.state = selected == .home ? .on : .off
@@ -290,18 +295,26 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
 
     // MARK: sidebar
 
+    /// Home, then every favourite (an open one as its live Mac, the others offering to connect),
+    /// then the other open Macs. A window of its own for one Mac has just that Mac.
     private func reloadSidebar() {
         var r = [Row]()
-        if home != nil { r.append(.home) }
-        if !sessions.isEmpty {
-            if home != nil { r.append(.header("Open")) }
-            r += sessions.map { .session($0) }
-        }
+        var listed = [ViewerSession]()
         if let home {
-            let openKeys = Set(sessions.compactMap { $0.serverKey?.hex })
-            let favs = home.favorites.filter { !openKeys.contains($0.serverKey) }
-            if !favs.isEmpty { r.append(.header("Favourites")); r += favs.map { .favorite($0) } }
+            r.append(.home)
+            r.append(.header("Favourites"))
+            if home.favorites.isEmpty { r.append(.note("Star a Mac on Home to keep it here.")) }
+            for f in home.favorites {
+                if let s = sessions.first(where: { $0.serverKey?.hex == f.serverKey }) { r.append(.session(s)); listed.append(s) }
+                else { r.append(.favorite(f)) }
+            }
         }
+        let others = sessions.filter { s in !listed.contains { $0 === s } }
+        if !others.isEmpty {
+            if home != nil { r.append(.header("Open")) }
+            r += others.map { .session($0) }
+        }
+        orderedSessions = listed + others
         rows = r
         table.reloadData()
         if case .favorite(let key)? = selected {
@@ -336,9 +349,11 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
     func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { if case .header = rows[row] { return true }; return false }
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { if case .header = rows[row] { return false }; return true }
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        switch rows[row] { case .header, .note: return false; default: return true }
+    }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        switch rows[row] { case .header: return 26; case .home: return 32; default: return 40 }
+        switch rows[row] { case .header: return 26; case .home, .note: return 32; default: return 40 }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -347,6 +362,15 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
             let l = NSTextField(labelWithString: title)
             l.font = .preferredFont(forTextStyle: .subheadline).withWeight(.semibold); l.textColor = .secondaryLabelColor
             return l
+        case .note(let text):
+            let l = NSTextField(wrappingLabelWithString: text)
+            l.font = .preferredFont(forTextStyle: .subheadline); l.textColor = .tertiaryLabelColor
+            let cell = NSTableCellView(); cell.addSubview(l); l.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                l.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2), l.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -6),
+                l.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+            return cell
         case .home:
             return SidebarCell(symbol: "house", name: "Home", detail: nil, indicator: .none)
         case .session(let s):
@@ -354,11 +378,12 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
                                stats: s.isIn && !s.noSignal ? s.stats : nil, recording: s.isIn && s.isRecording)
         case .favorite(let f):
             let online = home?.isOnline(f) == true
+            let elsewhere = app.sessions.contains { $0.serverKey?.hex == f.serverKey }
             let detail: String
             switch home?.attempts[f.serverKey] {
             case .connecting?: detail = "Connecting…"
             case .failed?: detail = "Could not connect"
-            case nil: detail = online ? "Online" : "Not on this network"
+            case nil: detail = elsewhere ? "Open in another window" : online ? "Online" : "Not on this network"
             }
             return SidebarCell(symbol: "star", name: f.name ?? f.host, detail: detail, indicator: online ? .online : .none, dimmed: true)
         }
@@ -374,7 +399,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         case .home: select(.home, focus: false)
         case .session(let s): select(.session(s), focus: !byKeyboard)
         case .favorite(let f): select(.favorite(f.serverKey), focus: false)
-        case .header: break
+        case .header, .note: break
         }
     }
 
@@ -756,7 +781,7 @@ final class SidebarCell: NSTableCellView {
             text.addArrangedSubview(d)
         }
         for v in text.arrangedSubviews { v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
-        var views: [NSView] = [icon, text]
+        var marks: NSView?
         // The marks keep to the trailing edge, in two rows like the text, so that the name keeps its room:
         // the state beside the name, and beside the line of status the red dot and the signal bars.
         var upper = [NSView](), lower = [NSView]()
@@ -776,14 +801,17 @@ final class SidebarCell: NSTableCellView {
         if !upper.isEmpty || !lower.isEmpty {
             let top = NSStackView(views: upper); top.spacing = 5; top.alignment = .centerY
             let bottom = NSStackView(views: lower); bottom.spacing = 5; bottom.alignment = .centerY
-            let marks = NSStackView(views: [top, bottom].filter { !$0.arrangedSubviews.isEmpty })
-            marks.orientation = .vertical; marks.alignment = .trailing; marks.spacing = 3
-            marks.setContentHuggingPriority(.required, for: .horizontal)
-            marks.setContentCompressionResistancePriority(.required, for: .horizontal)
-            text.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            views.append(marks)
+            let column = NSStackView(views: [top, bottom].filter { !$0.arrangedSubviews.isEmpty })
+            column.orientation = .vertical; column.alignment = .trailing; column.spacing = 3
+            column.setContentHuggingPriority(.required, for: .horizontal)
+            column.setContentCompressionResistancePriority(.required, for: .horizontal)
+            marks = column
         }
-        let s = NSStackView(views: views); s.spacing = 8; s.alignment = .centerY
+        // The icon and text from the leading edge, the marks against the trailing one: the gap
+        // between them is what gives way, then the text (which truncates).
+        let s = NSStackView(); s.spacing = 8; s.alignment = .centerY
+        s.setViews([icon, text], in: .leading)
+        if let marks { s.setViews([marks], in: .trailing) }
         s.translatesAutoresizingMaskIntoConstraints = false
         icon.translatesAutoresizingMaskIntoConstraints = false
         icon.widthAnchor.constraint(equalToConstant: 20).isActive = true

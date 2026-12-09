@@ -22,6 +22,9 @@ struct ViewerSettings: Codable, Equatable {
     var confirmQuit = true
     /// Where screenshots are saved; nil for the Desktop.
     var screenshotFolder: String?
+    /// While a target has the keyboard, the shortcuts macOS keeps for itself (⌘Tab, ⌘Space,
+    /// Mission Control, screenshots) go to the target too (see `SystemShortcuts`).
+    var systemShortcuts = true
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -32,6 +35,7 @@ struct ViewerSettings: Codable, Equatable {
         reopenAtLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .reopenAtLaunch)) ?? true
         confirmQuit = (try? c.decodeIfPresent(Bool.self, forKey: .confirmQuit)) ?? true
         screenshotFolder = try? c.decodeIfPresent(String.self, forKey: .screenshotFolder)
+        systemShortcuts = (try? c.decodeIfPresent(Bool.self, forKey: .systemShortcuts)) ?? true
     }
 
     static let changed = Notification.Name("ViewerSettingsChanged")
@@ -61,6 +65,7 @@ final class SettingsWindow: NSObject {
     private let reopen = NSButton(checkboxWithTitle: "Reopen the Macs that were open when Matrix quit", target: nil, action: nil)
     private let confirmQuit = NSButton(checkboxWithTitle: "Ask before quitting while Macs are open", target: nil, action: nil)
     private let screenshotsPopup = NSPopUpButton()
+    private let systemShortcuts = NSButton(checkboxWithTitle: "Send ⌘Tab, ⌘Space and other macOS shortcuts to the target", target: nil, action: nil)
 
     func show() {
         refresh()
@@ -70,7 +75,7 @@ final class SettingsWindow: NSObject {
     }
 
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 340), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "Settings"
         w.isReleasedWhenClosed = false
 
@@ -91,6 +96,10 @@ final class SettingsWindow: NSObject {
 
         reopen.target = self; reopen.action = #selector(reopenChanged)
         confirmQuit.target = self; confirmQuit.action = #selector(confirmQuitChanged)
+        systemShortcuts.target = self; systemShortcuts.action = #selector(systemShortcutsChanged)
+        let shortcutsHint = hint("While you control a target. Press and release ⌃⌥⌘ to have them back on this Mac.")
+        let shortcutsColumn = NSStackView(views: [systemShortcuts, shortcutsHint])
+        shortcutsColumn.orientation = .vertical; shortcutsColumn.alignment = .leading; shortcutsColumn.spacing = 6
 
         screenshotsPopup.target = self; screenshotsPopup.action = #selector(screenshotsChanged)
         screenshotsPopup.setAccessibilityLabel("Save screenshots to")
@@ -98,6 +107,7 @@ final class SettingsWindow: NSObject {
         let grid = NSGridView(views: [
             [label("Open Macs:"), layoutColumn],
             [label("In full screen:"), tabsColumn],
+            [label("Keyboard:"), shortcutsColumn],
             [label("At launch:"), reopen],
             [label("When quitting:"), confirmQuit],
             [label("Save screenshots to:"), screenshotsPopup],
@@ -115,8 +125,13 @@ final class SettingsWindow: NSObject {
             grid.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -24),
             layoutHint.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
             tabsHint.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
+            shortcutsHint.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
         ])
         w.contentView = content
+        // The menu bar can change a setting while this is open (Control > Send System Shortcuts).
+        NotificationCenter.default.addObserver(forName: ViewerSettings.changed, object: nil, queue: .main) { [weak self] _ in
+            if self?.window.isVisible == true { self?.refresh() }
+        }
         return w
     }
 
@@ -134,6 +149,7 @@ final class SettingsWindow: NSObject {
         tabsPopup.selectItem(at: ViewerSettings.TabBar.allCases.firstIndex(of: s.fullScreenTabs) ?? 0)
         reopen.state = s.reopenAtLaunch ? .on : .off
         confirmQuit.state = s.confirmQuit ? .on : .off
+        systemShortcuts.state = s.systemShortcuts ? .on : .off
         // The folder in use, the Desktop if that is another, and a way to choose.
         screenshotsPopup.removeAllItems()
         let folder = Screenshot.folder
@@ -175,5 +191,6 @@ final class SettingsWindow: NSObject {
         ViewerSettings.current.fullScreenTabs = ViewerSettings.TabBar.allCases[max(0, tabsPopup.indexOfSelectedItem)]
     }
     @objc private func reopenChanged() { ViewerSettings.current.reopenAtLaunch = reopen.state == .on }
+    @objc private func systemShortcutsChanged() { ViewerSettings.current.systemShortcuts = systemShortcuts.state == .on }
     @objc private func confirmQuitChanged() { ViewerSettings.current.confirmQuit = confirmQuit.state == .on }
 }

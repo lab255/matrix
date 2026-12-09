@@ -28,7 +28,9 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     var builder: SampleBufferBuilder?
     var target: TargetInfo?
     var streamInfo: StreamInfo?
-    var haveControl = false
+    var haveControl = false { didSet { if haveControl != oldValue { keyboardMoved() } } }
+    /// Where macOS's own shortcuts go follows the keyboard and control (see `SystemShortcuts`).
+    private func keyboardMoved() { (NSApp.delegate as? AppDelegate)?.updateSystemShortcuts() }
     /// The server's name once it has let this viewer in; empty before and while reconnecting.
     var serverName = ""
     /// The name to show before the server has said its own.
@@ -676,8 +678,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         view.onRelative = { [weak self] dx, dy in self?.send(.mouseRel(dx: dx, dy: dy)) }
         view.onEscape = { [weak self] in self?.escape() }
         view.onCancelKey = { [weak self] in self?.stopTyping() ?? false }
-        view.onFocusLost = { [weak self] in self?.setPointerCapture(false); self?.releaseEverything(); self?.updateTitle() }
-        view.onFocusGained = { [weak self] in self?.updateTitle() }
+        view.onFocusLost = { [weak self] in self?.setPointerCapture(false); self?.releaseEverything(); self?.updateTitle(); self?.keyboardMoved() }
+        view.onFocusGained = { [weak self] in self?.updateTitle(); self?.keyboardMoved() }
         view.onClick = { [weak self] in
             guard let self, let t = self.target, !self.haveControl, t.viewOnly != true else { return }
             self.client?.send(.controlRequest(ControlRequest(tid: t.tid, force: false)))
