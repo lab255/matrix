@@ -32,6 +32,29 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
         return ids.prefix(Int(count)).sorted { a, b in a == main && b != main }
     }
 
+    /// How many displays are connected, awake or not. A display that is asleep is online but, on
+    /// many panels, not active, so `displays()` leaves it out.
+    public static func onlineDisplayCount() -> Int {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        return Int(count)
+    }
+
+    /// `displays()`, after waking any that are asleep: a display left out because it was dark when
+    /// the server started would not be offered at all. Waits at most `timeout` seconds for them.
+    public static func displaysWakingSleepers(timeout: TimeInterval = 3) -> [CGDirectDisplayID] {
+        var found = displays()
+        guard found.count < onlineDisplayCount() || found.isEmpty else { return found }
+        DisplayWake.shared.declareUserActivity("Matrix: listing displays to share")
+        let deadline = Date() + timeout
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+            found = displays()
+            if !found.isEmpty && found.count >= onlineDisplayCount() { break }
+        }
+        return found
+    }
+
     /// What macOS calls a display ("Built-in Retina Display", "DELL U2723QE"), or "Display n" by its
     /// position in `displays()` when it has no name to give. Call on the main thread.
     public static func displayName(_ id: CGDirectDisplayID) -> String {

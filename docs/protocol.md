@@ -205,7 +205,8 @@ treat an absent one as "no" (or, for `displays`, as one display described by `vi
 
 | Field | Meaning |
 |---|---|
-| `wake`? | `power` with `wake` will work: the server knows the target's network address. |
+| `wake`? | `power` with `wake` will work: the server knows the target's network address, or the target is the server's own Mac. |
+| `waking`? | The server has just woken the server Mac's own displays (asked to, or because a viewer started watching or the controller used the keyboard or pointer) and is waiting for a picture that has changed since. Absent once there is one, or after 8 s. |
 | `powerStep`? | A power cycle is running: `off` (the button is held), `wait`, or `on` (the button is pressed again). Absent when none is. |
 | `displays`? | The target's displays, in order: each `id`, `name`, `video`? (as above; absent without a signal) and `recording`?. `video` of the target is the first display's. |
 | `canRecord`? | `record` will work for this client: the server lets clients start and stop recordings, the target is not one it always records, and the client may do more than watch. |
@@ -344,7 +345,7 @@ clients get `no_control`). Beyond that:
 | `press`, `hold`, `reset` | to be the controller; `power` true | One pulse on the bridge's power or reset line (250 ms, 6 s, 250 ms). Clients choose the action, never the duration. Refused with `busy` while a longer press of the same button is still under way. |
 | `cycle` | to be the controller; `power` true; `confirm: true` | Off and on again: the power button is held for 6 s, left alone for 4 s, then pressed for 250 ms. |
 | `cancel` | to be the controller | Stops a running cycle before its next step. |
-| `wake` | control access; `wake` true | A Wake-on-LAN magic packet for the target's configured hardware address: UDP to ports 9 and 7, broadcast on each of the server's local networks (or to the configured broadcast address). |
+| `wake` | control access; `wake` true | A Wake-on-LAN magic packet for the target's configured hardware address: UDP to ports 9 and 7, broadcast on each of the server's local networks (or to the configured broadcast address). For the server's own Mac (a `screen` source), its displays are woken by declaring user activity to macOS; `no_wake` if macOS refuses. |
 
 A power cycle is timed by the server, not the client: once started it runs to the end even if
 the client that asked for it disconnects or loses control, so a dropped connection cannot leave

@@ -443,7 +443,7 @@ for (const b of document.querySelectorAll('#keys button[data-power]')) {
     const action = b.dataset.power;
     $('keys').open = false;
     // Waking sends nothing to the machine's keyboard, so it needs no control of it.
-    if (action === 'wake') { session.sendControl({ t: 'power', tid: target.tid, action }); toast(`Wake packet sent to ${target.name}`); return; }
+    if (action === 'wake') { session.sendControl({ t: 'power', tid: target.tid, action }); toast(`Wake sent to ${target.name}`); return; }
     if (powerQuestions[action] && !confirm(`${powerQuestions[action]}?\n\n${target.name} will lose whatever it has not saved.`)) return;
     if (!controlling) session.sendControl({ t: 'control.request', tid: target.tid, force: true });
     // The server runs a power cycle to its end by itself, and only once the person has said yes.

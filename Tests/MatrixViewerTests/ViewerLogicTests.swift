@@ -414,3 +414,25 @@ import CoreGraphics
         #expect(!HUDPlacement.yields(to: .zero, frame: .zero))                                    // not laid out yet
     }
 }
+
+@Suite struct WakeStatusTests {
+    @Test func wakingIsShownOnlyWhileThereIsNoPicture() {
+        // A viewer arriving wakes the server Mac every time; over a working picture nothing is said.
+        #expect(WakeStatus.state(waking: true, showingPicture: true, canWake: true, noSignal: false) == .none)
+        #expect(WakeStatus.state(waking: true, showingPicture: false, canWake: true, noSignal: false) == .waking)
+        #expect(WakeStatus.state(waking: true, showingPicture: false, canWake: false, noSignal: true) == .waking)
+    }
+
+    @Test func noSignalOffersAWakeOnlyToThoseWhoMayAsk() {
+        #expect(WakeStatus.state(waking: false, showingPicture: false, canWake: true, noSignal: true) == .asleepOrOff)
+        #expect(WakeStatus.state(waking: false, showingPicture: false, canWake: false, noSignal: true) == .none)
+        // Still waiting for the first frame of a picture that is there: not a reason to wake.
+        #expect(WakeStatus.state(waking: false, showingPicture: false, canWake: true, noSignal: false) == .none)
+    }
+
+    @Test func wording() {
+        #expect(WakeStatus.wakingText("Studio") == "Waking Studio…")
+        #expect(WakeStatus.sent("Studio").text == "Wake sent to Studio")
+        #expect(!WakeStatus.sent("Studio").detail.contains("Wake-on-LAN"))
+    }
+}

@@ -365,7 +365,9 @@ enum ViewerMenus {
         let buttons = info?.power ?? true, wake = info?.wake ?? true
         // Wake first and on its own: it harms nothing, and must not be one slip of the pointer
         // away from the commands that switch a machine off.
-        if wake { add(menu, "Wake (Wake-on-LAN)", #selector(ViewerSession.powerWake), target: target) }
+        // Wake-on-LAN for a machine on the server's network; for the server's own Mac, its displays
+        // woken as a person at it would. The viewer is not told which, and need not be.
+        if wake { add(menu, "Wake", #selector(ViewerSession.powerWake), target: target) }
         guard buttons else { return }
         if wake { menu.addItem(.separator()) }
         // The buttons on the machine itself. Each may ask first (see `ViewerSession.confirmPower`),
