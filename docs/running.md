@@ -203,6 +203,17 @@ press of the same button is refused: it would let the button go early (the hold 
 to a quarter of a second, say, and the machine left running). Power actions and wakes are written
 to the server's log with the name of the client that asked.
 
+A target that is the server's own Mac (a `"screen"` source) can always be woken, with no
+`wakeMAC`: the server declares user activity to macOS, as a person at the Mac or Apple Remote
+Desktop would, which turns a sleeping display on and ends the screen saver. Input posted by
+software does not do this, and while a display is dark macOS sends no picture of it that could be
+told from a still screen, so the server also wakes the displays by itself when a viewer starts
+watching and when the person in control types or moves the pointer (at most once a second). A
+recording alone never wakes them. After a wake, a display that could not be captured while it
+was dark is tried again within half a second, then at growing intervals, rather than on the
+slower schedule kept for a capture card that has gone away; viewers see "Waking…" until its
+picture moves again.
+
 ### Recording
 
 The server can record what a target shows, as MP4 files of the same encoded video the viewers
@@ -304,7 +315,7 @@ choosing one asks for a code and replaces the old entry.
 
 
 Open Matrix.app. Its window has a sidebar: **Home**, your favourites (each one stays listed
-whether it is open or not), and the other Macs open now.
+whether it is open or not), and the other Macs open now; **Settings** stays at its foot.
 Home lists **Favourites** (starred), **Recent** (every other Mac this one has paired with; they
 connect without a code, and are kept in `~/.matrix/viewer/servers.json`) and **On This Network**
 (Bonjour, `_matrix._tcp`, not paired yet). Star a Mac to make it a favourite, or take the star
@@ -326,7 +337,9 @@ where you are; Home is only brought forward when no Mac is on show.
 Every row on Home can be reached with Tab and pressed with Return or Space. In the sidebar the
 arrow keys only move the selection: Return (or Tab) on an open Mac sends the keyboard into its
 picture, and a favourite that is not open shows a page with a Connect button (Return, or a double
-click on its row, connects).
+click on its row, connects). Tab from the list (from any row but an open Mac's) reaches
+Settings at the foot of the sidebar, which Return or Space opens; VoiceOver reads it as the
+button "Settings".
 
 Several Macs can be open, and controlled, at once. Each one gets a row in the sidebar (its target,
 whether you are in control, and a mark: a green disc in control, an eye viewing, orange arrows
@@ -342,7 +355,7 @@ window and every Mac in it), ⌃⌘S shows or hides the sidebar and ⌘K goes to
 
 In full screen the sidebar hides and tabs for Home and the open Macs take its place, each with its
 Mac's signal bars and a red dot while it is recorded. **Settings**
-(⌘,, saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
+(the button at the foot of the sidebar, or Matrix > Settings…, ⌘,; saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
 bottom, or not at all; whether macOS's own shortcuts go to the target (below); whether a newly opened Mac goes into the main window's sidebar or a window
 of its own; whether the Macs open when Matrix quits are opened again at the next launch
 (`~/.matrix/viewer/open.json`); whether quitting asks first; and where screenshots are saved. ⌘Q stays with the viewer even
@@ -418,7 +431,7 @@ target does not have is not shown for it. From the left:
 | **Speaker** | Sound on or off: crossed out while off | Control > Play Target Audio (⇧⌘A) |
 | **Record** | Start or stop a recording on the server (see Recording), where the server allows this client to | Control > Start Recording (⇧⌘R) |
 | **Camera** | Save Screenshot, Copy Screenshot, Copy Text from Screen | View (⇧⌘S, ⌃⇧⌘S, ⇧⌘T) |
-| **Power** | The power menu (below), where the target has power buttons or Wake-on-LAN and this client may use them | Power |
+| **Power** | The power menu (below), where the target has power buttons or can be woken, and this client may use them | Power |
 | **Full Screen** | Enter or leave full screen. Unlike ⌃⌘F, it works while the target has the keyboard. | View > Enter Full Screen (⌃⌘F) |
 
 View > Customize Toolbar… rearranges it. Apart from ⇧⌘V, these shortcuts are the viewer's only
@@ -438,8 +451,10 @@ work either way.
   (read out by VoiceOver) says when a recording starts or stops, and when the server had to stop
   one (a full disk, say) it says why. With several displays, Record acts on the display on show.
   Record is offered only where the server lets this client record (see Recording).
-- **Power.** Wake, first in the menu and apart from the rest, sends the Wake-on-LAN packet; it
-  harms nothing and does not ask. Press Power Button is a short press: on a target that shows no
+- **Power.** Wake, first in the menu and apart from the rest, sends the Wake-on-LAN packet, or,
+  for the server's own Mac, wakes its displays; it harms nothing and does not ask. Where a
+  target that can be woken shows no signal, the message over the picture has a Wake button too,
+  and while the server wakes it the message reads "Waking…" until the picture is back. Press Power Button is a short press: on a target that shows no
   picture it starts or wakes the machine at once, and on one that shows a picture, where it
   would begin a shutdown, it asks first. Force Off (the button held for six seconds), Reset and
   Power Cycle cut the machine's power, so each always asks, in a sheet where Return does nothing

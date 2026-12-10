@@ -377,6 +377,41 @@ enum PowerQuestion {
 /// Which of the server's error codes are about a paste: the answer to a dry run, or to the typing
 /// itself. Only those end a paste that is waiting or under way. Any other error (the power
 /// buttons are not wired, a display is gone) leaves it typing, and its Stop button with it.
+/// What the picture says about waking a target: while the server wakes it, and when there is no
+/// picture and a wake might bring one.
+enum WakeStatus {
+    enum State: Equatable {
+        /// The server is waking the target's displays and waiting for their picture.
+        case waking
+        /// No picture, and the target can be woken: offer to.
+        case asleepOrOff
+        /// Nothing to say about waking.
+        case none
+    }
+
+    /// - Parameters:
+    ///   - waking: the server says it is waking the target (`TargetInfo.waking`).
+    ///   - showingPicture: a picture is on show (there is a signal and a frame has arrived).
+    ///   - canWake: the target can be woken and this viewer may ask (`wake`, and not view-only).
+    ///   - noSignal: the server reports no picture from the display on show.
+    /// While a picture is on show a wake changes nothing visible, so nothing is said: a viewer
+    /// arriving wakes the server Mac every time, and saying "Waking" over a working picture would
+    /// only alarm.
+    static func state(waking: Bool, showingPicture: Bool, canWake: Bool, noSignal: Bool) -> State {
+        if showingPicture { return .none }
+        if waking { return .waking }
+        return noSignal && canWake ? .asleepOrOff : .none
+    }
+
+    static func wakingText(_ target: String) -> String { "Waking \(target)…" }
+    static let wakingDetail = "Its display was asleep or showing the screen saver. The picture is on its way."
+    static let asleepDetail = "It may be asleep or switched off. Wake it to bring the picture back."
+    /// What is said, and read out, once a wake has been asked for.
+    static func sent(_ target: String) -> (text: String, detail: String) {
+        ("Wake sent to \(target)", "A display that was asleep shows its picture within seconds; a machine that was off can take a minute.")
+    }
+}
+
 enum PasteErrors {
     static let codes: Set<String> = ["layout", "too_large", "hid_unavailable", "no_control", "no_target", "busy"]
     static func endsPaste(_ code: String) -> Bool { codes.contains(code) }

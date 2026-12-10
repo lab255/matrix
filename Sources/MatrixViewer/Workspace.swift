@@ -33,6 +33,8 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
     let split = NSSplitViewController()
     private var sidebarItem: NSSplitViewItem!
     private let table = SidebarTable()
+    /// Settings, at the foot of the sidebar: the same window as Matrix > Settings… (⌘,).
+    let settingsButton = SidebarButton(symbol: "gearshape", title: "Settings", help: "Opens Matrix settings", shortcut: "⌘,")
     private let detail = DetailView()
     /// The page for a favourite that is selected but not open.
     private let prompt = ConnectPrompt()
@@ -81,7 +83,25 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         let sidebarScroll = NSScrollView()
         sidebarScroll.documentView = table
         sidebarScroll.hasVerticalScroller = true; sidebarScroll.drawsBackground = false
-        let sidebarVC = NSViewController(); sidebarVC.view = sidebarScroll
+        // The list above, Settings pinned below it where it is always in the same place.
+        settingsButton.target = app; settingsButton.action = #selector(AppDelegate.showSettings)
+        let sidebarView = NSView()
+        for v in [sidebarScroll, settingsButton] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; sidebarView.addSubview(v) }
+        NSLayoutConstraint.activate([
+            sidebarScroll.topAnchor.constraint(equalTo: sidebarView.topAnchor),
+            sidebarScroll.leadingAnchor.constraint(equalTo: sidebarView.leadingAnchor),
+            sidebarScroll.trailingAnchor.constraint(equalTo: sidebarView.trailingAnchor),
+            sidebarScroll.bottomAnchor.constraint(equalTo: settingsButton.topAnchor, constant: -6),
+            // As wide as the list's row highlights.
+            settingsButton.leadingAnchor.constraint(equalTo: sidebarView.leadingAnchor, constant: 10),
+            settingsButton.trailingAnchor.constraint(equalTo: sidebarView.trailingAnchor, constant: -10),
+            settingsButton.bottomAnchor.constraint(equalTo: sidebarView.bottomAnchor, constant: -10),
+            settingsButton.heightAnchor.constraint(equalToConstant: 32),
+        ])
+        // Tab from the list (from any row but an open Mac's, whose Tab goes into its picture) reaches it.
+        table.nextKeyView = settingsButton
+        settingsButton.nextKeyView = table
+        let sidebarVC = NSViewController(); sidebarVC.view = sidebarView
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
         sidebarItem.minimumThickness = 190; sidebarItem.maximumThickness = 320
         sidebarItem.canCollapse = true
@@ -757,6 +777,91 @@ final class Tab: NSView {
     override func mouseDown(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) { if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() } }
     @objc private func closePressed() { onClose?() }
+}
+
+/// A command at the foot of the sidebar, laid out like a row of it (symbol, then name) and drawn
+/// like one when the pointer is over it. It is a button to VoiceOver, named as the rows are, by
+/// its title; Tab reaches it whether or not keyboard navigation is on, and Return or Space presses it.
+final class SidebarButton: NSView {
+    weak var target: AnyObject?
+    var action: Selector?
+    private let icon: NSImageView
+    private let label: NSTextField
+    private var hovering = false { didSet { needsDisplay = true } }
+    private var pressed = false { didSet { needsDisplay = true } }
+
+    /// - Parameters:
+    ///   - help: what pressing it does, for VoiceOver's hint.
+    ///   - shortcut: the menu's key equivalent for the same command, shown in the tooltip.
+    init(symbol: String, title: String, help: String, shortcut: String? = nil) {
+        icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
+        label = NSTextField(labelWithString: title)
+        super.init(frame: .zero)
+        icon.symbolConfiguration = .init(textStyle: .body)
+        icon.contentTintColor = .controlAccentColor
+        label.font = .preferredFont(forTextStyle: .body)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let s = NSStackView(views: [icon, label]); s.spacing = 8; s.alignment = .centerY
+        s.translatesAutoresizingMaskIntoConstraints = false
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(s)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 20),
+            // The highlight spans the button as a row's spans the row; the symbol sits where the rows' do.
+            s.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            s.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
+            s.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        toolTip = shortcut.map { "\(title) (\($0))" } ?? title
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        setAccessibilityHelp(help)
+        // The parts are read as the button, not one by one.
+        icon.setAccessibilityElement(false); label.setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    var title: String { label.stringValue }
+
+    private func press() { if let action { NSApp.sendAction(action, to: target, from: self) } }
+    override func accessibilityPerformPress() -> Bool { press(); return true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard hovering || pressed else { return }
+        (pressed ? NSColor.tertiaryLabelColor : NSColor.quaternaryLabelColor).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
+
+    // The pointer: drawn as hovered, pressed while the button is held over it, pressed on release over it.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func mouseDown(with event: NSEvent) { pressed = true }
+    override func mouseDragged(with event: NSEvent) { pressed = bounds.contains(convert(event.locationInWindow, from: nil)) }
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        pressed = false
+        if inside { press() }
+    }
+
+    // The keyboard.
+    override var acceptsFirstResponder: Bool { true }
+    override var canBecomeKeyView: Bool { true }
+    override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill() }
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 76, 49: press()                    // Return, Enter, Space
+        default: super.keyDown(with: event)
+        }
+    }
 }
 
 /// A sidebar row: icon, name, an optional line of status, and an optional dot.

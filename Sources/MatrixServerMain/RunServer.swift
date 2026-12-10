@@ -79,9 +79,9 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
     // `"recording": { "enabled": true }` says in a configuration file. Off unless asked for.
     if args.contains("--client-recording") { var r = config.recording ?? RecordingConfig(); r.enabled = true; config.recording = r }
     for warning in config.warnings { print("note: \(warning)") }
-    // A "screen" source with device "all" stands for every display connected now.
+    // A "screen" source with device "all" stands for every display connected now, asleep or not.
     if config.targets.contains(where: { $0.sources.contains { $0.kind == "screen" && $0.device == "all" } }) {
-        config = config.expandingScreens(ScreenSource.displays().map { ($0, ScreenSource.displayName($0)) })
+        config = config.expandingScreens(ScreenSource.displaysWakingSleepers().map { ($0, ScreenSource.displayName($0)) })
     }
     if config.webDir == nil {
         // Look for the browser client next to the app bundle or in the working directory.

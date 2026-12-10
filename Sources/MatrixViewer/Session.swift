@@ -49,6 +49,9 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     /// Stream number from the server's latest `audio` message (network queue).
     var audioStream: Int?
     var noSignal = false, noSignalText: String?
+    /// The server refused the last subscription for want of a picture, so none is in place: the
+    /// next word that the display has one (a wake brought it back) asks again at once.
+    var subscribeRefused = false
     /// An error after which reconnecting is pointless ("unauthorized", "version").
     var finalRefusal: String?
     /// The message that came with the last refusal.
@@ -568,6 +571,9 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 target = t
                 noSignal = watchedVideo == nil
                 if noSignal { showStreamLine("No signal") }
+                // Its picture is back (a wake, say) while no subscription is in place: ask now rather
+                // than at the next retry, which, with the signal back, would not be made at all.
+                else if subscribeRefused { subscribeRefused = false; subscribe(t) }
                 refreshStatus()
                 noteRecording()
                 notePowerStep()
@@ -607,12 +613,13 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 // No picture yet (no signal, or the server is still waiting for camera access): keep asking,
                 // for as long as this is still the target on show and it has produced nothing.
                 guard let asked = target else { break }
-                noSignal = true; noSignalText = e.message
+                noSignal = true; noSignalText = e.message; subscribeRefused = true
                 showStreamLine(e.message)
                 refreshStatus()
                 workspace?.sessionChanged(self)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                     guard let self, let t = self.target, t.tid == asked.tid, self.noSignal else { return }
+                    self.subscribeRefused = false
                     self.subscribe(t)
                 }
             default:
@@ -902,11 +909,21 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     /// Stop a power cycle before it switches the machine on again, which leaves the machine off
     /// (see `PowerCycle.stopTitle`).
     @objc func powerCancel() { if let t = target, canStopCycle { sendPower("cancel", to: t) } }
-    /// Wake-on-LAN, sent by the server on its own network. It needs no control of the target, and harms nothing.
+    /// Wake the target: Wake-on-LAN, sent by the server on its own network, or for the server's
+    /// own Mac its displays woken as a person at it would. It needs no control of the target, and
+    /// harms nothing.
     @objc func powerWake() {
         guard let t = target, t.wake == true, t.viewOnly != true else { return }
         client?.send(.power(PowerAction(tid: t.tid, action: "wake")))
-        flash(HUDMessage(symbol: "sunrise", text: "Wake signal sent to \(t.name)", detail: "A machine that was asleep or off can take a minute to show a picture."))
+        let sent = WakeStatus.sent(t.name)
+        flash(HUDMessage(symbol: "sunrise", text: sent.text, detail: sent.detail))
+    }
+
+    /// What the picture says about waking the target on show.
+    var wakeState: WakeStatus.State {
+        guard let t = target else { return .none }
+        return WakeStatus.state(waking: t.waking == true, showingPicture: !noSignal && pictureSeen,
+                                canWake: t.wake == true && t.viewOnly != true, noSignal: noSignal)
     }
 
     // MARK: control
@@ -1290,9 +1307,18 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                                      detail: wait.map { "Attempt \(reconnectAttempt) in \($0) s" } ?? "Attempt \(reconnectAttempt)…",
                                      buttons: [disconnect, .init(title: "Try Now") { [weak self] in self?.retryNow() }],
                                      announcement: "Connection to \(displayName) lost. Reconnecting."), dimmed: true)
+        } else if wakeState == .waking, let t = target {
+            hud.setStatus(HUDMessage(spinner: true, text: WakeStatus.wakingText(t.name), detail: WakeStatus.wakingDetail))
         } else if noSignal {
             let why = noSignalText.map(\.capitalizingFirst)
-            hud.setStatus(HUDMessage(symbol: "display.trianglebadge.exclamationmark", text: "No signal", detail: why?.lowercased() == "no signal" ? nil : why))
+            let detail = why?.lowercased() == "no signal" ? nil : why
+            if wakeState == .asleepOrOff {
+                // The way out is right here, not only in the Power menu.
+                hud.setStatus(HUDMessage(symbol: "display.trianglebadge.exclamationmark", text: "No signal", detail: detail ?? WakeStatus.asleepDetail,
+                                         buttons: [.init(title: "Wake") { [weak self] in self?.powerWake() }]))
+            } else {
+                hud.setStatus(HUDMessage(symbol: "display.trianglebadge.exclamationmark", text: "No signal", detail: detail))
+            }
         } else if !pictureSeen {
             hud.setStatus(HUDMessage(spinner: true, text: "Waiting for picture…", announcement: ""))
         } else {
