@@ -342,8 +342,8 @@ public final class MatrixServer {
     public var settleFrames = 30
     /// Sends a Wake-on-LAN packet for a target. Replaceable for tests. Called off the server's queue.
     public var wakeSender: (_ mac: MACAddress, _ broadcast: String?) throws -> Void = { try WakeOnLAN.send($0, broadcast: $1) }
-    /// Wakes this Mac's displays (see `DisplayWake`). Replaceable for tests. Called on the server's queue.
-    public var displayWaker: (_ reason: String) -> Bool = { DisplayWake.shared.declareUserActivity($0) }
+    /// Wakes this Mac's displays and takes down a screen saver (see `DisplayWake`). Replaceable for tests. Called on the server's queue.
+    public var displayWaker: (_ reason: String) -> Bool = { DisplayWake.shared.wake($0) }
     /// After waking this Mac's displays, how long to wait for their picture (microseconds) before
     /// giving up on saying so, and how soon to rebuild a source that is still silent: this, doubling
     /// with each try, up to `restartInterval`.
