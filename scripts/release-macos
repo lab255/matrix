@@ -1,0 +1,206 @@
+#!/bin/zsh
+# Build the macOS release artefacts into dist/release (what the CI job runs; also runs on a Mac by hand):
+#   Matrix-<version>-macos.dmg   the installer: universal Matrix.app and an Applications link, signed (and notarised, stapled)
+#   Matrix-<version>-macos.zip   the update archive: the stapled app, `ditto -c -k --keepParent`
+#   SHA384SUMS-macos
+#
+# Environment:
+#   MATRIX_SIGNING   development | release
+#   MATRIX_VERSION   X.Y.Z;  MATRIX_BUILD  build number
+#   MATRIX_RELEASES_REPO  (optional) where the app looks for updates, default lab255/matrix-releases
+#   release:      SIGN_IDENTITY "Developer ID Application: …" in the keychain, and notarisation credentials:
+#                 APPSTORE_CONNECT_API_KEY_PATH + APPSTORE_CONNECT_KEY_ID + APPSTORE_CONNECT_ISSUER_ID, or
+#                 APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID
+#   development:  SIGN_IDENTITY optional; without it "Matrix Local Signing" (or MATRIX_DEV_IDENTITY_NAME) is
+#                 used, and if this Mac has no such identity one is made in a temporary keychain that is
+#                 deleted at the end. Not notarised, not for distribution.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+out="$root/dist/release"
+app="$root/dist/Matrix.app"
+entitlements="$root/release/macos/Matrix.entitlements"
+fail() { print -u2 "release-macos: $*"; exit 1; }
+step() { print "\n== $*"; }
+
+signing="${MATRIX_SIGNING:-}"
+version="${MATRIX_VERSION:-}"
+build="${MATRIX_BUILD:-}"
+
+# Everything that is missing, named at once.
+missing=()
+[[ "$signing" == development || "$signing" == release ]] || missing+=("MATRIX_SIGNING (development or release)")
+[[ "$version" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]] || missing+=("MATRIX_VERSION (X.Y.Z)")
+[[ "$build" =~ '^[0-9]+$' ]] || missing+=("MATRIX_BUILD (a number)")
+notary=()
+if [[ "$signing" == release ]]; then
+  if [[ ! -f "$root/release/keys/update-release.pub" ]]; then
+    missing+=("release/keys/update-release.pub (the release update public key)")
+  elif [[ -f "$root/release/keys/update-dev.pub" ]] && \
+       [[ "$(tr -d ' \r\n' < "$root/release/keys/update-release.pub" | base64 -d 2>/dev/null | shasum -a 384)" == \
+          "$(tr -d ' \r\n' < "$root/release/keys/update-dev.pub" | base64 -d 2>/dev/null | shasum -a 384)" ]]; then
+    missing+=("a release update key: release/keys/update-release.pub is the development key")
+  fi
+  if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+    missing+=("SIGN_IDENTITY (a \"Developer ID Application: …\" identity)")
+  elif [[ "$SIGN_IDENTITY" != "Developer ID Application: "* ]]; then
+    missing+=("SIGN_IDENTITY must be a \"Developer ID Application: …\" identity, not \"$SIGN_IDENTITY\"")
+  elif ! security find-identity -v -p codesigning | grep -qF "\"$SIGN_IDENTITY\""; then
+    missing+=("the identity \"$SIGN_IDENTITY\" in the keychain (security find-identity -v -p codesigning)")
+  fi
+  api=(APPSTORE_CONNECT_API_KEY_PATH APPSTORE_CONNECT_KEY_ID APPSTORE_CONNECT_ISSUER_ID)
+  appleid=(APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID)
+  have() { local n; for n in "$@"; do [[ -n "${(P)n:-}" ]] || return 1; done }
+  # One method, chosen from the complete sets only (a stray variable of the other set is ignored).
+  if have "${api[@]}" && [[ -f "$APPSTORE_CONNECT_API_KEY_PATH" ]]; then
+    notary=(--key "$APPSTORE_CONNECT_API_KEY_PATH" --key-id "$APPSTORE_CONNECT_KEY_ID" --issuer "$APPSTORE_CONNECT_ISSUER_ID")
+  elif have "${appleid[@]}"; then
+    notary=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+  elif have "${api[@]}"; then
+    missing+=("the file APPSTORE_CONNECT_API_KEY_PATH points to")
+  else
+    unset_names=()
+    for n in "${api[@]}" "${appleid[@]}"; do [[ -n "${(P)n:-}" ]] || unset_names+=("$n"); done
+    missing+=("notarisation credentials: either ${(j: + :)api} or ${(j: + :)appleid} (unset: ${(j:, :)unset_names})")
+  fi
+elif [[ "$signing" == development ]]; then
+  [[ -f "$root/release/keys/update-dev.pub" ]] || missing+=("release/keys/update-dev.pub (the development update public key)")
+fi
+for tool in codesign lipo hdiutil ditto xcrun shasum; do command -v $tool >/dev/null || missing+=("the tool $tool"); done
+if (( ${#missing} )); then
+  print -u2 "release-macos: cannot build; missing:"
+  for m in "${missing[@]}"; do print -u2 "  - $m"; done
+  exit 1
+fi
+# The notarisation credentials are in `notary` now; nothing else (the build above all) inherits them.
+unset APPSTORE_CONNECT_API_KEY_PATH APPSTORE_CONNECT_KEY_ID APPSTORE_CONNECT_ISSUER_ID APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+work="$(mktemp -d)"
+temp_keychain=""; saved_keychains=()
+cleanup() {
+  if [[ -n "$temp_keychain" ]]; then
+    security list-keychains -d user -s "${saved_keychains[@]}" >/dev/null 2>&1 || true
+    security delete-keychain "$temp_keychain" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+if [[ "$signing" == development ]]; then
+  banner="DEVELOPMENT BUILD — not notarised, not for distribution"
+  print "\n################################################################"
+  print "##  $banner"
+  print "################################################################"
+  if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+    SIGN_IDENTITY="${MATRIX_DEV_IDENTITY_NAME:-Matrix Local Signing}"
+    if ! security find-identity -p codesigning | grep -qF "\"$SIGN_IDENTITY\""; then
+      # As scripts/make-signing-identity, but in a keychain of its own that is deleted (and taken
+      # off the search list) when this script ends: nothing is left behind on the machine.
+      temp_keychain="$work/matrix-dev-signing.keychain-db"
+      kc_password="$(openssl rand -hex 16)"
+      step "creating a temporary self-signed identity \"$SIGN_IDENTITY\""
+      saved_keychains=("${(@f)$(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')}")
+      security create-keychain -p "$kc_password" "$temp_keychain"
+      security set-keychain-settings "$temp_keychain"
+      security unlock-keychain -p "$kc_password" "$temp_keychain"
+      security list-keychains -d user -s "$temp_keychain" "${saved_keychains[@]}"
+      tmp="$work/identity"; mkdir -p "$tmp"
+      cat > "$tmp/cnf" <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $SIGN_IDENTITY
+[ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CNF
+      openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/key.pem" -out "$tmp/cert.pem" -days 3650 -config "$tmp/cnf" 2>/dev/null
+      openssl pkcs12 -export -legacy -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/id.p12" -passout pass:matrix 2>/dev/null \
+        || openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/id.p12" -passout pass:matrix
+      security import "$tmp/id.p12" -k "$temp_keychain" -P matrix -T /usr/bin/codesign >/dev/null
+      security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_password" "$temp_keychain" >/dev/null
+      rm -rf "$tmp"
+    fi
+  fi
+fi
+export SIGN_IDENTITY MATRIX_SIGNING="$signing" MATRIX_VERSION="$version" MATRIX_BUILD="$build" MATRIX_UNIVERSAL=1
+
+step "building Matrix $version ($build), $signing, universal, signed by \"$SIGN_IDENTITY\""
+"$root/scripts/bundle"
+
+step "verifying the app"
+codesign --verify --strict --deep --verbose=2 "$app"
+archs="$(lipo -archs "$app/Contents/MacOS/Matrix")"
+[[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]] || fail "not universal: $archs"
+info="$(codesign -dvvv "$app" 2>&1)"
+[[ "$info" == *"(runtime)"* ]] || fail "the hardened runtime flag is not set"
+granted="$(codesign -d --entitlements - --xml "$app" 2>/dev/null)"
+for key in $(grep -o '<key>[^<]*</key>' "$entitlements" | sed 's/<[^>]*>//g'); do
+  [[ "$granted" == *"<key>$key</key>"* ]] || fail "entitlement $key is missing from the signature"
+done
+[[ "$(print -r -- "$granted" | grep -o '<key>' | wc -l)" -eq "$(grep -o '<key>' "$entitlements" | wc -l)" ]] || fail "the signature has entitlements that $entitlements does not list"
+team="$(print -r -- "$info" | sed -n 's/^TeamIdentifier=//p')"
+if [[ "$signing" == release ]]; then
+  want="$(print -r -- "$SIGN_IDENTITY" | sed -n 's/.*(\([A-Z0-9]*\))$/\1/p')"
+  [[ -n "$team" && "$team" == "$want" ]] || fail "Team ID is '$team', expected '$want'"
+fi
+plist="$app/Contents/Info.plist"
+[[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "$version" ]] || fail "Info.plist has the wrong version"
+[[ "$(plutil -extract CFBundleVersion raw "$plist")" == "$build" ]] || fail "Info.plist has the wrong build"
+[[ "$(plutil -extract MatrixUpdateKeyKind raw "$plist")" == "$signing" ]] || fail "Info.plist does not trust the $signing update key"
+print "ok: $archs, hardened runtime, entitlements as listed, team ${team:-none} ($signing)"
+
+notarise() {   # file
+  local file="$1" result id state
+  step "notarising $(basename "$file") (this takes a few minutes)"
+  result="$(xcrun notarytool submit "$file" "${notary[@]}" --wait --output-format json)" || true
+  id="$(print -r -- "$result" | plutil -extract id raw -o - - 2>/dev/null || true)"
+  state="$(print -r -- "$result" | plutil -extract status raw -o - - 2>/dev/null || true)"
+  print "notarisation ${id:-?}: ${state:-no answer}"
+  if [[ "$state" != Accepted ]]; then
+    [[ -n "$id" ]] && xcrun notarytool log "$id" "${notary[@]}" || print -r -- "$result"
+    fail "notarisation of $(basename "$file") failed (${state:-no answer})"
+  fi
+}
+
+if [[ "$signing" == release ]]; then
+  ditto -c -k --keepParent "$app" "$work/Matrix-notarise.zip"
+  notarise "$work/Matrix-notarise.zip"
+  step "stapling the app"
+  xcrun stapler staple "$app"
+  xcrun stapler validate "$app"
+fi
+
+rm -rf "$out"; mkdir -p "$out"
+zip="$out/Matrix-$version-macos.zip"
+dmg="$out/Matrix-$version-macos.dmg"
+step "update archive $(basename "$zip")"
+ditto -c -k --keepParent "$app" "$zip"
+
+step "installer $(basename "$dmg")"
+mkdir -p "$work/dmg"
+ditto "$app" "$work/dmg/Matrix.app"
+ln -s /Applications "$work/dmg/Applications"
+hdiutil create -quiet -volname "Matrix $version" -srcfolder "$work/dmg" -fs HFS+ -format UDZO -ov "$dmg"
+timestamp=(--timestamp=none); [[ "$signing" == release ]] && timestamp=(--timestamp)
+codesign --force --sign "$SIGN_IDENTITY" "${timestamp[@]}" "$dmg"
+codesign --verify --strict "$dmg"
+
+if [[ "$signing" == release ]]; then
+  notarise "$dmg"
+  xcrun stapler staple "$dmg"
+  xcrun stapler validate "$dmg"
+  step "Gatekeeper"
+  spctl --assess --type execute --verbose=2 "$app"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+else
+  step "notarisation, stapling and Gatekeeper assessment skipped: $banner"
+fi
+
+(cd "$out" && shasum -a 384 "$(basename "$dmg")" "$(basename "$zip")" > SHA384SUMS-macos)
+step "done: $out"
+ls -l "$out"
+cat "$out/SHA384SUMS-macos"
+[[ "$signing" == development ]] && print "\n##  $banner"
+exit 0

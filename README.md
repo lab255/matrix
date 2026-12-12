@@ -82,6 +82,11 @@ wiring the HID bridge.
 | `docs/` | Protocol specifications and operating notes |
 | `spikes/` | Throwaway measurement tools from the first experiments |
 
+## Releases
+
+Signed builds for macOS and Windows and the update feed come from GitHub Actions on a `vX.Y.Z` tag;
+[docs/release.md](docs/release.md) covers cutting a release, dry runs, secrets, staged rollout and rollback.
+
 ## Tests
 
 ```

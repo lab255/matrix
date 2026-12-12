@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- "Matrix Update" scheduled task, registered by the MSI with `schtasks /Create /XML`.
+     Kept in the repository as UTF-8; build.ps1 re-encodes it as UTF-16 with a matching
+     declaration (the encoding Task Scheduler exports and reliably imports).
+     Daily as SYSTEM, at a random time within four hours after 03:00, catching up after a missed
+     run, only with a network. The path is the MSI's fixed install folder.
+     The action copies matrix-updater.exe into run\ and starts the copy, so that the MSI it installs
+     can replace the installed file while the update is still running (see Matrix.wxs).
+     Element order follows Microsoft's Task Scheduler schema: in a trigger, Enabled (omitted here,
+     default true) would have to come before StartBoundary; Settings, Principal and Exec are xs:all. -->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Checks the Matrix update feed and installs a newer signed version.</Description>
+    <URI>\Matrix Update</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-01-01T03:00:00</StartBoundary>
+      <RandomDelay>PT4H</RandomDelay>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+    </CalendarTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%SystemRoot%\System32\cmd.exe</Command>
+      <Arguments>/d /s /c "copy /y "%ProgramFiles%\Matrix\matrix-updater.exe" "%ProgramFiles%\Matrix\run\matrix-updater.exe" &gt;nul &amp;&amp; "%ProgramFiles%\Matrix\run\matrix-updater.exe" apply"</Arguments>
+    </Exec>
+  </Actions>
+</Task>

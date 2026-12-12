@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Matrix for Windows: per-machine x64 MSI. Built by release/windows/build.ps1 with WiX v5
+  (`wix build -arch x64 -ext WixToolset.Util.wixext ...`). Do not build this by hand for release;
+  the executables are signed before packaging and the MSI after it.
+
+  Preprocessor variables (passed with -d by build.ps1):
+    Version        ProductVersion: exactly the release version X.Y.Z (the updater checks it
+                   against the manifest before installing)
+    BinDir         directory holding the signed matrix-clipd.exe and matrix-updater.exe
+    UpdateTaskXml  "Matrix Update" task definition, UTF-16 (from matrix-update-task.xml)
+    ClipTaskXml    "Matrix Clipboard" task definition, UTF-16 (from matrix-clipboard-task.xml)
+
+  Installs to %ProgramFiles%\Matrix. The task definitions name that path literally, so the install
+  folder is not meant to be changed.
+
+  Folders the MSI does not install files into, but owns:
+    run\    the updater's working copy (below); created by the MSI
+    state\  the updater's state, log and download staging; created by the updater itself
+  Both are admin-only by inheritance from Program Files, kept across upgrades and downgrades, and
+  removed with their contents on a full uninstall (util:RemoveFolderEx).
+
+  How an update replaces running programs (the updater runs `msiexec /i … /qn /norestart` as
+  SYSTEM and waits for it):
+  - matrix-updater.exe: the "Matrix Update" task copies the installed file to run\ and runs the
+    copy, so the MSI replaces a file nobody has open. The copy is not an MSI file: neither an
+    upgrade nor Restart Manager touches it.
+  - The old version is removed inside the same transaction as the new one is installed
+    (MajorUpgrade Schedule="afterInstallInitialize"), so a failed upgrade or downgrade rolls back
+    to the old version instead of leaving nothing installed.
+  - The tasks are registered on a fresh install and left alone on upgrades and downgrades
+    (deleting or re-registering "Matrix Update" while it runs the very update could stop it). They
+    are deleted on a full uninstall (and re-created if that uninstall rolls back). Changing a task
+    definition therefore needs an uninstall and reinstall, or a custom action added here.
+  - matrix-clipd.exe runs in users' sessions. util:CloseApplication terminates it before files are
+    replaced (a silent SYSTEM install cannot ask). After the install the on-demand task
+    "Matrix Clipboard" (principal: the Users group) is run once, best effort, to start it again;
+    which logged-on sessions that reaches is not verified. At every logon the HKLM Run value
+    starts it.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <!-- UpgradeCode is the product's identity across versions, and the updater checks it before
+       installing an MSI. Never change it. -->
+  <Package Name="Matrix"
+           Manufacturer="lab255"
+           Version="$(var.Version)"
+           UpgradeCode="0C193F80-ADFB-4A75-8D1B-FAF46E7C8441"
+           Scope="perMachine"
+           Language="1033"
+           InstallerVersion="500">
+
+    <!-- Feed-driven rollback installs an older MSI over a newer one, so downgrades are allowed.
+         WiX rejects DowngradeErrorMessage together with AllowDowngrades="yes", hence none.
+         Any installed version sets WIX_UPGRADE_DETECTED. -->
+    <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Matrix">
+        <Directory Id="RUNFOLDER" Name="run" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Matrix" Level="1">
+      <ComponentGroupRef Id="MatrixComponents" />
+    </Feature>
+
+    <util:CloseApplication Id="CloseClipd" Target="matrix-clipd.exe"
+                           CloseMessage="yes" TerminateProcess="1" RebootPrompt="no" />
+
+    <!-- Paths for util:RemoveFolderEx. It runs before costing, when directory properties are not
+         resolved yet, so the paths are built from ProgramFiles64Folder, which is set from the start. -->
+    <SetProperty Id="MATRIXRUNDIR" Sequence="execute" Before="Wix4RemoveFoldersEx_$(sys.BUILDARCHSHORT)"
+                 Value="[ProgramFiles64Folder]Matrix\run\" />
+    <SetProperty Id="MATRIXSTATEDIR" Sequence="execute" Before="Wix4RemoveFoldersEx_$(sys.BUILDARCHSHORT)"
+                 Value="[ProgramFiles64Folder]Matrix\state\" />
+
+    <!-- Custom actions, all through WiX's quiet-exec (no console window). Conditions:
+           fresh install    NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT (REMOVE~="ALL")
+           full uninstall   REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE
+           any install      NOT (REMOVE~="ALL")   (fresh, upgrade, downgrade, repair)
+         A task exists exactly when its file exists in %SystemRoot%\System32\Tasks, which lets the
+         delete fail loudly (Return="check") without failing when a task is already gone. -->
+    <SetProperty Id="MatrixCreateUpdateTask" Sequence="execute" Before="MatrixCreateUpdateTask"
+                 Value="&quot;[System64Folder]schtasks.exe&quot; /Create /F /TN &quot;Matrix Update&quot; /XML &quot;[#UpdateTaskXml]&quot;" />
+    <CustomAction Id="MatrixCreateUpdateTask" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" />
+
+    <SetProperty Id="MatrixCreateClipTask" Sequence="execute" Before="MatrixCreateClipTask"
+                 Value="&quot;[System64Folder]schtasks.exe&quot; /Create /F /TN &quot;Matrix Clipboard&quot; /XML &quot;[#ClipTaskXml]&quot;" />
+    <CustomAction Id="MatrixCreateClipTask" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" />
+
+    <!-- Undo both registrations if a fresh install fails after creating them. -->
+    <SetProperty Id="MatrixCreateTasksRollback" Sequence="execute" Before="MatrixCreateTasksRollback"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;&quot;[System64Folder]schtasks.exe&quot; /Delete /F /TN &quot;Matrix Update&quot; &amp; &quot;[System64Folder]schtasks.exe&quot; /Delete /F /TN &quot;Matrix Clipboard&quot;&quot;" />
+    <CustomAction Id="MatrixCreateTasksRollback" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <!-- Start the clipboard daemon again. Best effort: otherwise it starts at the next logon. -->
+    <SetProperty Id="MatrixStartClipd" Sequence="execute" Before="MatrixStartClipd"
+                 Value="&quot;[System64Folder]schtasks.exe&quot; /Run /TN &quot;Matrix Clipboard&quot;" />
+    <CustomAction Id="MatrixStartClipd" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="commit" Impersonate="no" Return="ignore" />
+
+    <!-- Full uninstall: stop a running update first (so run\ can be removed), then delete the tasks.
+         If the uninstall rolls back, the tasks are registered again from the restored XML files. -->
+    <SetProperty Id="MatrixEndUpdateTask" Sequence="execute" Before="MatrixEndUpdateTask"
+                 Value="&quot;[System64Folder]schtasks.exe&quot; /End /TN &quot;Matrix Update&quot;" />
+    <CustomAction Id="MatrixEndUpdateTask" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <SetProperty Id="MatrixDeleteTasksRollback" Sequence="execute" Before="MatrixDeleteTasksRollback"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;&quot;[System64Folder]schtasks.exe&quot; /Create /F /TN &quot;Matrix Update&quot; /XML &quot;[#UpdateTaskXml]&quot; &amp; &quot;[System64Folder]schtasks.exe&quot; /Create /F /TN &quot;Matrix Clipboard&quot; /XML &quot;[#ClipTaskXml]&quot;&quot;" />
+    <CustomAction Id="MatrixDeleteTasksRollback" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <SetProperty Id="MatrixDeleteTasks" Sequence="execute" Before="MatrixDeleteTasks"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;(if exist &quot;[System64Folder]Tasks\Matrix Update&quot; &quot;[System64Folder]schtasks.exe&quot; /Delete /F /TN &quot;Matrix Update&quot;) &amp;&amp; (if exist &quot;[System64Folder]Tasks\Matrix Clipboard&quot; &quot;[System64Folder]schtasks.exe&quot; /Delete /F /TN &quot;Matrix Clipboard&quot;)&quot;" />
+    <CustomAction Id="MatrixDeleteTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="MatrixEndUpdateTask" Before="MatrixDeleteTasksRollback"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="MatrixDeleteTasksRollback" Before="MatrixDeleteTasks"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="MatrixDeleteTasks" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="MatrixCreateTasksRollback" After="InstallFiles"
+              Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="MatrixCreateUpdateTask" After="MatrixCreateTasksRollback"
+              Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="MatrixCreateClipTask" After="MatrixCreateUpdateTask"
+              Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="MatrixStartClipd" After="MatrixCreateClipTask"
+              Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+    </InstallExecuteSequence>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="MatrixComponents" Directory="INSTALLFOLDER">
+
+      <!-- Clipboard daemon. Started at every user's logon (HKLM Run) because it needs that user's
+           clipboard; a service or a SYSTEM task could not see it. -->
+      <Component Id="ClipDaemon">
+        <File Id="ClipdExe" Source="$(var.BinDir)\matrix-clipd.exe" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                       Name="Matrix Clipboard" Type="string" Value="&quot;[#ClipdExe]&quot;" />
+      </Component>
+
+      <!-- Updater. On a full uninstall (not the removal half of an upgrade) its run\ copy and its
+           state\ folder go too; files still in use are deleted at the next reboot. -->
+      <Component Id="Updater">
+        <File Id="UpdaterExe" Source="$(var.BinDir)\matrix-updater.exe" KeyPath="yes" />
+        <util:RemoveFolderEx Id="RemoveRunFolder" Property="MATRIXRUNDIR" On="uninstall"
+                             Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+        <util:RemoveFolderEx Id="RemoveStateFolder" Property="MATRIXSTATEDIR" On="uninstall"
+                             Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      </Component>
+
+      <Component Id="RunFolder" Directory="RUNFOLDER" Guid="797E4820-416F-4F06-97B1-90B7E56048F1">
+        <CreateFolder />
+      </Component>
+
+      <!-- One file per component: WiX generates stable component GUIDs only for a single-file
+           component or one whose key path is versioned. -->
+      <Component Id="UpdateTaskDefinition">
+        <File Id="UpdateTaskXml" Source="$(var.UpdateTaskXml)" Name="matrix-update-task.xml" KeyPath="yes" />
+      </Component>
+      <Component Id="ClipTaskDefinition">
+        <File Id="ClipTaskXml" Source="$(var.ClipTaskXml)" Name="matrix-clipboard-task.xml" KeyPath="yes" />
+      </Component>
+
+      <!-- FUTURE WINDOWS CLIENT: there is no Windows client yet. When there is, add it here, e.g.
+
+      <Component Id="Client">
+        <File Id="ClientExe" Source="$(var.BinDir)\matrix.exe" KeyPath="yes" />
+        <Shortcut Id="ClientStartMenu" Directory="ProgramMenuFolder" Name="Matrix" Advertise="yes" />
+      </Component>
+
+           add it to the CloseApplication list above if it can be running during an update, and
+           add matrix.exe to $Executables in release/windows/build.ps1 (which signs it and checks
+           it is present). -->
+
+    </ComponentGroup>
+  </Fragment>
+</Wix>
