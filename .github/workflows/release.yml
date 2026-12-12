@@ -1,0 +1,732 @@
+# Matrix release pipeline. See docs/release.md.
+#
+#   tag vX.Y.Z   release signing, notarisation, signed update manifests, published as a GitHub Release
+#                in the public releases repository (vars.RELEASES_REPO, default lab255/matrix-releases).
+#   dispatch     dry run: builds, signs (development by default), makes and verifies manifests, and
+#                keeps everything as workflow artefacts. A dispatch never publishes.
+#
+# Order: gate (no secrets: mode, version, commit is on main, key files) → preflight (secrets present,
+# signing key matches its public key) → macos + windows → manifests → publish (tags only).
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      signing:
+        description: 'Signing mode (development: self-signed, dev update key, nothing distributable)'
+        type: choice
+        options: [development, release]
+        default: development
+      version:
+        description: 'Version X.Y.Z to stamp into the dry-run build'
+        type: string
+        default: '0.0.0'
+      rollout:
+        description: 'Initial rollout percentage written into the manifests (tags use vars.INITIAL_ROLLOUT)'
+        type: number
+        default: 100
+
+permissions:
+  contents: read
+
+# One run per ref at a time. The publish job also shares a group with rollout.yml, and re-checks the
+# feed under that lock, so nothing else rewrites the feed in between.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: gate (no secrets)
+    runs-on: ubuntu-latest
+    # Deliberately no environment: nothing here can see a secret. Every later job needs this one.
+    outputs:
+      signing: ${{ steps.resolve.outputs.signing }}
+      version: ${{ steps.resolve.outputs.version }}
+      build: ${{ steps.resolve.outputs.build }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      rollout: ${{ steps.resolve.outputs.rollout }}
+      releases_repo: ${{ steps.resolve.outputs.releases_repo }}
+      environment: ${{ steps.resolve.outputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # all branches, for the "commit is on main" check
+
+      - name: Resolve mode, check the commit and the key files
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          IN_SIGNING: ${{ inputs.signing }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_ROLLOUT: ${{ inputs.rollout }}
+          INITIAL_ROLLOUT: ${{ vars.INITIAL_ROLLOUT }}
+          RELEASES_REPO: ${{ vars.RELEASES_REPO || 'lab255/matrix-releases' }}
+          SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+          FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+        run: |
+          set -euo pipefail
+          problems=()
+
+          # Only a tag push publishes, and a tag push always signs for release. A dispatch never publishes.
+          if [[ "$EVENT_NAME" == push ]]; then
+            signing=release; publish=true; version="${REF_NAME#v}"; rollout="${INITIAL_ROLLOUT:-100}"
+          else
+            signing="$IN_SIGNING"; publish=false; version="$IN_VERSION"; rollout="${IN_ROLLOUT:-100}"
+          fi
+          [[ "$signing" == release || "$signing" == development ]] || problems+=("unknown signing mode '$signing'")
+          environment=""; [[ "$signing" == release ]] && environment=release
+
+          # Version: X.Y.Z, no leading zeros, inside the MSI ProductVersion limits (255.255.65535).
+          if [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            if (( BASH_REMATCH[1] > 255 || BASH_REMATCH[2] > 255 || BASH_REMATCH[3] > 65535 )); then
+              problems+=("version $version exceeds the MSI ProductVersion limits 255.255.65535")
+            fi
+          else
+            problems+=("version '$version' is not X.Y.Z")
+          fi
+          if ! [[ "$rollout" =~ ^[0-9]+$ ]] || (( rollout > 100 )); then
+            problems+=("rollout '$rollout' is not an integer 0..100 (input rollout, or variable INITIAL_ROLLOUT on tags)")
+          fi
+
+          keyhash() { tr -d '[:space:]' < "$1" | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1; }
+          dev_hash="$(keyhash release/keys/update-dev.pub 2>/dev/null || true)"
+
+          if [[ "$signing" == release ]]; then
+            # Release credentials are only ever used on commits that are on main.
+            if ! git rev-parse --verify -q origin/main > /dev/null; then
+              problems+=("origin/main is not available to check the commit against")
+            elif ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+              problems+=("commit $COMMIT is not on main; release signing only builds commits that are on main")
+            fi
+            # Public keys: present, one line of base64, and never the development key.
+            [[ -s release/keys/update-release.pub ]] \
+              || problems+=("file release/keys/update-release.pub is missing (create the pair with 'matrix-release keygen', commit the public half, store the private half as UPDATE_SIGNING_KEY)")
+            for f in $(printf '%s\n' release/keys/update-release.pub "$SIGNING_PUB" "$FEED_PUB" | sort -u); do
+              if [[ ! -s "$f" ]]; then
+                [[ "$f" == release/keys/update-release.pub ]] || problems+=("file $f (variable UPDATE_SIGNING_PUBLIC_KEY_FILE or UPDATE_FEED_PUBLIC_KEY_FILE) is missing")
+                continue
+              fi
+              if [[ "$(tr -d '[:space:]' < "$f" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" != 2592 ]]; then
+                problems+=("$f is not a base64 ML-DSA-87 public key (2592 bytes)")
+              elif [[ -n "$dev_hash" && "$(keyhash "$f")" == "$dev_hash" ]]; then
+                problems+=("$f is the DEVELOPMENT public key; a release must never trust or be verified with it")
+              fi
+            done
+          else
+            for f in release/keys/update-dev.pub release/keys/update-dev.key; do
+              [[ -s "$f" ]] || problems+=("file $f is missing (the committed development update key pair)")
+            done
+            {
+              echo '## DEVELOPMENT BUILD: NOTHING PRODUCED BY THIS RUN IS DISTRIBUTABLE'
+              echo
+              echo 'Self-signed (Windows) and local (macOS) code signatures, not notarised, update'
+              echo 'manifests signed with the committed development key. Artefacts are kept as workflow'
+              echo 'artefacts only and are never published.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo '::warning title=Development build::Nothing produced by this run is distributable (self-signed, not notarised, development update key).'
+          fi
+
+          if (( ${#problems[@]} > 0 )); then
+            echo "Gate failed ($signing mode):"
+            for p in "${problems[@]}"; do echo "  - $p"; echo "::error::$p"; done
+            { echo "## Gate failed ($signing mode)"; for p in "${problems[@]}"; do echo "- $p"; done; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          {
+            echo "signing=$signing"
+            echo "version=$version"
+            echo "build=$RUN_NUMBER"
+            echo "publish=$publish"
+            echo "rollout=$rollout"
+            echo "releases_repo=$RELEASES_REPO"
+            echo "environment=$environment"
+          } >> "$GITHUB_OUTPUT"
+          echo "mode=$signing version=$version build=$RUN_NUMBER publish=$publish rollout=$rollout repo=$RELEASES_REPO commit=$COMMIT"
+          {
+            echo
+            echo "| signing | version | build | publish | rollout | releases repository | commit |"
+            echo "|---|---|---|---|---|---|---|"
+            echo "| $signing | $version | $RUN_NUMBER | $publish | $rollout | $RELEASES_REPO | $COMMIT |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  preflight:
+    name: preflight (secrets)
+    needs: gate
+    runs-on: ubuntu-latest
+    # Release-mode runs read the `release` environment's secrets; development runs use no environment.
+    environment: ${{ needs.gate.outputs.environment }}
+    outputs:
+      notary: ${{ steps.secrets.outputs.notary }}
+    env:
+      SIGNING: ${{ needs.gate.outputs.signing }}
+      VERSION: ${{ needs.gate.outputs.version }}
+      PUBLISH: ${{ needs.gate.outputs.publish }}
+      RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check every secret
+        id: secrets
+        env:
+          # Secrets are only tested for being non-empty; their values are never printed.
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPSTORE_CONNECT_API_KEY_P8: ${{ secrets.APPSTORE_CONNECT_API_KEY_P8 }}
+          APPSTORE_CONNECT_KEY_ID: ${{ secrets.APPSTORE_CONNECT_KEY_ID }}
+          APPSTORE_CONNECT_ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          problems=()
+          notary=none
+          if [[ "$SIGNING" == release ]]; then
+            required=(MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD WINDOWS_CERTIFICATE_PFX WINDOWS_CERTIFICATE_PASSWORD UPDATE_SIGNING_KEY)
+            [[ "$PUBLISH" == true ]] && required+=(RELEASES_REPO_TOKEN)
+            for name in "${required[@]}"; do
+              [[ -n "${!name:-}" ]] || problems+=("secret $name is empty or missing")
+            done
+
+            # Notarisation: exactly one complete credential set; the macOS job uses what this decides.
+            api=(APPSTORE_CONNECT_API_KEY_P8 APPSTORE_CONNECT_KEY_ID APPSTORE_CONNECT_ISSUER_ID)
+            aid=(APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID)
+            api_missing=(); aid_missing=()
+            for name in "${api[@]}"; do [[ -n "${!name:-}" ]] || api_missing+=("$name"); done
+            for name in "${aid[@]}"; do [[ -n "${!name:-}" ]] || aid_missing+=("$name"); done
+            if (( ${#api_missing[@]} == 0 && ${#aid_missing[@]} == 0 )); then
+              problems+=("both notarisation credential sets are complete; keep exactly one (App Store Connect API key, or Apple ID)")
+            elif (( ${#api_missing[@]} == 0 )); then
+              notary=api
+              (( ${#aid_missing[@]} == 3 )) || echo "::warning::incomplete Apple ID notarisation secrets are ignored; the App Store Connect API key is used"
+            elif (( ${#aid_missing[@]} == 0 )); then
+              notary=appleid
+              (( ${#api_missing[@]} == 3 )) || echo "::warning::incomplete App Store Connect API key secrets are ignored; the Apple ID is used"
+            else
+              problems+=("no complete notarisation credential set: App Store Connect API key set is missing ${api_missing[*]}; Apple ID set is missing ${aid_missing[*]}")
+            fi
+
+            # A tag must be higher than what the releases repository serves as latest (checked again under the publish lock).
+            if [[ "$PUBLISH" == true ]]; then
+              body="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/latest-release.json"
+              auth=()
+              [[ -n "${RELEASES_REPO_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $RELEASES_REPO_TOKEN")
+              code="$(curl -sS -o "$body" -w '%{http_code}' ${auth[@]+"${auth[@]}"} \
+                -H 'Accept: application/vnd.github+json' \
+                "https://api.github.com/repos/$RELEASES_REPO/releases/latest" || true)"
+              if [[ "$code" == 200 ]]; then
+                latest="$(jq -r .tag_name "$body")"
+                highest="$(printf '%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n 1)"
+                if [[ "${latest#v}" == "$VERSION" || "$highest" != "$VERSION" ]]; then
+                  problems+=("version $VERSION is not higher than the latest published release $latest in $RELEASES_REPO")
+                else
+                  echo "latest published release in $RELEASES_REPO: $latest; $VERSION is higher"
+                fi
+              elif [[ "$code" == 404 ]]; then
+                echo "::notice::$RELEASES_REPO has no published release yet (or the token cannot see it)"
+              else
+                echo "::warning::$RELEASES_REPO not reachable (HTTP $code); version order checked again before publishing"
+              fi
+            fi
+          fi
+
+          if (( ${#problems[@]} > 0 )); then
+            echo "Preflight failed ($SIGNING mode). Missing or wrong:"
+            for p in "${problems[@]}"; do echo "  - $p"; echo "::error::$p"; done
+            { echo "## Preflight failed ($SIGNING mode)"; for p in "${problems[@]}"; do echo "- $p"; done; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "notary=$notary" >> "$GITHUB_OUTPUT"
+          echo "secrets complete ($SIGNING mode); notarisation: $notary"
+
+      - name: Build matrix-release
+        if: needs.gate.outputs.signing == 'release'
+        run: cargo build --release --locked --manifest-path update/Cargo.toml --bin matrix-release
+
+      - name: Check that UPDATE_SIGNING_KEY matches its public key
+        if: needs.gate.outputs.signing == 'release'
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          # A throwaway manifest (the tool only signs manifests), signed and checked against the public key.
+          printf 'probe %s\n' "$GITHUB_RUN_ID" > "$RUNNER_TEMP/key-probe.bin"
+          probe="$RUNNER_TEMP/key-probe.json"
+          update/target/release/matrix-release manifest --platform macos --version 0.0.0 --build 0 --url https://invalid.example/probe \
+            --file "$RUNNER_TEMP/key-probe.bin" --out "$probe" > /dev/null
+          update/target/release/matrix-release sign --key-env UPDATE_SIGNING_KEY "$probe"
+          if ! update/target/release/matrix-release verify --public-key "$SIGNING_PUB" "$probe"; then
+            echo "::error::UPDATE_SIGNING_KEY does not belong to $SIGNING_PUB"
+            exit 1
+          fi
+          echo "UPDATE_SIGNING_KEY matches $SIGNING_PUB"
+
+  macos:
+    name: macOS (build, sign, notarise)
+    needs: [gate, preflight]
+    # Runner label: change it in one place with the repository variable MACOS_RUNNER.
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-26' }}
+    environment: ${{ needs.gate.outputs.environment }}
+    env:
+      MATRIX_VERSION: ${{ needs.gate.outputs.version }}
+      MATRIX_BUILD: ${{ needs.gate.outputs.build }}
+      MATRIX_SIGNING: ${{ needs.gate.outputs.signing }}
+      MATRIX_RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      NOTARY: ${{ needs.preflight.outputs.notary }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        env:
+          XCODE_APP: ${{ vars.MACOS_XCODE }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$XCODE_APP" ]]; then sudo xcode-select -s "$XCODE_APP"; fi
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Import Developer ID certificate into a temporary keychain
+        if: needs.gate.outputs.signing == 'release'
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/matrix-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$keychain_password"
+          p12="$RUNNER_TEMP/matrix-signing.p12"
+          ( umask 077; printf '%s' "$MACOS_CERTIFICATE_P12" | tr -d '[:space:]' | base64 --decode > "$p12" )
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -f pkcs12 \
+            -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          # Put it first in the user search list, keeping the existing ones.
+          searchlist=("$keychain")
+          while IFS= read -r k; do
+            k="${k#"${k%%[![:space:]]*}"}"; k="${k#\"}"; k="${k%\"}"
+            [[ -n "$k" ]] && searchlist+=("$k")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${searchlist[@]}"
+          identities="$(security find-identity -v -p codesigning "$keychain" \
+            | sed -n 's/^.*"\(Developer ID Application: .*\)"$/\1/p' | sort -u)"
+          count="$(printf '%s' "$identities" | grep -c . || true)"
+          if [[ "$count" != 1 ]]; then
+            echo "::error::MACOS_CERTIFICATE_P12 must contain exactly one Developer ID Application identity with its key; found $count"
+            exit 1
+          fi
+          echo "signing identity: $identities"
+          echo "SIGN_IDENTITY=$identities" >> "$GITHUB_ENV"
+
+      - name: Write the App Store Connect API key
+        if: needs.gate.outputs.signing == 'release' && needs.preflight.outputs.notary == 'api'
+        env:
+          APPSTORE_CONNECT_API_KEY_P8: ${{ secrets.APPSTORE_CONNECT_API_KEY_P8 }}
+          APPSTORE_CONNECT_KEY_ID: ${{ secrets.APPSTORE_CONNECT_KEY_ID }}
+        run: |
+          set -euo pipefail
+          p8="$RUNNER_TEMP/AuthKey_${APPSTORE_CONNECT_KEY_ID}.p8"
+          ( umask 077; printf '%s' "$APPSTORE_CONNECT_API_KEY_P8" | tr -d '[:space:]' | base64 --decode > "$p8" )
+          echo "APPSTORE_CONNECT_API_KEY_PATH=$p8" >> "$GITHUB_ENV"
+
+      - name: Build, sign, notarise, staple (scripts/release-macos)
+        env:
+          # Only the notarisation set preflight chose reaches the script; the other is empty.
+          APPSTORE_CONNECT_KEY_ID: ${{ needs.preflight.outputs.notary == 'api' && secrets.APPSTORE_CONNECT_KEY_ID || '' }}
+          APPSTORE_CONNECT_ISSUER_ID: ${{ needs.preflight.outputs.notary == 'api' && secrets.APPSTORE_CONNECT_ISSUER_ID || '' }}
+          APPLE_ID: ${{ needs.preflight.outputs.notary == 'appleid' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ needs.preflight.outputs.notary == 'appleid' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ needs.preflight.outputs.notary == 'appleid' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          set -euo pipefail
+          # Leave empty variables unset rather than empty.
+          for v in APPSTORE_CONNECT_API_KEY_PATH APPSTORE_CONNECT_KEY_ID APPSTORE_CONNECT_ISSUER_ID APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID SIGN_IDENTITY; do
+            [[ -n "${!v:-}" ]] || unset "$v"
+          done
+          scripts/release-macos
+          for f in "dist/release/Matrix-$MATRIX_VERSION-macos.dmg" "dist/release/Matrix-$MATRIX_VERSION-macos.zip"; do
+            [[ -s "$f" ]] || { echo "::error::scripts/release-macos did not produce $f"; exit 1; }
+          done
+          ls -l dist/release
+
+      - name: Remove the temporary keychain and key files
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/matrix-signing.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain" || true; fi
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/matrix-signing.p12"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ needs.gate.outputs.signing }}
+          path: |
+            dist/release/Matrix-${{ needs.gate.outputs.version }}-macos.dmg
+            dist/release/Matrix-${{ needs.gate.outputs.version }}-macos.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows (build, sign, MSI)
+    needs: [gate, preflight]
+    runs-on: windows-latest
+    environment: ${{ needs.gate.outputs.environment }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      MATRIX_VERSION: ${{ needs.gate.outputs.version }}
+      MATRIX_BUILD: ${{ needs.gate.outputs.build }}
+      MATRIX_SIGNING: ${{ needs.gate.outputs.signing }}
+      MATRIX_RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      WIX_VERSION: '5.0.2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Update settings compiled into the updater
+        run: |
+          # The embedded key: release builds trust update-release.pub, development builds update-dev.pub.
+          $pub = if ($env:MATRIX_SIGNING -eq 'release') { 'release/keys/update-release.pub' } else { 'release/keys/update-dev.pub' }
+          if (-not (Test-Path $pub)) { throw "$pub is missing; a $($env:MATRIX_SIGNING) build cannot be made without it" }
+          $key = (Get-Content -Raw $pub).Trim()
+          if (-not $key -or $key -match '\s') { throw "$pub must hold one line of base64" }
+          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MATRIX_UPDATE_PUBLIC_KEY=$key"
+          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MATRIX_UPDATE_KEY_KIND=$($env:MATRIX_SIGNING)"
+          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MATRIX_UPDATE_FEED_URL=https://github.com/$($env:MATRIX_RELEASES_REPO)/releases/latest/download/update-windows-x64.json"
+          Write-Host "update key: $($env:MATRIX_SIGNING) ($pub)"
+
+      - name: Build the daemon and the updater
+        run: |
+          cargo --version
+          cargo build --release --locked --manifest-path daemon/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'daemon build failed' }
+          cargo build --release --locked --manifest-path update/Cargo.toml --bin matrix-updater
+          if ($LASTEXITCODE -ne 0) { throw 'updater build failed' }
+
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'wix install failed' }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:USERPROFILE '.dotnet\tools')
+
+      # The signing secrets are only in the two signing steps; staging, WiX and the final checks
+      # run without them.
+      - name: Stage the executables
+        run: ./release/windows/build.ps1 -Phase stage -Mode $env:MATRIX_SIGNING -Version $env:MATRIX_VERSION
+
+      - name: Sign the executables
+        env:
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $files = @(Get-ChildItem dist/windows-stage/bin/*.exe | ForEach-Object FullName)
+          ./release/windows/sign.ps1 -Mode $env:MATRIX_SIGNING -Files $files -DevCertificatePfx dist/windows-stage/dev-signing.pfx
+
+      - name: Build the MSI
+        run: ./release/windows/build.ps1 -Phase package -Mode $env:MATRIX_SIGNING -Version $env:MATRIX_VERSION
+
+      - name: Sign the MSI
+        env:
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: ./release/windows/sign.ps1 -Mode $env:MATRIX_SIGNING -Files "dist/windows-stage/Matrix-$($env:MATRIX_VERSION)-windows-x64.msi" -DevCertificatePfx dist/windows-stage/dev-signing.pfx
+
+      - name: Verify signatures and finish
+        run: ./release/windows/build.ps1 -Phase finish -Mode $env:MATRIX_SIGNING -Version $env:MATRIX_VERSION
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ needs.gate.outputs.signing }}
+          path: |
+            dist/release/Matrix-${{ needs.gate.outputs.version }}-windows-x64.msi
+            dist/release/Matrix-${{ needs.gate.outputs.version }}-windows-x64.msi.sha384
+          if-no-files-found: error
+
+  manifests:
+    name: update manifests
+    needs: [gate, preflight, macos, windows]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.gate.outputs.environment }}
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      BUILD: ${{ needs.gate.outputs.build }}
+      SIGNING: ${{ needs.gate.outputs.signing }}
+      PUBLISH: ${{ needs.gate.outputs.publish }}
+      ROLLOUT: ${{ needs.gate.outputs.rollout }}
+      RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-${{ needs.gate.outputs.signing }}'
+          merge-multiple: true
+          path: dist/release
+
+      - name: Build matrix-release
+        run: |
+          cargo build --release --locked --manifest-path update/Cargo.toml --bin matrix-release
+          mkdir -p bin && cp update/target/release/matrix-release bin/
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch the manifests of the currently latest release
+        if: needs.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p previous
+          code="$(curl -sS -o previous/latest.json -w '%{http_code}' -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$RELEASES_REPO/releases/latest" || true)"
+          if [[ "$code" == 404 ]]; then
+            echo "no published release in $RELEASES_REPO: this is the first release, no 'previous'"
+            : > previous/tag   # empty tag = first release; publish checks this is still so
+            exit 0
+          fi
+          [[ "$code" == 200 ]] || { echo "::error::cannot read the latest release of $RELEASES_REPO (HTTP $code)"; exit 1; }
+          tag="$(jq -r .tag_name previous/latest.json)"
+          printf '%s' "$tag" > previous/tag
+          # A published release must have both manifests; a missing one means a damaged feed, not a first release.
+          for p in macos windows-x64; do
+            for f in "update-$p.json" "update-$p.json.sig"; do
+              curl -fsSL -o "previous/$f" "https://github.com/$RELEASES_REPO/releases/download/$tag/$f" \
+                || { echo "::error::$tag in $RELEASES_REPO has no $f; the feed is damaged, repair it (rollout.yml recovers interrupted swaps) before releasing"; exit 1; }
+            done
+            matrix-release verify --public-key "$FEED_PUB" "previous/update-$p.json" \
+              || { echo "::error::the current $p manifest on $tag does not verify with $FEED_PUB; refusing to carry it forward"; exit 1; }
+            echo "previous $p ($tag): $(jq -c '{version: .release.version, rollout: .release.rollout, revoked}' "previous/update-$p.json")"
+          done
+
+      - name: Generate, sign and verify the manifests
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          if [[ "$SIGNING" == release ]]; then
+            sign=(--key-env UPDATE_SIGNING_KEY); pub="$root/$SIGNING_PUB"
+          else
+            sign=(--key-file "$root/release/keys/update-dev.key"); pub="$root/release/keys/update-dev.pub"
+            unset UPDATE_SIGNING_KEY
+          fi
+          download="https://github.com/$RELEASES_REPO/releases/download/v$VERSION"
+          notes="https://github.com/$RELEASES_REPO/releases/tag/v$VERSION"
+          cd dist/release
+
+          make_manifest() {  # platform artefact minimum-system
+            local platform="$1" artefact="$2" minimum="$3" previous=()
+            [[ -s "$artefact" ]] || { echo "::error::missing artefact $artefact"; exit 1; }
+            if [[ -f "$root/previous/update-$platform.json" ]]; then
+              previous=(--previous-from "$root/previous/update-$platform.json")
+            fi
+            matrix-release manifest --platform "$platform" --version "$VERSION" --build "$BUILD" \
+              --url "$download/$artefact" --file "$artefact" --minimum-system "$minimum" \
+              --notes "$notes" --rollout "$ROLLOUT" ${previous[@]+"${previous[@]}"} --out "update-$platform.json"
+            matrix-release sign "${sign[@]}" "update-$platform.json"
+            matrix-release verify --public-key "$pub" "update-$platform.json"
+            echo "update-$platform.json:"; cat "update-$platform.json"; echo
+          }
+          make_manifest macos "Matrix-$VERSION-macos.zip" 26.0
+          make_manifest windows-x64 "Matrix-$VERSION-windows-x64.msi" 10.0.17763
+
+          # Smoke test of the client decision on both manifests (manual check, so rollout is ignored).
+          matrix-release decide --public-key "$pub" --manifest update-macos.json --platform macos \
+            --installed 0.0.0 --install-id 00112233445566778899aabbccddeeff --manual --system 26.0
+          matrix-release decide --public-key "$pub" --manifest update-windows-x64.json --platform windows-x64 \
+            --installed 0.0.0 --install-id 00112233445566778899aabbccddeeff --manual --system 10.0.26100
+
+          # SHA384SUMS covers the installers only: the manifests are signed on their own and are
+          # rewritten by rollout.yml, which would make a checksum of them stale.
+          sha384sum -c "Matrix-$VERSION-windows-x64.msi.sha384"
+          sha384sum "Matrix-$VERSION-macos.dmg" "Matrix-$VERSION-macos.zip" "Matrix-$VERSION-windows-x64.msi" > SHA384SUMS
+          {
+            echo "## Release files ($SIGNING signing)"
+            echo '```'
+            cat SHA384SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # The publish job downloads only "release-files-release": development-signed files
+          # cannot reach it even if every other check were bypassed.
+          name: release-files-${{ needs.gate.outputs.signing }}
+          path: |
+            dist/release/Matrix-${{ needs.gate.outputs.version }}-macos.dmg
+            dist/release/Matrix-${{ needs.gate.outputs.version }}-macos.zip
+            dist/release/Matrix-${{ needs.gate.outputs.version }}-windows-x64.msi
+            dist/release/update-macos.json
+            dist/release/update-macos.json.sig
+            dist/release/update-windows-x64.json
+            dist/release/update-windows-x64.json.sig
+            dist/release/SHA384SUMS
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.gate.outputs.publish == 'true'
+        with:
+          name: previous-feed
+          path: previous/
+          if-no-files-found: error
+          retention-days: 5
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: matrix-release-linux-x64
+          path: bin/matrix-release
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    name: publish to the releases repository
+    needs: [gate, manifests]
+    # Tag pushes only, and only release signing (the gate makes publish=true imply signing=release;
+    # this condition and the artefact name repeat it).
+    if: needs.gate.outputs.publish == 'true' && needs.gate.outputs.signing == 'release' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: release
+    # Shared with rollout.yml: the feed is rewritten by one run at a time.
+    concurrency:
+      group: matrix-releases-feed
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      BUILD: ${{ needs.gate.outputs.build }}
+      RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+      FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files-release
+          path: dist/release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: previous-feed
+          path: previous
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: matrix-release-linux-x64
+          path: bin
+
+      - name: Check the files and that the feed has not changed since the manifests were made
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          chmod +x bin/matrix-release
+          (cd dist/release && sha384sum -c SHA384SUMS)
+          for p in macos windows-x64; do
+            bin/matrix-release verify --public-key "$SIGNING_PUB" "dist/release/update-$p.json"
+          done
+
+          # Under the feed lock: the latest release and its manifests must still be exactly what the
+          # manifests job built on (another release, a rollout or a rollback in between would be undone).
+          recorded="$(cat previous/tag)"
+          latest="$(gh api "repos/$RELEASES_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if [[ "$latest" != "$recorded" ]]; then
+            echo "::error::the latest release in $RELEASES_REPO is now '${latest:-none}', the manifests were built on '${recorded:-none}'; re-run the workflow"
+            exit 1
+          fi
+          if [[ -n "$latest" ]]; then
+            highest="$(printf '%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n 1)"
+            if [[ "${latest#v}" == "$VERSION" || "$highest" != "$VERSION" ]]; then
+              echo "::error::$VERSION is not higher than the latest release $latest"; exit 1
+            fi
+            mkdir -p live
+            for p in macos windows-x64; do
+              for f in "update-$p.json" "update-$p.json.sig"; do
+                gh release download "$latest" --repo "$RELEASES_REPO" --pattern "$f" --dir live --clobber
+                cmp -s "live/$f" "previous/$f" || {
+                  echo "::error::$f on $latest changed since the manifests were made (rollout or rollback in between); re-run the workflow"
+                  exit 1
+                }
+              done
+            done
+          fi
+          echo "feed unchanged since the manifests were made (latest: ${latest:-none})"
+
+      - name: Create a draft release, upload everything, then publish it
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          cd dist/release
+          assets=("Matrix-$VERSION-macos.dmg" "Matrix-$VERSION-macos.zip" "Matrix-$VERSION-windows-x64.msi"
+                  update-macos.json update-macos.json.sig update-windows-x64.json update-windows-x64.json.sig SHA384SUMS)
+
+          # A draft left behind by an earlier failed attempt is replaced; a published one is never touched.
+          state="$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft 2>/dev/null || echo missing)"
+          case "$state" in
+            true)    echo "removing the leftover draft $tag"; gh release delete "$tag" --repo "$RELEASES_REPO" --yes ;;
+            false)   echo "::error::$tag is already published in $RELEASES_REPO"; exit 1 ;;
+            missing) ;;
+          esac
+
+          notes="Matrix $VERSION (build $BUILD).
+
+          - macOS 26 or later: Matrix-$VERSION-macos.dmg (Developer ID signed, notarised). The .zip is the update archive.
+          - Windows x64: Matrix-$VERSION-windows-x64.msi (Authenticode signed).
+          - SHA384SUMS lists the SHA-384 of the installers. update-*.json are the signed update manifests (ML-DSA-87, .sig); they change when the rollout changes."
+          # The draft is invisible to releases/latest, so the feed never points at a half-uploaded release.
+          gh release create "$tag" --repo "$RELEASES_REPO" --draft --title "Matrix $VERSION" --notes "$notes"
+          gh release upload "$tag" --repo "$RELEASES_REPO" "${assets[@]}"
+          expected="$(printf '%s\n' "${assets[@]}" | sort)"
+          actual="$(gh release view "$tag" --repo "$RELEASES_REPO" --json assets --jq '.assets[].name' | sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::draft $tag does not hold exactly the expected assets; left as a draft"
+            diff <(echo "$expected") <(echo "$actual") || true
+            exit 1
+          fi
+          gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest
+
+      - name: Verify the public feed
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          for p in macos windows-x64; do
+            url="https://github.com/$RELEASES_REPO/releases/latest/download/update-$p.json"
+            ok=false
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              rm -rf check && mkdir check
+              if curl -fsSL -o "check/update-$p.json" "$url" && curl -fsSL -o "check/update-$p.json.sig" "$url.sig" \
+                 && cmp -s "check/update-$p.json" "dist/release/update-$p.json" \
+                 && bin/matrix-release verify --public-key "$SIGNING_PUB" "check/update-$p.json"; then
+                ok=true; break
+              fi
+              echo "attempt $attempt: feed for $p not serving $tag yet"; sleep 15
+            done
+            $ok || { echo "::error::$url does not serve the new, valid $p manifest"; exit 1; }
+            echo "$url: serves $tag and verifies"
+          done
+          echo "Published [$tag](https://github.com/$RELEASES_REPO/releases/tag/$tag); feed verified." >> "$GITHUB_STEP_SUMMARY"
