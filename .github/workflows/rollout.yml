@@ -1,12 +1,11 @@
 # Staged rollout, halt and rollback for the published update feed. See docs/release.md.
 #
-# Rewrites the update manifests attached to the latest release in the releases repository:
+# Rewrites the update manifests attached to the latest release of this repository:
 #   set-percent  release.rollout := percent (new sequence)
 #   halt         release.rollout := 0 (nobody is offered the release; manual checks still are)
 #   rollback     release := previous, previous := null, revoked += the bad version, rollout 100
-# then re-signs with UPDATE_SIGNING_KEY, verifies, and pushes a branch rollout/<label>-<timestamp>
-# to the releases repository with its write deploy key. rollout-release.yml there verifies the
-# manifests and replaces the assets with that repository's own GITHUB_TOKEN. No API token here.
+# then re-signs with UPDATE_SIGNING_KEY, verifies, replaces the assets with the workflow's own
+# GITHUB_TOKEN (gh release upload --clobber), downloads them again and compares.
 #
 # The `release` environment admits v* tags only, so dispatch this on a release tag, normally the
 # latest one:   gh workflow run rollout.yml --ref vX.Y.Z -f action=... (docs/release.md)
@@ -35,7 +34,7 @@ on:
 permissions:
   contents: read
 
-# Same group as release.yml's publish job: one run at a time hands something to the releases repository. (GitHub keeps at most
+# Same group as release.yml's publish job: one writer of the feed at a time. (GitHub keeps at most
 # one run waiting per group; a newer waiting run replaces an older waiting one.)
 concurrency:
   group: matrix-releases-feed
@@ -75,11 +74,15 @@ jobs:
     needs: gate
     runs-on: ubuntu-latest
     environment: release
+    # Replaces release assets in this repository with the workflow's own token.
+    permissions:
+      contents: write
     env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
       ACTION: ${{ inputs.action }}
       PERCENT: ${{ inputs.percent }}
       PLATFORM: ${{ inputs.platform }}
-      RELEASES_REPO: ${{ vars.RELEASES_REPO || 'lab255/matrix-releases' }}
       # SIGNING_PUB verifies what this run signs; FEED_PUB verifies what is live now. They differ only
       # during an update key rotation (docs/release.md).
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
@@ -92,11 +95,10 @@ jobs:
       - name: Check inputs, keys and secrets
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          RELEASES_DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
         run: |
           set -euo pipefail
           problems=()
-          for name in UPDATE_SIGNING_KEY RELEASES_DEPLOY_KEY; do
+          for name in UPDATE_SIGNING_KEY; do
             [[ -n "${!name:-}" ]] || problems+=("secret $name is empty or missing (environment 'release')")
           done
           keyhash() { tr -d '[:space:]' < "$1" | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1; }
@@ -139,12 +141,8 @@ jobs:
         id: latest
         run: |
           set -euo pipefail
-          # The public "latest" address redirects to .../releases/tag/<tag>. No API, no token.
-          where="$(curl -fsS -o /dev/null -w '%{redirect_url}' "https://github.com/$RELEASES_REPO/releases/latest")"
-          case "$where" in
-            "https://github.com/$RELEASES_REPO/releases/tag/"*) tag="${where##*/releases/tag/}" ;;
-            *) echo "::error::$RELEASES_REPO has no published release to change (releases/latest redirects to '${where:-nothing}')"; exit 1 ;;
-          esac
+          tag="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)" \
+            || { echo "::error::there is no published release to change"; exit 1; }
           echo "latest release: $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
@@ -157,11 +155,11 @@ jobs:
           rm -rf current && mkdir -p current
           for p in "${platforms[@]}"; do
             for f in "update-$p.json" "update-$p.json.sig"; do
-              curl -fsSL -o "current/$f" "https://github.com/$RELEASES_REPO/releases/download/$TAG/$f" \
-                || { echo "::error::$TAG in $RELEASES_REPO has no $f. If a rollout-release run there failed half way, re-run it (its rollout/* branch is still there); it uploads both files again"; exit 1; }
+              gh release download "$TAG" --repo "$REPO" --pattern "$f" --dir current \
+                || { echo "::error::$TAG has no $f. If an earlier rollout run stopped while replacing the files, finish it by hand first (docs/release.md, 'Staged rollout')"; exit 1; }
             done
             matrix-release verify --public-key "$FEED_PUB" "current/update-$p.json" \
-              || { echo "::error::current $p manifest on $TAG does not verify with $FEED_PUB. If a rollout-release run in $RELEASES_REPO failed half way, re-run it there"; exit 1; }
+              || { echo "::error::current $p manifest on $TAG does not verify with $FEED_PUB. If an earlier rollout run stopped while replacing the files, finish it by hand first (docs/release.md, 'Staged rollout')"; exit 1; }
           done
 
       - name: Rewrite, re-sign and verify
@@ -193,65 +191,65 @@ jobs:
             echo "| $p | $before | $after |" >> "$GITHUB_STEP_SUMMARY"
           done
 
-      # The only cross-repository credential: a write deploy key of the releases repository.
-      # A push made with a deploy key starts workflows there (a GITHUB_TOKEN push would not).
-      - name: Check out the releases repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Kept so that an interrupted replacement can be finished by hand (docs/release.md): the files
+      # are already signed, so uploading them needs no secret.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          repository: ${{ vars.RELEASES_REPO || 'lab255/matrix-releases' }}
-          ssh-key: ${{ secrets.RELEASES_DEPLOY_KEY }}
-          path: releases-repo
-          fetch-depth: 1
+          name: rollout-next
+          path: next/
+          if-no-files-found: error
+          retention-days: 30
 
-      # Contract with rollout-release.yml in the releases repository (it runs on a push of
-      # rollout/*, checks that `tag` is the latest release, verifies the manifests, replaces the
-      # assets and deletes the branch):
-      #   tag                                  the release whose manifests are replaced
-      #   feed/update-<platform>.json{,.sig}   the new manifests (only the selected feeds)
-      #   tools/matrix-release                 linux x64 verifier
-      #   keys/update-release.pub              the key the manifests were signed for
-      # The branch starts from the default branch so that it carries the receiving workflow file.
-      - name: Push the rollout branch
-        working-directory: releases-repo
+      # GitHub replaces assets one at a time (delete, then upload), and a client fetches a manifest
+      # and its .sig as two requests: during this step a client can see a missing file or a
+      # mismatched pair. It fails verification and tries again at its next check.
+      - name: Replace the manifests on the latest release
         env:
           TAG: ${{ steps.latest.outputs.tag }}
         run: |
           set -euo pipefail
-          case "$ACTION" in set-percent) label="$PERCENT" ;; halt) label=0 ;; rollback) label=rollback ;; esac
-          branch="rollout/$label-$(date -u +%Y%m%dT%H%M%SZ)"
-          test -f .github/workflows/rollout-release.yml \
-            || { echo "::error::$RELEASES_REPO has no .github/workflows/rollout-release.yml on its default branch; nothing would apply the pushed branch"; exit 1; }
-          git checkout -q -b "$branch"
-          for d in tag feed tools keys; do
-            [[ ! -e "$d" ]] || { echo "::error::$RELEASES_REPO already has '$d' on its default branch"; exit 1; }
+          # Still the latest release: a release published since this run started must not be overwritten.
+          now="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)"
+          [[ "$now" == "$TAG" ]] || { echo "::error::the latest release changed from $TAG to $now during this run; start again"; exit 1; }
+          cd next
+          for f in update-*.json; do
+            done=false
+            for attempt in 1 2 3 4 5; do
+              if gh release upload "$TAG" --repo "$REPO" "$f" "$f.sig" --clobber; then done=true; break; fi
+              echo "attempt $attempt: replacing $f failed"; sleep 10
+            done
+            $done || { echo "::error::could not replace $f and $f.sig on $TAG; the feed for it may be broken. Finish by hand: gh run download $GITHUB_RUN_ID -n rollout-next -D next && gh release upload $TAG next/$f next/$f.sig --clobber"; exit 1; }
+            echo "replaced $f and $f.sig"
           done
-          mkdir feed tools keys
-          printf '%s\n' "$TAG" > tag
-          cp ../next/update-*.json ../next/update-*.json.sig feed/
-          install -m 755 "$(command -v matrix-release)" tools/matrix-release
-          cp "../$SIGNING_PUB" keys/update-release.pub
-          git add -A tag feed tools keys
-          git -c user.name='matrix-release[bot]' -c user.email='matrix-release[bot]@users.noreply.github.com' \
-            commit -q -m "$ACTION on $TAG ($PLATFORM)" -m "Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
-          git push origin "HEAD:refs/heads/$branch"
-          echo "pushed $branch to $RELEASES_REPO; its rollout-release.yml takes over: https://github.com/$RELEASES_REPO/actions"
 
-      - name: Verify the public feed
+      - name: Download again and compare
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
         run: |
           set -euo pipefail
           for f in next/update-*.json; do
             name="$(basename "$f")"
-            url="https://github.com/$RELEASES_REPO/releases/latest/download/$name"
             ok=false
-            for attempt in $(seq 1 40); do
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
               rm -rf check && mkdir check
-              if curl -fsSL -o "check/$name" "$url" && curl -fsSL -o "check/$name.sig" "$url.sig" \
-                 && cmp -s "check/$name" "$f" \
+              if gh release download "$TAG" --repo "$REPO" --pattern "$name" --pattern "$name.sig" --dir check \
+                 && cmp -s "check/$name" "$f" && cmp -s "check/$name.sig" "$f.sig" \
                  && matrix-release verify --public-key "$SIGNING_PUB" "check/$name"; then
                 ok=true; break
               fi
-              echo "attempt $attempt: $url not serving the new manifest yet"; sleep 15
+              echo "attempt $attempt: $TAG does not serve the new $name yet"; sleep 15
             done
-            $ok || { echo "::error::$url does not serve the new, valid manifest after 10 minutes; see the rollout-release run at https://github.com/$RELEASES_REPO/actions (a failed run leaves its rollout/* branch in place; re-run it there)"; exit 1; }
-            echo "$url: new manifest served and verified"
+            $ok || { echo "::error::$TAG does not serve the new, valid $name"; exit 1; }
+            echo "$name on $TAG: replaced and verified"
+          done
+
+          # What installed apps do: fetch the feed address built into them, with no credentials.
+          base="$(tr -d '[:space:]' < release/update-feed-base)"
+          for f in next/update-*.json; do
+            name="$(basename "$f")"
+            if curl -fsSL --max-time 30 -o "check/anon-$name" "$base/$name" && cmp -s "check/anon-$name" "$f"; then
+              echo "$base/$name: readable without credentials and current"
+            else
+              echo "::warning::$base/$name is not readable without credentials (or not current yet). Installed apps only see this change once the feed is public: see docs/release.md, 'Where the feed is'."
+            fi
           done
