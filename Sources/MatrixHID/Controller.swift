@@ -6,6 +6,13 @@ public protocol HIDLink: AnyObject {
     func write(_ data: Data)
     /// Bytes received from the device. Set by the controller; may be called from any thread.
     var onBytes: ((Data) -> Void)? { get set }
+    /// How often the controller sends a heartbeat (seconds). A real bridge needs them often: its
+    /// firmware lets go of every key when they stop. A link with no watchdog of its own can ask for fewer.
+    var heartbeatInterval: TimeInterval { get }
+}
+
+extension HIDLink {
+    public var heartbeatInterval: TimeInterval { 0.25 }
 }
 
 /// Turns input events and typing plans into serial frames, respecting the device's report queue.
@@ -49,10 +56,13 @@ public final class HIDController {
         link.onBytes = { [weak self] bytes in queue.async { self?.received(bytes) } }
     }
 
-    public func start(heartbeatInterval: TimeInterval = 0.25) {
+    /// - Parameter heartbeatInterval: nil for what the link asks for (`HIDLink.heartbeatInterval`).
+    public func start(heartbeatInterval: TimeInterval? = nil) {
+        let heartbeatInterval = heartbeatInterval ?? link.heartbeatInterval
         sendNow(.getInfo)
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now(), repeating: heartbeatInterval)
+        // A little leeway lets the system fold these wake-ups in with others.
+        t.schedule(deadline: .now(), repeating: heartbeatInterval, leeway: .milliseconds(Int(heartbeatInterval * 100)))
         t.setEventHandler { [weak self] in self?.beat(timeout: heartbeatInterval * 6) }
         heartbeat = t; t.resume()
     }

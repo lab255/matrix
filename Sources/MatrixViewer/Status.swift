@@ -49,6 +49,7 @@ final class StatusWindow: NSObject {
             if !self.window.isVisible { self.timer?.invalidate(); self.timer = nil; return }
             self.refresh(checkPermissions: self.ticks % 5 == 0)
         }
+        timer?.tolerance = 0.2
     }
 
     // MARK: data

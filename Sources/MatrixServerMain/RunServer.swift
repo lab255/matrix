@@ -79,9 +79,9 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
     // `"recording": { "enabled": true }` says in a configuration file. Off unless asked for.
     if args.contains("--client-recording") { var r = config.recording ?? RecordingConfig(); r.enabled = true; config.recording = r }
     for warning in config.warnings { print("note: \(warning)") }
-    // A "screen" source with device "all" stands for every display connected now.
+    // A "screen" source with device "all" stands for every display connected now, asleep or not.
     if config.targets.contains(where: { $0.sources.contains { $0.kind == "screen" && $0.device == "all" } }) {
-        config = config.expandingScreens(ScreenSource.displays().map { ($0, ScreenSource.displayName($0)) })
+        config = config.expandingScreens(ScreenSource.displaysWakingSleepers().map { ($0, ScreenSource.displayName($0)) })
     }
     if config.webDir == nil {
         // Look for the browser client next to the app bundle or in the working directory.
@@ -169,13 +169,23 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
             }
         }
         printLinks()
-        // For the app's status window: what the server is doing, refreshed every second.
+        // For the app's status window and menu bar icon: what the server is doing, looked at every
+        // second. The file is written only when that changed, and otherwise every few seconds to
+        // show the server is alive (readers take a status older than four seconds as a server that
+        // is down): a disk write every second, all day, is not free.
         let statusURL = stateDir.appendingPathComponent("status.json")
         let statusTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "matrix.status"))
-        statusTimer.schedule(deadline: .now(), repeating: 1)
+        statusTimer.schedule(deadline: .now(), repeating: 1, leeway: .milliseconds(100))
+        var lastStatus: Data?, lastWritten = Date.distantPast
         statusTimer.setEventHandler {
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-            if let data = try? enc.encode(server.status()) { try? PrivateFile.write(data, to: statusURL) }
+            var status = server.status()
+            let now = status.updatedAt
+            status.updatedAt = status.startedAt              // compared without the time it was taken
+            guard let same = try? enc.encode(status) else { return }
+            guard same != lastStatus || now.timeIntervalSince(lastWritten) >= 3 else { return }
+            status.updatedAt = now
+            if let data = try? enc.encode(status), (try? PrivateFile.write(data, to: statusURL)) != nil { lastStatus = same; lastWritten = now }
         }
         statusTimer.resume()
         print("pid \(ProcessInfo.processInfo.processIdentifier); send SIGUSR1 for new pairing links")

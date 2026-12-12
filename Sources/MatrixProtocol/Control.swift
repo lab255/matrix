@@ -62,7 +62,8 @@ public struct TargetInfo: Codable, Equatable, Sendable {
     /// The bridge is wired to the target's power and reset buttons, so `power` will work.
     public var power: Bool
     // The fields below were added later and are optional, so that older peers still decode a target.
-    /// The server knows the target's network address, so `power` with `wake` will work.
+    /// `power` with `wake` will work: the server knows the target's network address, or the target
+    /// is the server's own Mac, whose displays it can wake itself.
     public var wake: Bool?
     /// A power cycle is running on the server: "off" (holding the power button), "wait" or "on"
     /// (pressing it again). Absent when none is.
@@ -77,13 +78,17 @@ public struct TargetInfo: Codable, Equatable, Sendable {
     /// The client being told may only watch this target: taking control, typing, the power
     /// buttons and recording would all be refused. Absent for a client that may control it.
     public var viewOnly: Bool?
+    /// The server has just woken the server Mac's own displays (asked to, or because a viewer
+    /// arrived or the controller used the keyboard or pointer) and is waiting for their picture to
+    /// come back. Absent once it has, or after a few seconds if it does not.
+    public var waking: Bool?
     public init(tid: Int, id: String, name: String, video: VideoInfo?, hid: Bool, hidReady: Bool, controller: String?, layout: String,
                 daemon: Bool = false, audio: Bool = false, power: Bool = false, wake: Bool? = nil, powerStep: String? = nil,
-                displays: [DisplayInfo]? = nil, canRecord: Bool? = nil, recording: Bool? = nil, viewOnly: Bool? = nil) {
+                displays: [DisplayInfo]? = nil, canRecord: Bool? = nil, recording: Bool? = nil, viewOnly: Bool? = nil, waking: Bool? = nil) {
         self.tid = tid; self.id = id; self.name = name; self.video = video; self.hid = hid
         self.hidReady = hidReady; self.controller = controller; self.layout = layout; self.daemon = daemon; self.audio = audio; self.power = power
         self.wake = wake; self.powerStep = powerStep; self.displays = displays; self.canRecord = canRecord; self.recording = recording
-        self.viewOnly = viewOnly
+        self.viewOnly = viewOnly; self.waking = waking
     }
 }
 
@@ -93,9 +98,24 @@ public struct Welcome: Codable, Equatable, Sendable {
     public var clientId: String
     public var tenant: String
     public var targets: [TargetInfo]
-    public init(v: Int = MatrixVersion.proto, server: String, clientId: String, tenant: String, targets: [TargetInfo]) {
-        self.v = v; self.server = server; self.clientId = clientId; self.tenant = tenant; self.targets = targets
+    /// Optional messages this server understands, so that a client sends them only to one that
+    /// does (an older server refuses a message it cannot decode). Absent from older servers.
+    public var features: [String]?
+    public init(v: Int = MatrixVersion.proto, server: String, clientId: String, tenant: String, targets: [TargetInfo], features: [String]? = nil) {
+        self.v = v; self.server = server; self.clientId = clientId; self.tenant = tenant; self.targets = targets; self.features = features
     }
+    public func supports(_ feature: String) -> Bool { features?.contains(feature) == true }
+}
+
+/// Client to server: how many frames a second this client has use for on a target, now. A picture
+/// in a window at the back, or on a Mac saving power, needs fewer than one being worked in; the
+/// server encodes (and where it can, captures) no more often than its viewers want. Nil: as many
+/// as there are. Only sent to servers whose `welcome` lists `ViewRate.feature`.
+public struct ViewRate: Codable, Equatable, Sendable {
+    public static let feature = "view.rate"
+    public var tid: Int
+    public var maxFps: Double?
+    public init(tid: Int, maxFps: Double?) { self.tid = tid; self.maxFps = maxFps }
 }
 
 public struct ErrorInfo: Codable, Equatable, Sendable {
@@ -127,7 +147,8 @@ public struct PowerAction: Codable, Equatable, Sendable {
     public var tid: Int
     /// "press" (a short press of the power button), "hold" (held until the machine cuts power), "reset",
     /// "cycle" (hold, wait, press: off and on again, run by the server), "cancel" (stop a cycle that
-    /// is running) or "wake" (a Wake-on-LAN packet).
+    /// is running) or "wake" (a Wake-on-LAN packet, or for the server's own Mac, its displays woken
+    /// as a person at it would).
     public var action: String
     /// Must be true for "cycle": the person was asked and said yes.
     public var confirm: Bool?
@@ -277,6 +298,7 @@ public enum ControlMessage: Equatable, Sendable {
     case audioUnsubscribe(TargetRef)
     case power(PowerAction)
     case record(RecordRequest)
+    case viewRate(ViewRate)
     // server -> client
     case audio(AudioInfo)
     case audioEnd(TargetRef)
@@ -308,7 +330,7 @@ public enum ControlMessage: Equatable, Sendable {
         case .clipboardSet: return "clipboard.set"
         case .audioSubscribe: return "audio.subscribe"; case .audioUnsubscribe: return "audio.unsubscribe"
         case .audio: return "audio"; case .audioEnd: return "audio.end"
-        case .power: return "power"; case .record: return "record"
+        case .power: return "power"; case .record: return "record"; case .viewRate: return "view.rate"
         case .error: return "error"; case .ping: return "ping"; case .pong: return "pong"
         }
     }
@@ -337,6 +359,7 @@ extension ControlMessage: Codable {
         case .audio(let p): try p.encode(to: encoder)
         case .power(let p): try p.encode(to: encoder)
         case .record(let p): try p.encode(to: encoder)
+        case .viewRate(let p): try p.encode(to: encoder)
         case .controlRequest(let p): try p.encode(to: encoder)
         case .paste(let p): try p.encode(to: encoder)
         case .videoAck(let p): try p.encode(to: encoder)
@@ -385,6 +408,7 @@ extension ControlMessage: Codable {
         case "audio.end": self = .audioEnd(try TargetRef(from: decoder))
         case "power": self = .power(try PowerAction(from: decoder))
         case "record": self = .record(try RecordRequest(from: decoder))
+        case "view.rate": self = .viewRate(try ViewRate(from: decoder))
         case "error": self = .error(try ErrorInfo(from: decoder))
         case "ping": self = .ping(try Ping(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))

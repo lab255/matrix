@@ -322,3 +322,53 @@ func frequency(of samples: [Float]) -> Double {
         #expect(UVCSource.frameDuration(fps: 60, ranges: []) == nil)
     }
 }
+
+@Suite struct ScreenChangeTests {
+    private func rect(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> Any {
+        CGRect(x: x, y: y, width: w, height: h).dictionaryRepresentation
+    }
+
+    @Test func aCompleteFrameWithoutRectanglesCountsAsAllChanged() {
+        #expect(ScreenSource.changedShare(dirtyRects: nil, height: 1080) == 1)
+        #expect(ScreenSource.changedShare(dirtyRects: [], height: 1080) == 1)
+        #expect(ScreenSource.changedShare(dirtyRects: ["nonsense"], height: 1080) == 1)
+    }
+    @Test func aSmallChangeIsOneBandNeverNothing() {
+        // A blinking cursor: a few pixels, but a complete frame always changed something.
+        let share = ScreenSource.changedShare(dirtyRects: [rect(500, 500, 2, 16)], height: 1080)
+        #expect(share > 0)
+        #expect(share <= 2.0 / Double(FrameChangeDetector.bands))
+    }
+    @Test func countsTheBandsTouched() {
+        let all = ScreenSource.changedShare(dirtyRects: [rect(0, 0, 1920, 1080)], height: 1080)
+        #expect(all == 1)
+        let top = ScreenSource.changedShare(dirtyRects: [rect(0, 0, 1920, 540)], height: 1080)
+        #expect(top == 0.5)
+        // Overlapping rectangles are not counted twice.
+        let twice = ScreenSource.changedShare(dirtyRects: [rect(0, 0, 100, 540), rect(50, 0, 100, 540)], height: 1080)
+        #expect(twice == 0.5)
+        // Rectangles reaching outside the picture are clipped to it.
+        #expect(ScreenSource.changedShare(dirtyRects: [rect(0, -50, 10, 5000)], height: 1080) == 1)
+    }
+}
+
+@Suite struct EncoderPacingTests {
+    /// A viewer that asked for fewer frames gets them evenly spread, and still gets a keyframe when one is needed.
+    @Test func aMinimumIntervalDropsFramesInBetween() throws {
+        let enc = try VideoEncoder(config: .init(codec: .hevc, width: 320, height: 180, fps: 60, bitrate: 1_000_000))
+        let lock = NSLock(); var out = [EncodedFrame]()
+        enc.onFrame = { f in lock.lock(); out.append(f); lock.unlock() }
+        enc.minimumInterval = 50_000                           // 20 a second, from a 60 a second source
+        for i in 0..<60 {
+            let pb = try #require(PixelBuffers.make(width: 320, height: 180, format: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange))
+            TestPatternSource.render(pb, frame: i, variants: 6)
+            enc.encode(pb, ptsMicros: 1_000_000 + UInt64(i) * 16_667)
+        }
+        let end = Date().addingTimeInterval(3)
+        while Date() < end { lock.lock(); let n = out.count; lock.unlock(); if n >= 20 { break }; Thread.sleep(forTimeInterval: 0.01) }
+        Thread.sleep(forTimeInterval: 0.2)
+        lock.lock(); let frames = out.sorted { $0.ptsMicros < $1.ptsMicros }; lock.unlock()
+        #expect((19...21).contains(frames.count), "\(frames.count) frames")
+        #expect(zip(frames, frames.dropFirst()).allSatisfy { $1.ptsMicros - $0.ptsMicros >= 45_000 })
+    }
+}

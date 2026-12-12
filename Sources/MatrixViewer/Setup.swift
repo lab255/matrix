@@ -159,6 +159,7 @@ final class SetupWizard: NSObject {
         refresh()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.refresh() }
+        timer?.tolerance = 0.3
     }
 
     @objc func close() {

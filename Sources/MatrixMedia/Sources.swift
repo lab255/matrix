@@ -12,6 +12,21 @@ public protocol FrameSource: AnyObject {
     func stop()
 }
 
+/// A source that can capture fewer frames a second than it was built for, and more again later,
+/// while it runs: capturing what nobody will be shown is the costliest part of a frame never sent.
+public protocol RateAdjustableSource: FrameSource {
+    /// Capture at most `fps` frames a second (never more than `self.fps`). Safe from any thread.
+    func setFrameRate(_ fps: Double)
+}
+
+/// A source that already knows how much of each picture changed, so the server need not compare
+/// every sample of every frame to find out (see `FrameChangeDetector`).
+public protocol ChangeReportingSource: FrameSource {
+    /// As `start`, with the share of the picture that changed since the previous frame: 0 for a
+    /// frame identical to the one before, up to 1. It must never be 0 for a frame that differs.
+    func start(reportingChanges handler: @escaping (CVPixelBuffer, UInt64, Double) -> Void) throws
+}
+
 public enum PixelBuffers {
     public static func make(width: Int, height: Int, format: OSType) -> CVPixelBuffer? {
         var pb: CVPixelBuffer?

@@ -203,6 +203,17 @@ press of the same button is refused: it would let the button go early (the hold 
 to a quarter of a second, say, and the machine left running). Power actions and wakes are written
 to the server's log with the name of the client that asked.
 
+A target that is the server's own Mac (a `"screen"` source) can always be woken, with no
+`wakeMAC`: the server declares user activity to macOS, as a person at the Mac or Apple Remote
+Desktop would, which turns a sleeping display on and ends the screen saver. Input posted by
+software does not do this, and while a display is dark macOS sends no picture of it that could be
+told from a still screen, so the server also wakes the displays by itself when a viewer starts
+watching and when the person in control types or moves the pointer (at most once a second). A
+recording alone never wakes them. After a wake, a display that could not be captured while it
+was dark is tried again within half a second, then at growing intervals, rather than on the
+slower schedule kept for a capture card that has gone away; viewers see "Waking…" until its
+picture moves again.
+
 ### Recording
 
 The server can record what a target shows, as MP4 files of the same encoded video the viewers
@@ -304,7 +315,7 @@ choosing one asks for a code and replaces the old entry.
 
 
 Open Matrix.app. Its window has a sidebar: **Home**, your favourites (each one stays listed
-whether it is open or not), and the other Macs open now.
+whether it is open or not), and the other Macs open now; **Settings** stays at its foot.
 Home lists **Favourites** (starred), **Recent** (every other Mac this one has paired with; they
 connect without a code, and are kept in `~/.matrix/viewer/servers.json`) and **On This Network**
 (Bonjour, `_matrix._tcp`, not paired yet). Star a Mac to make it a favourite, or take the star
@@ -326,7 +337,9 @@ where you are; Home is only brought forward when no Mac is on show.
 Every row on Home can be reached with Tab and pressed with Return or Space. In the sidebar the
 arrow keys only move the selection: Return (or Tab) on an open Mac sends the keyboard into its
 picture, and a favourite that is not open shows a page with a Connect button (Return, or a double
-click on its row, connects).
+click on its row, connects). Tab from the list (from any row but an open Mac's) reaches
+Settings at the foot of the sidebar, which Return or Space opens; VoiceOver reads it as the
+button "Settings".
 
 Several Macs can be open, and controlled, at once. Each one gets a row in the sidebar (its target,
 whether you are in control, and a mark: a green disc in control, an eye viewing, orange arrows
@@ -342,7 +355,7 @@ window and every Mac in it), ⌃⌘S shows or hides the sidebar and ⌘K goes to
 
 In full screen the sidebar hides and tabs for Home and the open Macs take its place, each with its
 Mac's signal bars and a red dot while it is recorded. **Settings**
-(⌘,, saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
+(the button at the foot of the sidebar, or Matrix > Settings…, ⌘,; saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
 bottom, or not at all; whether macOS's own shortcuts go to the target (below); whether a newly opened Mac goes into the main window's sidebar or a window
 of its own; whether the Macs open when Matrix quits are opened again at the next launch
 (`~/.matrix/viewer/open.json`); whether quitting asks first; and where screenshots are saved. ⌘Q stays with the viewer even
@@ -418,7 +431,7 @@ target does not have is not shown for it. From the left:
 | **Speaker** | Sound on or off: crossed out while off | Control > Play Target Audio (⇧⌘A) |
 | **Record** | Start or stop a recording on the server (see Recording), where the server allows this client to | Control > Start Recording (⇧⌘R) |
 | **Camera** | Save Screenshot, Copy Screenshot, Copy Text from Screen | View (⇧⌘S, ⌃⇧⌘S, ⇧⌘T) |
-| **Power** | The power menu (below), where the target has power buttons or Wake-on-LAN and this client may use them | Power |
+| **Power** | The power menu (below), where the target has power buttons or can be woken, and this client may use them | Power |
 | **Full Screen** | Enter or leave full screen. Unlike ⌃⌘F, it works while the target has the keyboard. | View > Enter Full Screen (⌃⌘F) |
 
 View > Customize Toolbar… rearranges it. Apart from ⇧⌘V, these shortcuts are the viewer's only
@@ -438,8 +451,10 @@ work either way.
   (read out by VoiceOver) says when a recording starts or stops, and when the server had to stop
   one (a full disk, say) it says why. With several displays, Record acts on the display on show.
   Record is offered only where the server lets this client record (see Recording).
-- **Power.** Wake, first in the menu and apart from the rest, sends the Wake-on-LAN packet; it
-  harms nothing and does not ask. Press Power Button is a short press: on a target that shows no
+- **Power.** Wake, first in the menu and apart from the rest, sends the Wake-on-LAN packet, or,
+  for the server's own Mac, wakes its displays; it harms nothing and does not ask. Where a
+  target that can be woken shows no signal, the message over the picture has a Wake button too,
+  and while the server wakes it the message reads "Waking…" until the picture is back. Press Power Button is a short press: on a target that shows no
   picture it starts or wakes the machine at once, and on one that shows a picture, where it
   would begin a shutdown, it asks first. Force Off (the button held for six seconds), Reset and
   Power Cycle cut the machine's power, so each always asks, in a sheet where Return does nothing
@@ -467,6 +482,27 @@ work either way.
   the selection is up.
 
 
+### Pictures out of sight
+
+A picture nobody can see is not streamed. When an open Mac is not the one on show in its window,
+or its window is minimised, hidden or wholly covered, or this Mac's screens are asleep, the viewer
+gives up its video stream after three seconds and asks for it again the moment the picture can be
+seen; the last picture stays up meanwhile. The server stops capturing and encoding a display once
+nobody is watching it, so a Mac left open in the background costs neither end anything. Control and
+sound are kept. The browser client does the same for a tab in the background.
+(`--keep-streaming`, and the `--exit-after` test hook, keep every picture running.)
+
+### Fewer frames for a picture only looked at
+
+A picture that is on show but not being worked in (another app or window has the keyboard) is
+asked for at 30 frames a second, and gets every frame again as soon as its window is in front. In
+this Mac's Low Power Mode the viewer asks for 30 in front and 15 behind. The browser client asks
+for 30 while its window does not have focus, and agents (`matrix-mcp`) ask for 15, as they only take
+stills. The server encodes each stream at the most any of its viewers wants (a recording wants
+every frame) and slows capture to match where the source allows it (screen sharing does). In the
+server's own Low Power Mode nobody gets more than 30. Clients only ask servers that offer
+`view.rate` in their welcome, so old servers and new clients work together.
+
 ## Probe
 
 ```
@@ -477,6 +513,48 @@ matrix-probe --link '<pair link>' [--codec hevc422,hevc,h264] [--seconds 5] [--t
 Connects, decodes, and prints frame rate, bitrate and capture-to-decode latency. `--audio` also
 checks the sound, and `--snapshot` saves the picture as it stands about a second in. Latency figures
 are only meaningful when the probe runs on the same machine as the server.
+
+## Agents (MCP)
+
+`matrix-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on standard input
+and output. It lets an AI agent (Claude Code, Claude Desktop, or any MCP client) pair with Matrix
+servers and use the machines behind them as a person at a viewer would: look at the screen, move
+and click the pointer, type and press keys. It is a client like the viewer, so nothing changes on
+the server or the target.
+
+```
+claude mcp add matrix -- /Applications/Matrix.app/Contents/MacOS/matrix-mcp     # or .build/…/matrix-mcp
+matrix-mcp [--state-dir ~/.matrix/agent] [--name "name the servers show"]
+```
+
+**Authentication.** The agent has its own key, kept with the servers it has paired with in
+`~/.matrix/agent` (mode 0700; whoever can read it can drive every machine paired with it). It pairs
+the way a viewer does, once per server, either:
+
+- with a pairing link the person gives it (Status window, or the server's `pair:` line), through
+  `pair_machine` with `link`; or
+- by address (`discover_machines` finds servers on the network): `pair_machine` with `host`, after
+  which the server shows a six-digit code on its screen, which the person reads out to the agent for
+  `submit_pairing_code`. The code exchange also proves the agent reached the right machine.
+
+Servers list the agent among their clients with the kind `agent`, and `--unpair` (or Forget in the
+Status window) takes its access away like any other client's.
+
+**Tools.** `list_machines`, `discover_machines`, `pair_machine`, `submit_pairing_code`, `screenshot`,
+`click`, `move_pointer`, `drag`, `scroll`, `type_text` (typed by the server in the target's keyboard
+layout), `press_keys` (`"ctrl+alt+delete"`, `"cmd+space"`, `"ctrl+a backspace"`), `wake_machine` and
+`release_machine`. Each action takes `screenshot: true` to return the screen once it has settled.
+
+**Coordinates.** Screenshots are sent at the size Claude reads them at without shrinking them (at
+most 1568 pixels on the long edge and 1568 visual tokens: 1920×1080 becomes 1456×819), and x and y
+in the pointer tools are pixels of the latest screenshot of that target and display.
+`resolution: "high"` (2576 pixels, 4784 tokens) suits models that read high-resolution images, and
+`"full"` sends the screen's own size.
+
+**Sharing.** The agent does not take the keyboard and pointer from someone using them unless the
+call says `take_control: true`. It gives them back after two minutes without use, and gives up the
+video stream after twenty seconds without one, so that an agent that is thinking costs the server
+no capture or encoding.
 
 ## HID bridge
 

@@ -8,7 +8,7 @@ import MatrixTransport
 
 /// The server Mac's own display, captured with ScreenCaptureKit. Lets a Mac share its own screen
 /// without a capture card. Needs the Screen Recording permission, which macOS grants per app bundle.
-public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStreamDelegate {
+public final class ScreenSource: NSObject, ChangeReportingSource, RateAdjustableSource, SCStreamOutput, SCStreamDelegate {
     public let width: Int, height: Int, fps: Double
     public let displayID: CGDirectDisplayID
     private let display: SCDisplay
@@ -17,10 +17,13 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "matrix.screen", qos: .userInteractive)
     // Guarded by `queue`.
-    private var handler: ((CVPixelBuffer, UInt64) -> Void)?
+    private var handler: ((CVPixelBuffer, UInt64, Double) -> Void)?
     private var last: CVPixelBuffer?
     private var lastAt: UInt64 = 0
     private var repeater: DispatchSourceTimer?
+    /// The capture's configuration as last applied, and the rate it was last asked for. Guarded by `queue`.
+    private var configuration: SCStreamConfiguration?
+    private var running: SCStream?
 
     /// Displays macOS currently has active, main display first.
     public static func displays() -> [CGDirectDisplayID] {
@@ -30,6 +33,29 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
         CGGetActiveDisplayList(count, &ids, &count)
         let main = CGMainDisplayID()
         return ids.prefix(Int(count)).sorted { a, b in a == main && b != main }
+    }
+
+    /// How many displays are connected, awake or not. A display that is asleep is online but, on
+    /// many panels, not active, so `displays()` leaves it out.
+    public static func onlineDisplayCount() -> Int {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        return Int(count)
+    }
+
+    /// `displays()`, after waking any that are asleep: a display left out because it was dark when
+    /// the server started would not be offered at all. Waits at most `timeout` seconds for them.
+    public static func displaysWakingSleepers(timeout: TimeInterval = 3) -> [CGDirectDisplayID] {
+        var found = displays()
+        guard found.count < onlineDisplayCount() || found.isEmpty else { return found }
+        DisplayWake.shared.declareUserActivity("Matrix: listing displays to share")
+        let deadline = Date() + timeout
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+            found = displays()
+            if !found.isEmpty && found.count >= onlineDisplayCount() { break }
+        }
+        return found
     }
 
     /// What macOS calls a display ("Built-in Retina Display", "DELL U2723QE"), or "Display n" by its
@@ -103,6 +129,13 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
     }
 
     public func start(_ handler: @escaping (CVPixelBuffer, UInt64) -> Void) throws {
+        try start(reportingChanges: { pb, pts, _ in handler(pb, pts) })
+    }
+
+    /// ScreenCaptureKit only delivers a complete frame when something on the display changed, and
+    /// says which parts did, so nobody has to compare the pictures to find out. The repeats sent
+    /// while the screen is still are known to be unchanged.
+    public func start(reportingChanges handler: @escaping (CVPixelBuffer, UInt64, Double) -> Void) throws {
         let cfg = SCStreamConfiguration()
         cfg.width = width; cfg.height = height
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps.rounded())))
@@ -120,6 +153,7 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
         guard sem.wait(timeout: .now() + 10) == .success else { throw MediaError.source("screen capture did not start") }
         if let failure { queue.sync { self.handler = nil }; throw MediaError.source("cannot capture the screen: \(failure)") }
         stream = s
+        queue.sync { self.configuration = cfg; self.running = s }
         // ScreenCaptureKit sends nothing while the screen is still. The server reads a source that
         // goes quiet as a lost signal, so repeat the last picture a few times a second; unchanged
         // frames are recognised and cost nothing on the wire.
@@ -128,12 +162,25 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
         t.setEventHandler { [weak self] in
             guard let self, let pb = self.last, let h = self.handler else { return }
             let now = hostMicros()
-            if now - self.lastAt > 200_000 { self.lastAt = now; h(pb, now) }
+            if now - self.lastAt > 200_000 { self.lastAt = now; h(pb, now, 0) }
         }
         repeater = t; t.resume()
     }
 
+    /// ScreenCaptureKit takes a new frame interval while it runs; frames already queued are unaffected.
+    public func setFrameRate(_ fps: Double) {
+        let rate = max(1, min(fps, self.fps))
+        queue.async { [weak self] in
+            guard let self, let s = self.running, let cfg = self.configuration else { return }
+            let interval = CMTime(value: 1_000, timescale: CMTimeScale(max(1, (rate * 1_000).rounded())))
+            guard cfg.minimumFrameInterval != interval else { return }
+            cfg.minimumFrameInterval = interval
+            s.updateConfiguration(cfg) { _ in }       // a refusal leaves the old rate; the encoder still paces itself
+        }
+    }
+
     public func stop() {
+        queue.sync { running = nil; configuration = nil }
         repeater?.cancel(); repeater = nil
         if let s = stream {
             let sem = DispatchSemaphore(value: 0)
@@ -150,8 +197,26 @@ public final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStream
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let raw = attachments.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw), status != .complete { return }
         let now = hostMicros()
+        let first = last == nil
         last = pb; lastAt = now
-        handler?(pb, now)
+        let info = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
+        handler?(pb, now, first ? 1 : ScreenSource.changedShare(dirtyRects: info?[.dirtyRects] as? [Any], height: CVPixelBufferGetHeight(pb)))
+    }
+
+    /// The share of the picture's horizontal bands (as `FrameChangeDetector` counts them) that the
+    /// dirty rectangles touch, in pixels of the captured picture. A complete frame always changed
+    /// something, so it is never less than one band, even when the rectangles are missing or odd.
+    static func changedShare(dirtyRects: [Any]?, height: Int) -> Double {
+        let bands = FrameChangeDetector.bands
+        let rects = (dirtyRects ?? []).compactMap { ($0 as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } }
+        guard height > 0, !rects.isEmpty else { return 1 }
+        var touched = [Bool](repeating: false, count: bands)
+        for r in rects where !r.isEmpty {
+            let top = max(0, min(bands - 1, Int(r.minY) * bands / height))
+            let bottom = max(top, min(bands - 1, (Int(r.maxY.rounded(.up)) - 1) * bands / height))
+            for b in top...bottom { touched[b] = true }
+        }
+        return max(1, Double(touched.filter { $0 }.count)) / Double(bands)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {

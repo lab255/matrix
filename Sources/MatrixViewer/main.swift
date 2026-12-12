@@ -27,6 +27,11 @@ import MatrixUpdate
 if CommandLine.arguments.contains(UpdateHelper.flag) { UpdateHelper.main(CommandLine.arguments) }
 if CommandLine.arguments.contains("--check-permissions") { checkPermissionsAndExit() }
 if CommandLine.arguments.contains("--serve") {
+    // The server shares this app's bundle and touches AppKit (display names), which checks it in
+    // with LaunchServices. Info.plist's LSUIElement would make it a menu bar app, and then opening
+    // Matrix.app is sent to it (it has no windows: "Matrix is not open anymore") and the viewer's
+    // one-Matrix-per-user check hands over to it and quits. Background-only, it is neither.
+    NSApplication.shared.setActivationPolicy(.prohibited)
     runMatrixServer(arguments: CommandLine.arguments.filter { $0 != "--serve" })
 }
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -553,7 +558,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         if opt("exit-after") == nil { tray.install() }
         if !trayMode { NSApp.setActivationPolicy(.regular) }       // Info.plist starts Matrix without a Dock icon (server, tray)
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.sessions.forEach { $0.tick() }; self?.updateSystemShortcuts() }
+        let tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.sessions.forEach { $0.tick() }; self?.updateSystemShortcuts(); self?.updateVideoVisibility()
+        }
+        tick.tolerance = 0.2                    // lets macOS fold this wake-up in with others
+        // Pictures nobody can see stop streaming (see `VideoPause`): hear at once when that changes.
+        // And how many frames a second a picture is worth follows the keyboard and Low Power Mode.
+        for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+                     NSApplication.didHideNotification, NSApplication.didUnhideNotification,
+                     NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                     NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(updateVideoVisibility), name: name, object: nil)
+        }
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in self?.updateVideoVisibility() }
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.screensAsleep = true; self?.updateVideoVisibility() }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.screensAsleep = false; self?.updateVideoVisibility() }
         // macOS's shortcuts follow the keyboard (the 1 s tick above is only a backstop).
         for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
                      NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, ViewerSettings.changed] {
@@ -773,6 +793,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     /// A window's selection changed (or it became key): the Target menu follows the Mac on show.
+    /// This Mac's screens are asleep: no picture can be seen, whatever the windows say.
+    private var screensAsleep = false
+
+    /// Tell each open Mac whether its picture can be seen (see `VideoPause`), and whether it is
+    /// the one being worked in (see `FrameRatePolicy`).
+    @objc func updateVideoVisibility() {
+        let anything = !screensAsleep && !NSApp.isHidden
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        for s in sessions {
+            let seen = anything && s.workspace?.isOnShow(s) == true
+            s.visibilityChanged(seen)
+            s.frameRateChanged(inFront: seen && NSApp.isActive && s.window?.isKeyWindow == true, lowPower: lowPower)
+        }
+    }
+
     func selectionChanged(_ w: Workspace) {
         if w.window.isKeyWindow || keySession == nil { rebuildTargetMenu() }
     }

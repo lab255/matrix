@@ -1040,3 +1040,69 @@ final class DisplayLink: HIDLink, DisplaySelecting, @unchecked Sendable {
         #expect(await waitUntil { link.selected.last == 1 })
     }
 }
+
+@Suite(.serialized) struct ViewRateTests {
+    @Test func theRateIsTheMostAnyViewerWantsWithinTheSourceAndTheCap() {
+        #expect(ViewRates.rate(source: 60, wishes: [], cap: nil) == 60)
+        #expect(ViewRates.rate(source: 60, wishes: [30, 15], cap: nil) == 30)
+        #expect(ViewRates.rate(source: 60, wishes: [30, 120], cap: nil) == 60)
+        #expect(ViewRates.rate(source: 60, wishes: [60], cap: ViewRates.lowPower) == 30)
+        #expect(ViewRates.rate(source: 60, wishes: [1], cap: nil) == ViewRates.lowest)
+        #expect(ViewRates.rate(source: 2, wishes: [1], cap: nil) == 2)
+    }
+
+    func framesIn(_ seen: Seen, seconds: Double) async throws -> Int {
+        let before = seen.frames.count
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+        return seen.frames.count - before
+    }
+
+    @Test func aViewerThatAsksForFewerFramesGetsFewer() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let (c, seen) = h.client("v", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        #expect(seen.first(welcome)?.supports(ViewRate.feature) == true)
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seen.frames.count >= 10 })
+        c.send(.viewRate(ViewRate(tid: 1, maxFps: 10)))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let slow = try await framesIn(seen, seconds: 1)
+        #expect((6...14).contains(slow), "\(slow) frames a second at 10")
+        c.send(.viewRate(ViewRate(tid: 1, maxFps: nil)))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let full = try await framesIn(seen, seconds: 1)
+        #expect(full >= 40, "\(full) frames a second at full rate")
+        c.close()
+    }
+
+    @Test func theViewerWhoWantsMostSetsTheRateOfASharedStream() async throws {
+        let h = try Harness(); defer { h.tearDown() }
+        let (a, seenA) = h.client("a", token: h.server.createPairingToken())
+        let (b, seenB) = h.client("b", token: h.server.createPairingToken())
+        #expect(await waitUntil { seenA.first(welcome) != nil && seenB.first(welcome) != nil })
+        a.send(.viewRate(ViewRate(tid: 1, maxFps: 10)))
+        a.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        b.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seenA.frames.count >= 5 && seenB.frames.count >= 5 })
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let shared = try await framesIn(seenA, seconds: 1)
+        #expect(shared >= 40, "\(shared): b wants every frame, and a shares its stream")
+        b.close()
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let alone = try await framesIn(seenA, seconds: 1)
+        #expect(alone <= 14, "\(alone): only a is left, and it wants 10")
+        a.close()
+    }
+
+    @Test func lowPowerModeCapsEveryViewer() async throws {
+        let h = try Harness(prepare: { $0.lowPowerMode = { true } }); defer { h.tearDown() }
+        let (c, seen) = h.client("v", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.hevc])))
+        #expect(await waitUntil { seen.frames.count >= 5 })
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let n = try await framesIn(seen, seconds: 1)
+        #expect((20...36).contains(n), "\(n) frames a second in Low Power Mode")
+        c.close()
+    }
+}

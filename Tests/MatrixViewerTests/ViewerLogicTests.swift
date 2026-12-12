@@ -414,3 +414,80 @@ import CoreGraphics
         #expect(!HUDPlacement.yields(to: .zero, frame: .zero))                                    // not laid out yet
     }
 }
+
+@Suite struct WakeStatusTests {
+    @Test func wakingIsShownOnlyWhileThereIsNoPicture() {
+        // A viewer arriving wakes the server Mac every time; over a working picture nothing is said.
+        #expect(WakeStatus.state(waking: true, showingPicture: true, canWake: true, noSignal: false) == .none)
+        #expect(WakeStatus.state(waking: true, showingPicture: false, canWake: true, noSignal: false) == .waking)
+        #expect(WakeStatus.state(waking: true, showingPicture: false, canWake: false, noSignal: true) == .waking)
+    }
+
+    @Test func noSignalOffersAWakeOnlyToThoseWhoMayAsk() {
+        #expect(WakeStatus.state(waking: false, showingPicture: false, canWake: true, noSignal: true) == .asleepOrOff)
+        #expect(WakeStatus.state(waking: false, showingPicture: false, canWake: false, noSignal: true) == .none)
+        // Still waiting for the first frame of a picture that is there: not a reason to wake.
+        #expect(WakeStatus.state(waking: false, showingPicture: false, canWake: true, noSignal: false) == .none)
+    }
+
+    @Test func wording() {
+        #expect(WakeStatus.wakingText("Studio") == "Waking Studio…")
+        #expect(WakeStatus.sent("Studio").text == "Wake sent to Studio")
+        #expect(!WakeStatus.sent("Studio").detail.contains("Wake-on-LAN"))
+    }
+}
+
+@Suite struct VideoPauseTests {
+    private let t0 = Date(timeIntervalSinceReferenceDate: 1000)
+
+    @Test func aVisiblePictureIsNeverPaused() {
+        var p = VideoPause()
+        for s in 0..<10 { #expect(p.update(visible: true, now: t0 + Double(s)) == nil) }
+        #expect(!p.paused)
+    }
+    @Test func pausesOnlyAfterStayingOutOfSight() {
+        var p = VideoPause()
+        #expect(p.update(visible: false, now: t0) == nil)
+        #expect(p.update(visible: false, now: t0 + VideoPause.delay - 0.1) == nil)
+        #expect(p.update(visible: false, now: t0 + VideoPause.delay) == .pause)
+        #expect(p.paused)
+        #expect(p.update(visible: false, now: t0 + 60) == nil)            // said once
+    }
+    @Test func aGlanceAwayDoesNotPause() {
+        var p = VideoPause()
+        _ = p.update(visible: false, now: t0)
+        #expect(p.update(visible: true, now: t0 + 1) == nil)
+        // The clock starts again from the next time it goes out of sight.
+        #expect(p.update(visible: false, now: t0 + 2) == nil)
+        #expect(p.update(visible: false, now: t0 + 2 + VideoPause.delay - 0.5) == nil)
+        #expect(p.update(visible: false, now: t0 + 2 + VideoPause.delay) == .pause)
+    }
+    @Test func resumesAtOnceWhenSeenAgain() {
+        var p = VideoPause()
+        _ = p.update(visible: false, now: t0)
+        _ = p.update(visible: false, now: t0 + 5)
+        #expect(p.update(visible: true, now: t0 + 5.01) == .resume)
+        #expect(!p.paused)
+        #expect(p.update(visible: true, now: t0 + 6) == nil)
+    }
+    @Test func aNewSubscriptionIsRunning() {
+        var p = VideoPause()
+        _ = p.update(visible: false, now: t0)
+        _ = p.update(visible: false, now: t0 + 5)
+        p.reset()
+        #expect(!p.paused)
+        #expect(p.update(visible: true, now: t0 + 6) == nil)               // nothing to resume
+        #expect(p.update(visible: false, now: t0 + 7) == nil)              // and the wait starts afresh
+    }
+}
+
+@Suite struct FrameRatePolicyTests {
+    @Test func thePictureBeingWorkedInGetsEveryFrame() {
+        #expect(FrameRatePolicy.wanted(inFront: true, lowPower: false) == nil)
+    }
+    @Test func fewerWhenOnlyLookedAtOrSavingPower() {
+        #expect(FrameRatePolicy.wanted(inFront: false, lowPower: false) == 30)
+        #expect(FrameRatePolicy.wanted(inFront: true, lowPower: true) == 30)
+        #expect(FrameRatePolicy.wanted(inFront: false, lowPower: true) == 15)
+    }
+}

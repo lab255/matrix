@@ -84,6 +84,8 @@ final class DisplayRuntime {
     let work: DispatchQueue
     /// A rebuild of the video source is in progress on the worker queue.
     var restarting = false
+    /// The rate the source was last asked to capture at (`RateAdjustableSource`); 0 for its own.
+    var captureRate = 0.0
     var lastStartError: String?
     /// Set for as long as this display is to be recorded, whether or not there is a picture to record just now.
     var recorder: StreamRecorder?
@@ -97,6 +99,13 @@ final class DisplayRuntime {
     var sourceWaiters = [(FrameSource?) -> Void]()
     /// Attempts to build the source that failed, in a row, and when the next may be made.
     var buildFailures = 0, nextBuildAt: UInt64 = 0
+    /// Rebuilds made since the display was last woken (see `MatrixServer.wakeDisplays`): the first
+    /// few come quickly, as a display that has just been switched on takes a moment to be listed.
+    var wakeRetries = 0
+    /// Source-thread state, guarded by `encodersLock`: when the source last delivered a frame that
+    /// differed from the one before. A repeated or idle frame does not count, so this tells a
+    /// picture that came back after a wake from one that is only being repeated.
+    var changedFrameAt: UInt64 = 0
     /// How log lines name it: by its target alone when that has only this display.
     var label: String { target.displays.count > 1 ? "target \(target.config.id) display \(id)" : "target \(target.config.id)" }
     init(target: TargetRuntime, index: Int) {
@@ -122,6 +131,11 @@ final class TargetRuntime {
     /// Per line of the bridge (0 power, 1 reset): when the press it was last asked for is over.
     var pulseEnds = [UInt8: UInt64]()
     var lastWake: UInt64 = 0
+    /// The target is this Mac, shown with ScreenCaptureKit: its displays can be woken from here.
+    let wakesDisplays: Bool
+    /// The last time its displays were woken, and until when the server waits for their picture
+    /// (0: it is not waiting). Viewers are told (`TargetInfo.waking`) while it waits.
+    var wokenAt: UInt64 = 0, wakingUntil: UInt64 = 0
     // Audio: one Opus stream per target, started for the first listener.
     var audioSource: AudioSource?
     var audioListeners = Set<Int>()
@@ -132,6 +146,7 @@ final class TargetRuntime {
     var audioStartedAt: UInt64 = 0, audioPacketAt: UInt64 = 0, audioRestartAt: UInt64 = 0
     init(tid: Int, config: TargetConfig) {
         self.tid = tid; self.config = config
+        wakesDisplays = config.sources.contains { $0.kind == "screen" }
         displays = config.sources.indices.map { DisplayRuntime(target: self, index: $0) }
     }
 }
@@ -155,6 +170,8 @@ final class Session {
     /// Per target (`tid`): counts its `subscribe` and `unsubscribe` messages, so that one still
     /// waiting for its display's source can tell it has been overtaken.
     var subscribeRequests = [Int: Int]()
+    /// Frames a second this client has use for, by target (`view.rate`); absent: all of them.
+    var maxFps = [Int: Double]()
     /// It has been sent `welcome`, and from then on hears what changes about its targets.
     var welcomed = false
     /// Asked to be paired; waiting for a person at the server to answer.
@@ -325,6 +342,15 @@ public final class MatrixServer {
     public var settleFrames = 30
     /// Sends a Wake-on-LAN packet for a target. Replaceable for tests. Called off the server's queue.
     public var wakeSender: (_ mac: MACAddress, _ broadcast: String?) throws -> Void = { try WakeOnLAN.send($0, broadcast: $1) }
+    /// Wakes this Mac's displays (see `DisplayWake`). Replaceable for tests. Called on the server's queue.
+    public var displayWaker: (_ reason: String) -> Bool = { DisplayWake.shared.declareUserActivity($0) }
+    /// After waking this Mac's displays, how long to wait for their picture (microseconds) before
+    /// giving up on saying so, and how soon to rebuild a source that is still silent: this, doubling
+    /// with each try, up to `restartInterval`.
+    public var wakeWindow: UInt64 = 8_000_000
+    public var wakeRetryInterval: UInt64 = 500_000
+    /// Input from the controller wakes the displays again at most this often (microseconds).
+    public var inputWakeInterval: UInt64 = 1_000_000
     /// A power cycle: the power button is held for `hold` seconds (long enough for the machine to
     /// cut power), left alone for `wait` seconds, then pressed for `press` seconds to start it again.
     public var powerCycleTiming: (hold: Double, wait: Double, press: Double) = (6, 4, 0.25)
@@ -332,6 +358,12 @@ public final class MatrixServer {
     public var recordings: RecordingStore
     private var allDisplays: [DisplayRuntime] { targets.flatMap(\.displays) }
     private var watchdog: DispatchSourceTimer?
+    /// How often the watchdog looks at signals, bitrates and keyframes while there is something to
+    /// watch (a viewer, a recording, a wake, sound), and how often while there is not. A server left
+    /// running all day with nobody connected then wakes the Mac once a second instead of five times.
+    public var watchInterval: TimeInterval = 0.2
+    public var idleWatchInterval: TimeInterval = 1
+    private var watchingClosely = false
     /// Audio devices can take hundreds of milliseconds to open, start and stop. That work happens
     /// here, so it never holds up video distribution or input. (Video sources have a queue per
     /// display: `DisplayRuntime.work`.)
@@ -392,9 +424,10 @@ public final class MatrixServer {
             }
         }
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 0.2, repeating: 0.2)
         timer.setEventHandler { [weak self] in self?.checkSignals() }
-        watchdog = timer; timer.resume()
+        watchdog = timer
+        queue.sync { watch(closely: true) }
+        timer.resume()
         if config.relay != nil {
             queue.async { self.dialRelay() }
             let keepAlive = DispatchSource.makeTimerSource(queue: queue)
@@ -650,10 +683,11 @@ public final class MatrixServer {
         // `video` is the first display's, which is all a viewer that knows nothing of displays shows.
         return TargetInfo(tid: t.tid, id: t.config.id, name: t.config.name, video: displays[0].video, hid: t.hid != nil, hidReady: t.hid?.ready ?? false,
                           controller: t.controller.map { "c\($0)" }, layout: t.config.layout, daemon: t.daemonSeen, audio: t.config.audio != nil, power: t.config.power && t.hid != nil,
-                          wake: t.config.wakeMAC != nil, powerStep: t.powerCycle?.step, displays: displays,
+                          wake: t.config.wakeMAC != nil || t.wakesDisplays, powerStep: t.powerCycle?.step, displays: displays,
                           // `record` would be refused for a target that is always recorded, and for a client that may only watch.
                           canRecord: clientsMayRecord && !t.config.record && mayControl,
-                          recording: t.displays.contains { $0.recorder != nil }, viewOnly: mayControl ? nil : true)
+                          recording: t.displays.contains { $0.recorder != nil }, viewOnly: mayControl ? nil : true,
+                          waking: t.wakingUntil != 0 ? true : nil)
     }
 
     private func announce(_ t: TargetRuntime) { broadcast(t) { s in .target(self.info(t, for: s.client)) } }
@@ -693,6 +727,11 @@ public final class MatrixServer {
             guard session.client != nil, let (tid, event) = try? InputEvent.decode(message) else { return }
             // Input from anyone but the current controller is dropped silently; the client already knows who holds control.
             guard let t = targets.first(where: { $0.tid == Int(tid) }), t.controller == session.number else { return }
+            // Posted events do not wake a sleeping display; a person's keyboard or pointer would.
+            if t.wakesDisplays {
+                let now = hostMicros()
+                if now < t.wokenAt || now - t.wokenAt >= inputWakeInterval { wakeDisplays(t, reason: "Matrix: input from \(who(session))") }
+            }
             // A pointer position is relative to the picture the controller is looking at.
             if case .mouseAbs(let x, let y) = event, let region = t.config.sources[session.viewing[t.tid] ?? 0].pointer {
                 let mapped = region.map(x: x, y: y)
@@ -869,7 +908,8 @@ public final class MatrixServer {
             guard let self, let session, !sent, self.sessions[session.number] === session, let client = session.client else { return }
             sent = true; session.welcomed = true
             session.link.send(.welcome(Welcome(server: self.config.name, clientId: session.clientId, tenant: client.tenant,
-                                               targets: self.visibleTargets(client).map { self.info($0, for: client) })))
+                                               targets: self.visibleTargets(client).map { self.info($0, for: client) },
+                                               features: [ViewRate.feature])))
         }
         let displays = visibleTargets(client).flatMap(\.displays)
         waiting = displays.count
@@ -887,6 +927,11 @@ public final class MatrixServer {
             session.subscribeRequests[t.tid, default: 0] += 1      // a subscribe still waiting for its source is withdrawn
             unsubscribe(session, t)
             session.link.send(.streamEnd(TargetRef(tid: t.tid)))
+        case .viewRate(let r):
+            guard let t = target(session, r.tid, .view) else { return }
+            // Never below a few frames a second: a picture that is shown at all should still move.
+            session.maxFps[t.tid] = r.maxFps.map { min(max($0, ViewRates.lowest), 240) }
+            t.displays.forEach(applyViewRates)
         case .keyframe(let r):
             guard let t = target(session, r.tid, .view) else { return }
             for d in t.displays { for slot in d.slots.values where slot.subscribers.contains(session.number) { requestKeyframe(slot) } }
@@ -1046,6 +1091,14 @@ public final class MatrixServer {
     }
 
     private func wake(_ session: Session, _ t: TargetRuntime) {
+        // This Mac: its displays are woken here and now, as a person at it would wake them.
+        if t.wakesDisplays {
+            log("\(who(session)): wake \(t.config.id)")
+            if !wakeDisplays(t, reason: "Matrix: wake asked for by \(who(session))") {
+                fail(session, "no_wake", "macOS did not accept the request to wake the displays of \(t.config.id)")
+            }
+            if t.config.wakeMAC == nil { return }
+        }
         guard let mac = t.config.wakeMAC else { fail(session, "no_wake", "no network address is configured for waking \(t.config.id)"); return }
         // A second is plenty between packets, and keeps a client from making this host flood its network.
         let now = hostMicros()
@@ -1062,6 +1115,55 @@ public final class MatrixServer {
                 }
             }
         }
+    }
+
+    /// Wake this Mac's displays (a target with "screen" sources), and get their picture back
+    /// quickly. A display that is asleep shows nothing, and while it is dark ScreenCaptureKit sends
+    /// only idle frames, as for a still screen; a display that has dropped out of the list cannot be
+    /// captured at all, and attempts to build its source back off to `restartIntervalLimit`. So
+    /// after a wake, a source with no signal is rebuilt within `wakeRetryInterval`, not seconds
+    /// later, and one that could not be built is tried again at once. Viewers are told the target
+    /// is waking until a changed picture arrives or `wakeWindow` has passed.
+    ///
+    /// Done when someone asks (`power` with `wake`), when a viewer starts watching (Apple Remote
+    /// Desktop also wakes the screen when it connects), and when the controller uses the keyboard
+    /// or pointer, which a person at the Mac would expect to wake it. Never for a recording alone:
+    /// recording must not keep the screen on.
+    @discardableResult
+    private func wakeDisplays(_ t: TargetRuntime, reason: String) -> Bool {
+        guard t.wakesDisplays else { return false }
+        watchClosely()
+        let now = hostMicros()
+        let accepted = displayWaker(reason)
+        guard accepted else { log("target \(t.config.id): macOS did not accept the request to wake its displays"); return false }
+        t.wokenAt = now
+        let wasWaking = t.wakingUntil != 0
+        t.wakingUntil = now + wakeWindow
+        for d in t.displays {
+            d.wakeRetries = 0
+            // Built again at once by the next viewer or recorder to ask, and by the watchdog.
+            if d.buildFailures > 0 { d.buildFailures = 0; d.nextBuildAt = 0 }
+            // The first rebuild of a silent source comes `wakeRetryInterval` from now.
+            if d.signalLost && !d.restarting { d.lastRestart = now }
+        }
+        if !wasWaking { announce(t) }
+        return true
+    }
+
+    /// Whether a target being woken is waiting for no more: every display someone watches shows a
+    /// picture that has changed since the wake, or the wait has run out.
+    private func finishWaking(_ t: TargetRuntime, now: UInt64) {
+        guard t.wakingUntil != 0 else { return }
+        let watched = t.displays.filter { !$0.slots.isEmpty }
+        let back = !watched.isEmpty && watched.allSatisfy { d in
+            d.encodersLock.lock(); defer { d.encodersLock.unlock() }
+            return d.running && !d.signalLost && d.changedFrameAt > t.wokenAt
+        }
+        guard back || now >= t.wakingUntil else { return }
+        t.wakingUntil = 0
+        if back { log("target \(t.config.id): awake, picture is back") }
+        else if watched.contains(where: \.signalLost) { log("target \(t.config.id): still no picture \(wakeWindow / 1_000_000) s after waking its displays") }
+        announce(t)
     }
 
     private func paste(_ session: Session, _ t: TargetRuntime, _ p: Paste) {
@@ -1154,6 +1256,7 @@ public final class MatrixServer {
     private func listen(_ session: Session, _ t: TargetRuntime) {
         guard t.config.audio != nil else { fail(session, "no_audio", "target \(t.config.id) has no audio"); return }
         t.audioListeners.insert(session.number)
+        watchClosely()
         if t.audioSource != nil, t.audioAnnounced {
             session.link.send(.audio(AudioInfo(tid: t.tid, stream: Int(t.audioStream))))
         } else {
@@ -1246,24 +1349,32 @@ public final class MatrixServer {
 
     /// How long to leave a display alone before building its source again: `restartInterval`,
     /// doubling with each attempt in a row that could not build one at all.
+    ///
+    /// Just after its displays were woken, a display is tried sooner: `wakeRetryInterval`,
+    /// doubling with each try, never later than it would have been.
     private func restartDelay(_ d: DisplayRuntime) -> UInt64 {
-        min(max(restartInterval, restartIntervalLimit), restartInterval << UInt64(min(d.buildFailures, 16)))
+        let usual = min(max(restartInterval, restartIntervalLimit), restartInterval << UInt64(min(d.buildFailures, 16)))
+        guard d.target.wakingUntil != 0 else { return usual }
+        return min(usual, wakeRetryInterval << UInt64(min(max(d.wakeRetries - 1, 0), 16)))
     }
 
-    /// The closure a source delivers frames to. It runs on the source's own thread.
-    private func sourceHandler(_ d: DisplayRuntime) -> (CVPixelBuffer, UInt64) -> Void {
+    /// The closure a source delivers frames to. It runs on the source's own thread. The third value is
+    /// the share of the picture that changed, when the source knows it (`ChangeReportingSource`);
+    /// otherwise each frame is compared with the one before.
+    private func sourceHandler(_ d: DisplayRuntime) -> (CVPixelBuffer, UInt64, Double?) -> Void {
         let settle = settleFrames, skipping = skipUnchangedFrames
         d.encodersLock.lock(); d.sourceFrameAt = 0; d.unchangedFrames = 0; d.activity = 1; d.encodersLock.unlock()
         // Each handler has a detector of its own. A previous source may still be delivering its last
         // frames on its thread when this one is created, and the two must not share one.
         final class Detector { var value = FrameChangeDetector() }
         let detector = Detector()
-        return { [weak d] pixelBuffer, pts in
+        return { [weak d] pixelBuffer, pts, known in
             guard let d else { return }
-            let fraction = skipping ? detector.value.changedFraction(pixelBuffer) : 1
+            let fraction = skipping ? known ?? detector.value.changedFraction(pixelBuffer) : 1
             let changed = fraction > 0
             d.encodersLock.lock()
             d.sourceFrameAt = hostMicros()
+            if changed { d.changedFrameAt = d.sourceFrameAt }
             d.activity = max(fraction, d.activity * 0.93)
             d.unchangedFrames = changed ? 0 : d.unchangedFrames + 1
             // Keep encoding for a moment after the last change so the still picture reaches full quality.
@@ -1280,6 +1391,7 @@ public final class MatrixServer {
     private func restartSource(_ d: DisplayRuntime) {
         guard !d.restarting else { return }
         d.restarting = true
+        if d.target.wakingUntil != 0 { d.wakeRetries += 1 }
         let old = d.source
         d.source = nil; d.running = false
         let targetConfig = d.config, factory = sourceFactory
@@ -1305,7 +1417,7 @@ public final class MatrixServer {
             return
         }
         d.buildFailures = 0
-        d.source = fresh
+        d.source = fresh; d.captureRate = 0
         // Nobody is watching: the source is kept ready, unstarted, for whoever comes next, and
         // those already here learn what the display shows. (With viewers it is a rebuild after the
         // signal went, and the watchdog says when the picture is back.)
@@ -1336,7 +1448,11 @@ public final class MatrixServer {
         let handler = sourceHandler(d)
         d.work.async { [weak self] in
             let failure: Error?
-            do { try source.start(handler); failure = nil } catch { failure = error }
+            do {
+                if let reporting = source as? ChangeReportingSource { try reporting.start(reportingChanges: handler) }
+                else { try source.start { handler($0, $1, nil) } }
+                failure = nil
+            } catch { failure = error }
             self?.queue.async {
                 guard let self else { return }
                 d.restarting = false
@@ -1458,6 +1574,10 @@ public final class MatrixServer {
         }
         session.subscribeRequests[t.tid, default: 0] += 1
         let request = session.subscribeRequests[t.tid]
+        // A viewer arriving at this Mac wakes its screen first, so that the source is built for (and
+        // the first frames show) a display that is on. Once per wake window: a viewer asking again
+        // while there is no picture should not restart the wait each time.
+        if t.wakesDisplays && t.wakingUntil == 0 { wakeDisplays(t, reason: "Matrix: viewer \(who(session)) connected") }
         withSource(d) { [weak self, weak session] source in
             // The answer may come a moment later: by then the client may have gone, or asked for something else.
             guard let self, let session, self.sessions[session.number] === session, session.subscribeRequests[t.tid] == request else { return }
@@ -1485,6 +1605,8 @@ public final class MatrixServer {
         if t.controller == session.number { syncPointerDisplay(t) }
         syncEncoders(d)
         launchSource(d)             // no-op if it is already running or starting
+        applyViewRates(d)
+        watchClosely()
         session.link.send(.stream(StreamInfo(tid: t.tid, stream: Int(slot.stream), codec: slot.codec, width: slot.encoder.config.width, height: slot.encoder.config.height, fps: source.fps, display: d.id)))
         // A new encoder starts with a keyframe anyway. Joining a running one needs a fresh keyframe;
         // the request is rate limited, and `distribute` asks again while this viewer is still waiting.
@@ -1622,8 +1744,56 @@ public final class MatrixServer {
         }
     }
 
+    // MARK: frame rate
+
+    /// This Mac is in Low Power Mode: nobody gets more than `ViewRates.lowPower` frames a second.
+    /// Replaceable for tests.
+    public var lowPowerMode: () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled }
+
+    /// Encode each of a display's streams no more often than its viewers want (the most any of
+    /// them wants; a recording wants every frame), and where the source can, capture no more often
+    /// than its streams need.
+    private func applyViewRates(_ d: DisplayRuntime) {
+        guard let source = d.source else { return }
+        let cap = lowPowerMode() ? ViewRates.lowPower : nil
+        var capture = 0.0
+        for slot in d.slots.values {
+            let wishes = slot.subscribers.compactMap { n -> Double? in
+                guard n != EncoderSlot.recorder, let s = sessions[n] else { return nil }
+                return s.maxFps[d.target.tid] ?? source.fps
+            }
+            let wanted = ViewRates.rate(source: source.fps, wishes: slot.recorded ? wishes + [source.fps] : wishes, cap: cap)
+            capture = max(capture, wanted)
+            let interval: UInt64 = wanted >= source.fps - 0.5 ? 0 : UInt64(1e6 / wanted)
+            if slot.encoder.minimumInterval != interval { slot.encoder.minimumInterval = interval }
+        }
+        if let adjustable = source as? RateAdjustableSource, capture > 0, d.captureRate != capture {
+            d.captureRate = capture
+            adjustable.setFrameRate(capture)
+        }
+    }
+
+    /// Run the watchdog at `watchInterval` or `idleWatchInterval`. On the server's queue.
+    private func watch(closely: Bool) {
+        guard let watchdog, closely != watchingClosely else { return }
+        watchingClosely = closely
+        let interval = closely ? watchInterval : idleWatchInterval
+        // The idle beat need not be punctual: leeway lets macOS fold it in with other wake-ups.
+        watchdog.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(Int(interval * (closely ? 50 : 250))))
+    }
+
+    /// Something has started that the watchdog keeps an eye on: back to the quick beat at once.
+    private func watchClosely() { watch(closely: true) }
+
+    /// Whether anything is going on that needs the quick beat.
+    private var needsCloseWatch: Bool {
+        allDisplays.contains { !$0.slots.isEmpty || $0.restarting || $0.recorder != nil || !$0.sourceWaiters.isEmpty }
+            || targets.contains { $0.wakingUntil != 0 || !$0.audioListeners.isEmpty || $0.config.record }
+    }
+
     /// Tell viewers when a target that should be producing video goes quiet (cable pulled, source asleep).
     private func checkSignals() {
+        defer { watch(closely: needsCloseWatch) }
         let now = hostMicros()
         if adaptiveBitrate { adaptBitrates(now: now) }
         // A viewer waiting for a keyframe normally gets asked for again as frames go by. On a still
@@ -1661,6 +1831,7 @@ public final class MatrixServer {
             }
         }
         for d in allDisplays where !d.slots.isEmpty {
+            applyViewRates(d)
             // Judged by frames arriving from the source, not frames sent: an unchanging screen sends nothing.
             d.encodersLock.lock(); let arrived = d.sourceFrameAt; d.encodersLock.unlock()
             // Before the first frame the start time stands in for it. Once the signal has been declared
@@ -1680,6 +1851,13 @@ public final class MatrixServer {
                 log("\(d.label): signal is back")
                 announce(d.target)
             }
+        }
+        for t in targets where t.wakingUntil != 0 {
+            // A display that could not be built while it was dark is tried again on the quick
+            // schedule, whether or not a viewer happens to ask just then: viewers who were refused
+            // are told when it is there (`installRebuiltSource`), and ask again.
+            for d in t.displays where d.source == nil && !d.restarting && d.buildFailures > 0 && now >= d.nextBuildAt { restartSource(d) }
+            finishWaking(t, now: now)
         }
         // Audio that has gone quiet (card unplugged) is rebuilt the same way.
         for t in targets where !t.audioListeners.isEmpty && !t.audioStarting {
@@ -1731,6 +1909,7 @@ public final class MatrixServer {
 
     private func startRecording(_ d: DisplayRuntime) {
         guard d.recorder == nil else { return }
+        watchClosely()
         let recorder = StreamRecorder(store: recordings, target: d.target.config.id, display: d.id,
                                       segment: (config.recording ?? RecordingConfig()).segmentMinutes * 60)
         recorder.log = { [weak self] line in self?.log(line) }
@@ -1965,5 +2144,20 @@ public struct PairingThrottle: Sendable {
 
     private mutating func forgetIfQuiet(_ now: Date) {
         if let l = lastFailure, now.timeIntervalSince(l) > 86_400 { succeeded() }
+    }
+}
+
+/// How many frames a second a stream is encoded at, from what its viewers want.
+public enum ViewRates {
+    /// The fewest a viewer can ask for.
+    public static let lowest = 5.0
+    /// The most anyone gets while the server Mac is in Low Power Mode.
+    public static let lowPower = 30.0
+
+    /// The most any viewer wants (nobody watching: the source's rate), no more than the source
+    /// gives, and no more than `cap`.
+    public static func rate(source: Double, wishes: [Double], cap: Double?) -> Double {
+        let wanted = min(source, wishes.max() ?? source)
+        return max(min(lowest, source), cap.map { min(wanted, $0) } ?? wanted)
     }
 }
