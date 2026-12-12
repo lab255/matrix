@@ -23,6 +23,11 @@ import MatrixServerMain
 
 if CommandLine.arguments.contains("--check-permissions") { checkPermissionsAndExit() }
 if CommandLine.arguments.contains("--serve") {
+    // The server shares this app's bundle and touches AppKit (display names), which checks it in
+    // with LaunchServices. Info.plist's LSUIElement would make it a menu bar app, and then opening
+    // Matrix.app is sent to it (it has no windows: "Matrix is not open anymore") and the viewer's
+    // one-Matrix-per-user check hands over to it and quits. Background-only, it is neither.
+    NSApplication.shared.setActivationPolicy(.prohibited)
     runMatrixServer(arguments: CommandLine.arguments.filter { $0 != "--serve" })
 }
 setvbuf(stdout, nil, _IOLBF, 0)
