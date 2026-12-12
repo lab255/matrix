@@ -1,7 +1,8 @@
 # Matrix release pipeline. See docs/release.md.
 #
-#   tag vX.Y.Z   release signing, notarisation, signed update manifests, published as a GitHub Release
-#                in the public releases repository (vars.RELEASES_REPO, default lab255/matrix-releases).
+#   tag vX.Y.Z   release signing, notarisation, signed update manifests, then a branch release/vX.Y.Z
+#                pushed with a deploy key to the public releases repository (vars.RELEASES_REPO,
+#                default lab255/matrix-releases), whose own workflow publishes the GitHub Release.
 #   dispatch     dry run: builds, signs (development by default), makes and verifies manifests, and
 #                keeps everything as workflow artefacts. A dispatch never publishes. With
 #                -f signing=release it must be dispatched on a v* tag ref (--ref), because the
@@ -174,7 +175,9 @@ jobs:
           AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          RELEASES_DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
+          # github.com's published Ed25519 host key (docs.github.com, "GitHub's SSH key fingerprints").
+          GITHUB_SSH_HOST_KEY: 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
         run: |
           set -euo pipefail
           problems=()
@@ -194,8 +197,8 @@ jobs:
             for name in AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE; do
               [[ -n "${!name:-}" ]] || problems+=("variable $name is empty or missing")
             done
-            if [[ "$PUBLISH" == true && -z "${RELEASES_REPO_TOKEN:-}" ]]; then
-              problems+=("secret RELEASES_REPO_TOKEN is empty or missing (needed to publish)")
+            if [[ "$PUBLISH" == true && -z "${RELEASES_DEPLOY_KEY:-}" ]]; then
+              problems+=("secret RELEASES_DEPLOY_KEY is empty or missing (needed to publish: the private half of the write deploy key of $RELEASES_REPO)")
             fi
 
             # Notarisation: exactly one complete credential set; the macOS job uses what this decides.
@@ -231,27 +234,28 @@ jobs:
               fi
             done
 
-            # A tag must be higher than what the releases repository serves as latest (checked again under the publish lock).
-            if [[ "$PUBLISH" == true ]]; then
-              body="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/latest-release.json"
-              auth=()
-              [[ -n "${RELEASES_REPO_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $RELEASES_REPO_TOKEN")
-              code="$(curl -sS -o "$body" -w '%{http_code}' ${auth[@]+"${auth[@]}"} \
-                -H 'Accept: application/vnd.github+json' \
-                "https://api.github.com/repos/$RELEASES_REPO/releases/latest" || true)"
-              if [[ "$code" == 200 ]]; then
-                latest="$(jq -r .tag_name "$body")"
-                highest="$(printf '%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n 1)"
-                if [[ "${latest#v}" == "$VERSION" || "$highest" != "$VERSION" ]]; then
-                  problems+=("version $VERSION is not higher than the latest published release $latest in $RELEASES_REPO")
+            # Up-front checks against the releases repository, over SSH with the deploy key (no API,
+            # no token): the key is accepted, and v$VERSION is higher than every release tag there.
+            # The receiving workflow (publish-release.yml in that repository) is what enforces the
+            # order; this only saves a full build when the answer is already known.
+            if [[ "$PUBLISH" == true && -n "${RELEASES_DEPLOY_KEY:-}" ]]; then
+              sshdir="$(mktemp -d)"
+              ( umask 077; printf '%s\n' "$RELEASES_DEPLOY_KEY" > "$sshdir/key" )
+              printf '%s\n' "$GITHUB_SSH_HOST_KEY" > "$sshdir/known_hosts"
+              export GIT_SSH_COMMAND="ssh -i $sshdir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$sshdir/known_hosts -o StrictHostKeyChecking=yes"
+              if refs="$(git ls-remote --tags --refs "git@github.com:$RELEASES_REPO.git" 2> "$sshdir/err")"; then
+                tags="$(printf '%s\n' "$refs" | sed -n 's#.*refs/tags/v\([0-9][0-9.]*\)$#\1#p')"
+                highest="$(printf '%s\n' $tags "$VERSION" | sort -V | tail -n 1)"
+                if printf '%s\n' $tags | grep -qxF "$VERSION" || [[ "$highest" != "$VERSION" ]]; then
+                  problems+=("version $VERSION is not higher than the highest release tag v$highest in $RELEASES_REPO")
                 else
-                  echo "latest published release in $RELEASES_REPO: $latest; $VERSION is higher"
+                  echo "deploy key accepted by $RELEASES_REPO; $VERSION is higher than its $(printf '%s\n' $tags | grep -c . || true) release tag(s)"
                 fi
-              elif [[ "$code" == 404 ]]; then
-                echo "::notice::$RELEASES_REPO has no published release yet (or the token cannot see it)"
               else
-                echo "::warning::$RELEASES_REPO not reachable (HTTP $code); version order checked again before publishing"
+                problems+=("RELEASES_DEPLOY_KEY cannot read git@github.com:$RELEASES_REPO.git: $(tr '\n' ' ' < "$sshdir/err")")
               fi
+              unset GIT_SSH_COMMAND
+              rm -rf "$sshdir"
             fi
           else
             for f in release/keys/update-dev.pub release/keys/update-dev.key; do
@@ -548,6 +552,7 @@ jobs:
       ROLLOUT: ${{ needs.preflight.outputs.rollout }}
       RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+      FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -570,15 +575,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p previous
-          code="$(curl -sS -o previous/latest.json -w '%{http_code}' -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/$RELEASES_REPO/releases/latest" || true)"
-          if [[ "$code" == 404 ]]; then
-            echo "no published release in $RELEASES_REPO: this is the first release, no 'previous'"
-            : > previous/tag   # empty tag = first release; publish checks this is still so
-            exit 0
-          fi
-          [[ "$code" == 200 ]] || { echo "::error::cannot read the latest release of $RELEASES_REPO (HTTP $code)"; exit 1; }
-          tag="$(jq -r .tag_name previous/latest.json)"
+          # The public "latest" address redirects to .../releases/tag/<tag>, or to .../releases when
+          # nothing is published. No API, so no token and no anonymous API rate limit.
+          where="$(curl -fsS -o /dev/null -w '%{redirect_url}' "https://github.com/$RELEASES_REPO/releases/latest")"
+          case "$where" in
+            "https://github.com/$RELEASES_REPO/releases")
+              echo "no published release in $RELEASES_REPO: this is the first release, no 'previous'"
+              : > previous/tag   # empty tag = first release; the receiving workflow checks this is still so
+              exit 0 ;;
+            "https://github.com/$RELEASES_REPO/releases/tag/"*) tag="${where##*/releases/tag/}" ;;
+            *) echo "::error::cannot tell the latest release of $RELEASES_REPO (releases/latest redirects to '${where:-nothing}')"; exit 1 ;;
+          esac
           printf '%s' "$tag" > previous/tag
           # A published release must have both manifests; a missing one means a damaged feed, not a first release.
           for p in macos windows-x64; do
@@ -679,7 +686,8 @@ jobs:
     if: needs.gate.outputs.publish == 'true' && needs.gate.outputs.signing == 'release' && github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: release
-    # Shared with rollout.yml: the feed is rewritten by one run at a time.
+    # Shared with rollout.yml: one run at a time hands something to the releases repository, and
+    # each waits until the public feed serves what it handed over.
     concurrency:
       group: matrix-releases-feed
       cancel-in-progress: false
@@ -688,7 +696,6 @@ jobs:
       BUILD: ${{ needs.gate.outputs.build }}
       RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
-      FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -709,9 +716,7 @@ jobs:
           name: matrix-release-linux-x64
           path: bin
 
-      - name: Check the files and that the feed has not changed since the manifests were made
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+      - name: Check the files
         run: |
           set -euo pipefail
           chmod +x bin/matrix-release
@@ -719,76 +724,76 @@ jobs:
           for p in macos windows-x64; do
             bin/matrix-release verify --public-key "$SIGNING_PUB" "dist/release/update-$p.json"
           done
+          # The payload travels as git blobs, and GitHub refuses a pushed file of 100 MB or more.
+          for f in dist/release/*; do
+            size="$(stat -c %s "$f")"
+            (( size < 99000000 )) || { echo "::error::$(basename "$f") is $size bytes; a git push to GitHub cannot carry a file of 100 MB or more"; exit 1; }
+          done
 
-          # Under the feed lock: the latest release and its manifests must still be exactly what the
-          # manifests job built on (another release, a rollout or a rollback in between would be undone).
-          recorded="$(cat previous/tag)"
-          latest="$(gh api "repos/$RELEASES_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
-          if [[ "$latest" != "$recorded" ]]; then
-            echo "::error::the latest release in $RELEASES_REPO is now '${latest:-none}', the manifests were built on '${recorded:-none}'; re-run the workflow"
-            exit 1
-          fi
-          if [[ -n "$latest" ]]; then
-            highest="$(printf '%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n 1)"
-            if [[ "${latest#v}" == "$VERSION" || "$highest" != "$VERSION" ]]; then
-              echo "::error::$VERSION is not higher than the latest release $latest"; exit 1
-            fi
-            mkdir -p live
-            for p in macos windows-x64; do
-              for f in "update-$p.json" "update-$p.json.sig"; do
-                gh release download "$latest" --repo "$RELEASES_REPO" --pattern "$f" --dir live --clobber
-                cmp -s "live/$f" "previous/$f" || {
-                  echo "::error::$f on $latest changed since the manifests were made (rollout or rollback in between); re-run the workflow"
-                  exit 1
-                }
-              done
-            done
-          fi
-          echo "feed unchanged since the manifests were made (latest: ${latest:-none})"
+      # The only cross-repository credential: a write deploy key of the releases repository.
+      # A push made with a deploy key starts workflows there (a GITHUB_TOKEN push would not).
+      - name: Check out the releases repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.preflight.outputs.releases_repo }}
+          ssh-key: ${{ secrets.RELEASES_DEPLOY_KEY }}
+          path: releases-repo
+          fetch-depth: 1
 
-      - name: Create a draft release, upload everything, then publish it
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+      # Contract with publish-release.yml in the releases repository (it runs on a push of
+      # release/v*, verifies, re-checks version order and that the feed is unchanged, creates the
+      # release with exactly the files of payload/, and deletes the branch):
+      #   payload/                 every release asset, including SHA384SUMS and the manifests
+      #   tools/matrix-release     linux x64 verifier
+      #   keys/update-release.pub  the key the manifests were signed for
+      #   previous/tag             tag the manifests were built on (empty: first release)
+      #   previous/update-<platform>.json{,.sig}   that release's manifests as they were then
+      # The branch starts from the default branch so that it carries the receiving workflow file:
+      # GitHub runs the workflow as it is in the pushed ref.
+      - name: Push the release branch
+        working-directory: releases-repo
         run: |
           set -euo pipefail
-          tag="v$VERSION"
-          cd dist/release
-          assets=("Matrix-$VERSION-macos.dmg" "Matrix-$VERSION-macos.zip" "Matrix-$VERSION-windows-x64.msi"
-                  update-macos.json update-macos.json.sig update-windows-x64.json update-windows-x64.json.sig SHA384SUMS)
-
-          # A draft left behind by an earlier failed attempt is replaced; a published one is never touched.
-          state="$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft 2>/dev/null || echo missing)"
-          case "$state" in
-            true)    echo "removing the leftover draft $tag"; gh release delete "$tag" --repo "$RELEASES_REPO" --yes ;;
-            false)   echo "::error::$tag is already published in $RELEASES_REPO"; exit 1 ;;
-            missing) ;;
-          esac
-
-          notes="Matrix $VERSION (build $BUILD).
-
-          - macOS 26 or later: Matrix-$VERSION-macos.dmg (Developer ID signed, notarised). The .zip is the update archive.
-          - Windows x64: Matrix-$VERSION-windows-x64.msi (Authenticode signed).
-          - SHA384SUMS lists the SHA-384 of the installers. update-*.json are the signed update manifests (ML-DSA-87, .sig); they change when the rollout changes."
-          # The draft is invisible to releases/latest, so the feed never points at a half-uploaded release.
-          gh release create "$tag" --repo "$RELEASES_REPO" --draft --title "Matrix $VERSION" --notes "$notes"
-          gh release upload "$tag" --repo "$RELEASES_REPO" "${assets[@]}"
-          expected="$(printf '%s\n' "${assets[@]}" | sort)"
-          actual="$(gh release view "$tag" --repo "$RELEASES_REPO" --json assets --jq '.assets[].name' | sort)"
-          if [[ "$actual" != "$expected" ]]; then
-            echo "::error::draft $tag does not hold exactly the expected assets; left as a draft"
-            diff <(echo "$expected") <(echo "$actual") || true
-            exit 1
+          branch="release/v$VERSION"
+          test -f .github/workflows/publish-release.yml \
+            || { echo "::error::$RELEASES_REPO has no .github/workflows/publish-release.yml on its default branch; nothing would publish the pushed branch"; exit 1; }
+          git checkout -q -b "$branch"
+          for d in payload tools keys previous; do
+            [[ ! -e "$d" ]] || { echo "::error::$RELEASES_REPO already has '$d' on its default branch; it must hold nothing but the workflows and a README"; exit 1; }
+          done
+          mkdir payload tools keys previous
+          cp ../dist/release/"Matrix-$VERSION-macos.dmg" ../dist/release/"Matrix-$VERSION-macos.zip" \
+             ../dist/release/"Matrix-$VERSION-windows-x64.msi" ../dist/release/SHA384SUMS payload/
+          for p in macos windows-x64; do
+            cp "../dist/release/update-$p.json" "../dist/release/update-$p.json.sig" payload/
+          done
+          install -m 755 ../bin/matrix-release tools/matrix-release
+          cp "../$SIGNING_PUB" keys/update-release.pub
+          cp ../previous/tag previous/tag
+          if [[ -s previous/tag ]]; then
+            for p in macos windows-x64; do
+              cp "../previous/update-$p.json" "../previous/update-$p.json.sig" previous/
+            done
           fi
-          gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest
+          git add -A payload tools keys previous
+          git -c user.name='matrix-release[bot]' -c user.email='matrix-release[bot]@users.noreply.github.com' \
+            commit -q -m "Matrix $VERSION (build $BUILD)" -m "Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID from $GITHUB_SHA."
+          echo "payload:"; ls -l payload
+          # Forced: a branch left by an earlier failed attempt is replaced. A published release is
+          # never touched; the receiving workflow refuses a tag that is already published.
+          git push --force origin "HEAD:refs/heads/$branch"
+          echo "pushed $branch to $RELEASES_REPO; its publish-release.yml takes over: https://github.com/$RELEASES_REPO/actions"
 
-      - name: Verify the public feed
+      # The receiving run cannot be read without a credential, so its result is taken from what it
+      # produces: the public feed serving exactly these manifests.
+      - name: Wait for the public feed
         run: |
           set -euo pipefail
           tag="v$VERSION"
           for p in macos windows-x64; do
             url="https://github.com/$RELEASES_REPO/releases/latest/download/update-$p.json"
             ok=false
-            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            for attempt in $(seq 1 60); do
               rm -rf check && mkdir check
               if curl -fsSL -o "check/update-$p.json" "$url" && curl -fsSL -o "check/update-$p.json.sig" "$url.sig" \
                  && cmp -s "check/update-$p.json" "dist/release/update-$p.json" \
@@ -797,7 +802,7 @@ jobs:
               fi
               echo "attempt $attempt: feed for $p not serving $tag yet"; sleep 15
             done
-            $ok || { echo "::error::$url does not serve the new, valid $p manifest"; exit 1; }
+            $ok || { echo "::error::$url does not serve the new, valid $p manifest after 15 minutes; see the publish-release run at https://github.com/$RELEASES_REPO/actions (a failed run leaves branch release/$tag in place; re-run it there, or re-run this job)"; exit 1; }
             echo "$url: serves $tag and verifies"
           done
           echo "Published [$tag](https://github.com/$RELEASES_REPO/releases/tag/$tag); feed verified." >> "$GITHUB_STEP_SUMMARY"

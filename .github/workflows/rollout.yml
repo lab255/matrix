@@ -4,8 +4,9 @@
 #   set-percent  release.rollout := percent (new sequence)
 #   halt         release.rollout := 0 (nobody is offered the release; manual checks still are)
 #   rollback     release := previous, previous := null, revoked += the bad version, rollout 100
-# then re-signs with UPDATE_SIGNING_KEY, verifies, and swaps the assets in place. It first completes
-# or undoes a swap that an earlier run left half done.
+# then re-signs with UPDATE_SIGNING_KEY, verifies, and pushes a branch rollout/<label>-<timestamp>
+# to the releases repository with its write deploy key. rollout-release.yml there verifies the
+# manifests and replaces the assets with that repository's own GITHUB_TOKEN. No API token here.
 #
 # The `release` environment admits v* tags only, so dispatch this on a release tag, normally the
 # latest one:   gh workflow run rollout.yml --ref vX.Y.Z -f action=... (docs/release.md)
@@ -34,7 +35,7 @@ on:
 permissions:
   contents: read
 
-# Same group as release.yml's publish job: one writer of the feed at a time. (GitHub keeps at most
+# Same group as release.yml's publish job: one run at a time hands something to the releases repository. (GitHub keeps at most
 # one run waiting per group; a newer waiting run replaces an older waiting one.)
 concurrency:
   group: matrix-releases-feed
@@ -91,11 +92,11 @@ jobs:
       - name: Check inputs, keys and secrets
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          RELEASES_DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
         run: |
           set -euo pipefail
           problems=()
-          for name in UPDATE_SIGNING_KEY RELEASES_REPO_TOKEN; do
+          for name in UPDATE_SIGNING_KEY RELEASES_DEPLOY_KEY; do
             [[ -n "${!name:-}" ]] || problems+=("secret $name is empty or missing (environment 'release')")
           done
           keyhash() { tr -d '[:space:]' < "$1" | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1; }
@@ -136,65 +137,19 @@ jobs:
 
       - name: Find the latest release
         id: latest
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
         run: |
           set -euo pipefail
-          tag="$(gh release view --repo "$RELEASES_REPO" --json tagName --jq .tagName)"
+          # The public "latest" address redirects to .../releases/tag/<tag>. No API, no token.
+          where="$(curl -fsS -o /dev/null -w '%{redirect_url}' "https://github.com/$RELEASES_REPO/releases/latest")"
+          case "$where" in
+            "https://github.com/$RELEASES_REPO/releases/tag/"*) tag="${where##*/releases/tag/}" ;;
+            *) echo "::error::$RELEASES_REPO has no published release to change (releases/latest redirects to '${where:-nothing}')"; exit 1 ;;
+          esac
           echo "latest release: $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      # Assets are replaced through staging names (<name>.next): upload both new files completely,
-      # then for each file delete the live one and rename the staged one. An interrupted run leaves
-      # some .next files behind; this step finds, for each selected feed, the combination of live
-      # and staged json/sig that verifies (staged first), makes it live, and removes the leftovers.
-      # Clients that fetch during the few API calls of a swap may see a missing file or a
-      # mismatched pair; they fail verification and try again at their next check.
-      - name: Recover an interrupted swap
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
-          TAG: ${{ steps.latest.outputs.tag }}
-        run: |
-          set -euo pipefail
-          repo="$RELEASES_REPO"
-          case "$PLATFORM" in all) platforms=(macos windows-x64) ;; *) platforms=("$PLATFORM") ;; esac
-          assets() { gh api "repos/$repo/releases/tags/$TAG" --jq '.assets[] | "\(.id) \(.name)"'; }
-          asset_id() { assets | awk -v n="$1" '$2 == n { print $1 }'; }
-          has_asset() { [[ -n "$(asset_id "$1")" ]]; }
-          fetch() { gh release download "$TAG" --repo "$repo" --pattern "$1" --dir "$2" --clobber; }
-          delete_asset() { local id; id="$(asset_id "$1")"; [[ -z "$id" ]] || gh api -X DELETE "repos/$repo/releases/assets/$id" > /dev/null; }
-          rename_asset() { local id; id="$(asset_id "$1")"; gh api -X PATCH "repos/$repo/releases/assets/$id" -f name="$2" > /dev/null; }
-          verifies() { matrix-release verify --public-key "$SIGNING_PUB" "$1" > /dev/null 2>&1 \
-                       || matrix-release verify --public-key "$FEED_PUB" "$1" > /dev/null 2>&1; }
-
-          recover() {  # platform
-            local j="update-$1.json" s="update-$1.json.sig" dir="recover/$1" pair js ss
-            has_asset "$j.next" || has_asset "$s.next" || return 0
-            echo "$1: found staged files from an interrupted run"
-            rm -rf "$dir" && mkdir -p "$dir"
-            for n in "$j" "$s" "$j.next" "$s.next"; do has_asset "$n" && fetch "$n" "$dir"; done
-            for pair in "$j.next $s.next" "$j.next $s" "$j $s.next" "$j $s"; do
-              read -r js ss <<< "$pair"
-              [[ -f "$dir/$js" && -f "$dir/$ss" ]] || continue
-              rm -rf "$dir/try" && mkdir "$dir/try"
-              cp "$dir/$js" "$dir/try/$j"; cp "$dir/$ss" "$dir/try/$s"
-              if verifies "$dir/try/$j"; then
-                echo "$1: making live: $js + $ss"
-                if [[ "$js" == "$j.next" ]]; then delete_asset "$j"; rename_asset "$j.next" "$j"; fi
-                if [[ "$ss" == "$s.next" ]]; then delete_asset "$s"; rename_asset "$s.next" "$s"; fi
-                delete_asset "$j.next"; delete_asset "$s.next"
-                return 0
-              fi
-            done
-            echo "::error::$1: no combination of live and staged manifest and signature verifies; repair by hand"
-            return 1
-          }
-
-          for p in "${platforms[@]}"; do recover "$p"; done
-
       - name: Download and verify the current manifests
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
           TAG: ${{ steps.latest.outputs.tag }}
         run: |
           set -euo pipefail
@@ -202,10 +157,11 @@ jobs:
           rm -rf current && mkdir -p current
           for p in "${platforms[@]}"; do
             for f in "update-$p.json" "update-$p.json.sig"; do
-              gh release download "$TAG" --repo "$RELEASES_REPO" --pattern "$f" --dir current
+              curl -fsSL -o "current/$f" "https://github.com/$RELEASES_REPO/releases/download/$TAG/$f" \
+                || { echo "::error::$TAG in $RELEASES_REPO has no $f. If a rollout-release run there failed half way, re-run it (its rollout/* branch is still there); it uploads both files again"; exit 1; }
             done
             matrix-release verify --public-key "$FEED_PUB" "current/update-$p.json" \
-              || { echo "::error::current $p manifest on $TAG does not verify with $FEED_PUB"; exit 1; }
+              || { echo "::error::current $p manifest on $TAG does not verify with $FEED_PUB. If a rollout-release run in $RELEASES_REPO failed half way, re-run it there"; exit 1; }
           done
 
       - name: Rewrite, re-sign and verify
@@ -237,31 +193,48 @@ jobs:
             echo "| $p | $before | $after |" >> "$GITHUB_STEP_SUMMARY"
           done
 
-      - name: Swap the manifest assets on the latest release
+      # The only cross-repository credential: a write deploy key of the releases repository.
+      # A push made with a deploy key starts workflows there (a GITHUB_TOKEN push would not).
+      - name: Check out the releases repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.RELEASES_REPO || 'lab255/matrix-releases' }}
+          ssh-key: ${{ secrets.RELEASES_DEPLOY_KEY }}
+          path: releases-repo
+          fetch-depth: 1
+
+      # Contract with rollout-release.yml in the releases repository (it runs on a push of
+      # rollout/*, checks that `tag` is the latest release, verifies the manifests, replaces the
+      # assets and deletes the branch):
+      #   tag                                  the release whose manifests are replaced
+      #   feed/update-<platform>.json{,.sig}   the new manifests (only the selected feeds)
+      #   tools/matrix-release                 linux x64 verifier
+      #   keys/update-release.pub              the key the manifests were signed for
+      # The branch starts from the default branch so that it carries the receiving workflow file.
+      - name: Push the rollout branch
+        working-directory: releases-repo
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
           TAG: ${{ steps.latest.outputs.tag }}
         run: |
           set -euo pipefail
-          repo="$RELEASES_REPO"
-          asset_id() { gh api "repos/$repo/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$1\") | .id"; }
-          delete_asset() { local id; id="$(asset_id "$1")"; [[ -z "$id" ]] || gh api -X DELETE "repos/$repo/releases/assets/$id" > /dev/null; }
-          cd next
-          # 1. Upload both new files of every feed under staging names. Nothing visible changes.
-          for f in update-*.json; do
-            for g in "$f" "$f.sig"; do cp "$g" "$g.next"; done
-            gh release upload "$TAG" --repo "$repo" "$f.next" "$f.sig.next"
+          case "$ACTION" in set-percent) label="$PERCENT" ;; halt) label=0 ;; rollback) label=rollback ;; esac
+          branch="rollout/$label-$(date -u +%Y%m%dT%H%M%SZ)"
+          test -f .github/workflows/rollout-release.yml \
+            || { echo "::error::$RELEASES_REPO has no .github/workflows/rollout-release.yml on its default branch; nothing would apply the pushed branch"; exit 1; }
+          git checkout -q -b "$branch"
+          for d in tag feed tools keys; do
+            [[ ! -e "$d" ]] || { echo "::error::$RELEASES_REPO already has '$d' on its default branch"; exit 1; }
           done
-          # 2. Swap: delete the live file, rename the staged one; json first, then its signature.
-          for f in update-*.json; do
-            for g in "$f" "$f.sig"; do
-              staged="$(asset_id "$g.next")"
-              [[ -n "$staged" ]] || { echo "::error::staged asset $g.next not found"; exit 1; }
-              delete_asset "$g"
-              gh api -X PATCH "repos/$repo/releases/assets/$staged" -f name="$g" > /dev/null
-              echo "replaced $g"
-            done
-          done
+          mkdir feed tools keys
+          printf '%s\n' "$TAG" > tag
+          cp ../next/update-*.json ../next/update-*.json.sig feed/
+          install -m 755 "$(command -v matrix-release)" tools/matrix-release
+          cp "../$SIGNING_PUB" keys/update-release.pub
+          git add -A tag feed tools keys
+          git -c user.name='matrix-release[bot]' -c user.email='matrix-release[bot]@users.noreply.github.com' \
+            commit -q -m "$ACTION on $TAG ($PLATFORM)" -m "Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          git push origin "HEAD:refs/heads/$branch"
+          echo "pushed $branch to $RELEASES_REPO; its rollout-release.yml takes over: https://github.com/$RELEASES_REPO/actions"
 
       - name: Verify the public feed
         run: |
@@ -270,7 +243,7 @@ jobs:
             name="$(basename "$f")"
             url="https://github.com/$RELEASES_REPO/releases/latest/download/$name"
             ok=false
-            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            for attempt in $(seq 1 40); do
               rm -rf check && mkdir check
               if curl -fsSL -o "check/$name" "$url" && curl -fsSL -o "check/$name.sig" "$url.sig" \
                  && cmp -s "check/$name" "$f" \
@@ -279,6 +252,6 @@ jobs:
               fi
               echo "attempt $attempt: $url not serving the new manifest yet"; sleep 15
             done
-            $ok || { echo "::error::$url does not serve the new, valid manifest"; exit 1; }
+            $ok || { echo "::error::$url does not serve the new, valid manifest after 10 minutes; see the rollout-release run at https://github.com/$RELEASES_REPO/actions (a failed run leaves its rollout/* branch in place; re-run it there)"; exit 1; }
             echo "$url: new manifest served and verified"
           done
