@@ -7,6 +7,7 @@ import MatrixMedia
 import MatrixHID
 import MatrixClient
 import MatrixServerMain
+import MatrixUpdate
 
 // Matrix: the native macOS client, and the server too when started with --serve. One app, so a
 // Mac that shares its screen and one that views others need the same thing installed, and macOS
@@ -20,7 +21,10 @@ import MatrixServerMain
 //             or (live-…) does something to the first open Mac once it has a picture.
 //             --snapshot <png>|window [--snapshot-after s] draws the main window to a file and quits, or prints its
 //             window number for `screencapture -l` (which also draws the sidebar's glass).
+//             --update-check-and-install (development-key builds) checks the update feed, installs and quits.
 
+// The update helper: this executable, run from the verified backup of the version being replaced.
+if CommandLine.arguments.contains(UpdateHelper.flag) { UpdateHelper.main(CommandLine.arguments) }
 if CommandLine.arguments.contains("--check-permissions") { checkPermissionsAndExit() }
 if CommandLine.arguments.contains("--serve") {
     runMatrixServer(arguments: CommandLine.arguments.filter { $0 != "--serve" })
@@ -31,6 +35,9 @@ func opt(_ name: String) -> String? {
     guard let i = args.firstIndex(of: "--" + name), i + 1 < args.count else { return nil }
     return args[i + 1]
 }
+// Test hook, development-key builds only: check, install and quit (see `runUpdateHookAndExit`).
+if args.contains("--update-check-and-install") { MainActor.assumeIsolated { runUpdateHookAndExit() } }
+if args.contains(UpdateHelper.selfTestFlag) { MainActor.assumeIsolated { runUpdateSelfTestAndExit() } }
 
 struct SavedServer: Codable, Equatable {
     var host: String; var port: UInt16; var serverKey: String; var tls: Bool?
@@ -528,6 +535,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // Test hook: `--appearance light|dark`, whatever the system is set to.
         if let name = opt("appearance") { NSApp.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua) }
         buildMenu()
+        // Updates: the new version reports in to the relaunch helper; checks are not made in test runs.
+        UpdateController.shared.start(app: self, automatic: opt("exit-after") == nil && opt("snapshot") == nil)
         home.onChoose = { [weak self] choice in self?.choose(choice) }
         home.onShareThisMac = { [weak self] in self?.status.show() }
         home.onCode = { [weak self] typed in self?.pickerSession?.submitCode(typed) }
@@ -658,7 +667,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) { SystemShortcuts.held = false }
+    func applicationWillTerminate(_ notification: Notification) {
+        SystemShortcuts.held = false
+        UpdateController.shared.installAtQuit()         // an update that is ready goes in now
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !tray.isInstalled }
 
@@ -699,7 +711,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// meaning the target's app. With Macs open, ask first, and offer to send it there instead.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let open = sessions.filter(\.isIn)
-        guard !open.isEmpty, ViewerSettings.current.confirmQuit, opt("exit-after") == nil else { quitting = true; return .terminateNow }
+        // Relaunching for an update: anyone controlling a target was asked already.
+        guard !open.isEmpty, ViewerSettings.current.confirmQuit, opt("exit-after") == nil, !UpdateController.shared.relaunching else { quitting = true; return .terminateNow }
         // The Mac being typed into, if any: asked now, because the question itself takes the keyboard away.
         let typedInto = keySession.flatMap { $0.hasKeyboard && $0.haveControl ? $0 : nil }
         let a = NSAlert()
@@ -1037,6 +1050,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let main = NSMenu()
         let app = NSMenuItem(); main.addItem(app)
         app.submenu = NSMenu()
+        app.submenu!.addItem(withTitle: "Check for Updates…", action: #selector(UpdateController.checkForUpdates), keyEquivalent: "").target = MainActor.assumeIsolated { UpdateController.shared }
         app.submenu!.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         app.submenu!.addItem(.separator())
         app.submenu!.addItem(withTitle: "Connect to a Mac…", action: #selector(showPicker), keyEquivalent: "k")

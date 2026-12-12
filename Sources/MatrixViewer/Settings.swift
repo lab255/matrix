@@ -75,7 +75,7 @@ final class SettingsWindow: NSObject {
     }
 
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 560), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "Settings"
         w.isReleasedWhenClosed = false
 
@@ -111,6 +111,7 @@ final class SettingsWindow: NSObject {
             [label("At launch:"), reopen],
             [label("When quitting:"), confirmQuit],
             [label("Save screenshots to:"), screenshotsPopup],
+            [label("Updates:"), MainActor.assumeIsolated { UpdateController.shared.settingsColumn() }],
         ])
         grid.rowSpacing = 18; grid.columnSpacing = 12
         grid.column(at: 0).xPlacement = .trailing
