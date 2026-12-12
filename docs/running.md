@@ -205,9 +205,12 @@ to the server's log with the name of the client that asked.
 
 A target that is the server's own Mac (a `"screen"` source) can always be woken, with no
 `wakeMAC`: the server declares user activity to macOS, as a person at the Mac or Apple Remote
-Desktop would, which turns a sleeping display on and ends the screen saver. Input posted by
-software does not do this, and while a display is dark macOS sends no picture of it that could be
-told from a still screen, so the server also wakes the displays by itself when a viewer starts
+Desktop would, which turns a sleeping display on. Input posted by software does not do this, and
+while a display is dark macOS sends no picture of it that could be told from a still screen. A
+screen saver that is already showing is the other way round: declaring user activity leaves it up,
+and so does a moved pointer, but a key press ends it. So when it wakes the displays the server also
+presses Shift if, and only if, a screen saver is on screen (this needs the Accessibility
+permission the server already uses for input). The server wakes the displays by itself when a viewer starts
 watching and when the person in control types or moves the pointer (at most once a second). A
 recording alone never wakes them. After a wake, a display that could not be captured while it
 was dark is tried again within half a second, then at growing intervals, rather than on the

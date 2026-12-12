@@ -372,3 +372,16 @@ func frequency(of samples: [Float]) -> Double {
         #expect(zip(frames, frames.dropFirst()).allSatisfy { $1.ptsMicros - $0.ptsMicros >= 45_000 })
     }
 }
+
+@Suite struct ScreenSaverDetectionTests {
+    static func window(_ owner: String, _ layer: Int) -> [String: Any] { ["kCGWindowOwnerName": owner, "kCGWindowLayer": layer] }
+    // Window lists as measured on macOS 27: the desktop, and the same screen with the screen saver up.
+    @Test func seesTheScreenSaverOnlyWhenLoginwindowIsAboveTheSaverLevel() {
+        let desktop = [Self.window("Window Server", 2147483630), Self.window("Finder", 0), Self.window("loginwindow", 0)]
+        let saver = desktop + [Self.window("loginwindow", 2004), Self.window("loginwindow", 2001)]
+        #expect(!DisplayWake.screenSaverShowing(in: desktop))
+        #expect(DisplayWake.screenSaverShowing(in: saver))
+        #expect(!DisplayWake.screenSaverShowing(in: [Self.window("SomeApp", 2004)]))
+        #expect(!DisplayWake.screenSaverShowing(in: []))
+    }
+}
