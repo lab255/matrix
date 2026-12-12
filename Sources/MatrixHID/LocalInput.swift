@@ -24,6 +24,11 @@ public final class LocalInputLink: HIDLink, DisplaySelecting {
 
     private let displays: [() -> CGDirectDisplayID]
 
+    /// Nothing at the other end lets go of keys when heartbeats stop, so they are only for noticing
+    /// the Accessibility permission come and go: once a second is plenty, and saves the server three
+    /// wake-ups a second for as long as it runs.
+    public var heartbeatInterval: TimeInterval { 1 }
+
     public convenience init(displayID: CGDirectDisplayID) { self.init(displays: [{ displayID }]) }
 
     /// - Parameter displays: one per display of the target, in configuration order. Each is asked
@@ -49,7 +54,7 @@ public final class LocalInputLink: HIDLink, DisplaySelecting {
     }
 
     public func write(_ data: Data) {
-        // Heartbeats arrive four times a second; notice a permission granted or revoked within a second.
+        // Heartbeats arrive once a second; notice a permission granted or revoked within a second or two.
         let now = DispatchTime.now()
         if now.uptimeNanoseconds - trustedCheckedAt.uptimeNanoseconds > 1_000_000_000 {
             trustedCheckedAt = now

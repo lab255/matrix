@@ -120,6 +120,7 @@ function connect(server, token, identity, codecs) {
     localStorage.setItem('matrix.server', JSON.stringify(server));
     sessionStorage.removeItem('matrix.pending'); paired = true;
     targets = welcome.targets;
+    takesRate = (welcome.features ?? []).includes('view.rate');
     const sel = $('targets');
     sel.replaceChildren(...targets.map((t) => new Option(t.name, t.tid)));
     sel.hidden = targets.length < 2;
@@ -155,14 +156,61 @@ function select(t, codecs) {
     return;
   }
   noVideo = false; lastCodecs = codecs;
+  // A new subscription (another target, or a reconnect): it runs, and pauses again if still hidden.
+  clearTimeout(pauseTimer); pauseTimer = null; paused = false;
   subscribe();
+  if (document.hidden) schedulePause();
 }
+
+// ---- a picture nobody can see is not streamed ----
+// A tab in the background (or a minimised window, or a screen that has gone to sleep) would keep
+// the server capturing and encoding, and this page decoding, every frame for nothing. A while after
+// the page is hidden its stream is given up, and asked for again as soon as it is shown; the last
+// picture stays on the canvas meanwhile. The wait keeps a quick look at another tab cheap.
+const PAUSE_AFTER_MS = 3000;
+let paused = false, pauseTimer = null;
+function schedulePause() {
+  if (!pauseTimer && !paused) pauseTimer = setTimeout(pauseVideo, PAUSE_AFTER_MS);
+}
+function pauseVideo() {
+  pauseTimer = null;
+  if (paused || !document.hidden || !target || noVideo) return;
+  paused = true;
+  session?.sendControl({ t: 'unsubscribe', tid: target.tid });
+  stream = null;                                    // frames still in flight are for a stream that is over
+}
+function resumeVideo() {
+  clearTimeout(pauseTimer); pauseTimer = null;
+  if (!paused) return;
+  paused = false;
+  if (target && !noVideo) subscribe();
+}
+
+// ---- a picture only looked at gets fewer frames ----
+// While another window has the keyboard the picture is only being looked at, and 30 frames a
+// second are plenty for that: the server encodes, the network carries and this page decodes half
+// as many. Every frame again as soon as this page is worked in. Servers that say so in their
+// welcome take the request; older ones are not asked.
+const LOOKING_FPS = 30;
+let takesRate = false, askedRate;
+function updateRate() {
+  if (!takesRate || !target || paused || noVideo) return;
+  const wanted = document.hasFocus() ? null : LOOKING_FPS;
+  if (wanted === askedRate) return;
+  askedRate = wanted;
+  session?.sendControl({ t: 'view.rate', tid: target.tid, maxFps: wanted });
+}
+window.addEventListener('focus', updateRate);
+window.addEventListener('blur', updateRate);
 
 /** Ask for the picture of the display chosen (the target's first, unless another was picked). */
 function subscribe() {
+  if (paused) return;                               // asked for again when the page is shown
   const m = { t: 'subscribe', tid: target.tid, codecs: lastCodecs };
   if (display !== null) m.display = display;
   session?.sendControl(m);
+  askedRate = undefined;                            // a fresh subscription: say again what it is worth
+  updateRate();
 }
 
 /** Show what the target offers and what state it is in: its displays, buttons that will work, whether it is recorded. */
@@ -198,8 +246,10 @@ function onControl(m) {
   switch (m.t) {
     case 'stream':
       if (!target || m.tid !== target.tid) break;
+      if (paused) break;                            // the answer to a subscription given up since
       stream = m; needKeyframe = true;
-      canvas.width = m.width; canvas.height = m.height;
+      // Setting the size clears the canvas: only when it changed, so a resumed picture does not blink.
+      if (canvas.width !== m.width || canvas.height !== m.height) { canvas.width = m.width; canvas.height = m.height; }
       canvas.hidden = false; message.hidden = true;
       newDecoder();
       break;
@@ -289,6 +339,7 @@ function paint(frame) {
 setInterval(() => {
   if (!target) return;
   session?.sendControl({ t: 'ping', id: 1, ts: performance.now() * 1000 });      // always: it keeps the latency clock honest
+  if (paused) { setStatus(`${target.name}: paused while this page is hidden`); return; }
   if (noSignal) { setStatus(`${target.name}: no signal`); return; }
   if (!stream) return;
   const ms = latencyCount ? (latencySum / latencyCount).toFixed(1) + ' ms' : '';
@@ -385,7 +436,9 @@ canvas.addEventListener('keyup', (e) => {
   }
 });
 canvas.addEventListener('blur', releaseAll);
-document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { releaseAll(); schedulePause(); } else resumeVideo();
+});
 
 function pointer(e) {
   if (document.pointerLockElement === canvas) {

@@ -177,15 +177,56 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     var otherInControl: Bool { heldByOther && !haveControl }
 
     private func subscribe(_ t: TargetInfo) {
+        // Out of sight: nothing is asked for until it can be seen again (`visibilityChanged`).
+        guard !pause.paused else { return }
         // A display is only named once one was chosen: without, the server shows the first.
         let display = t.displays?.first { $0.id == chosenDisplay[t.id] }?.id
         client?.send(.subscribe(Subscribe(tid: t.tid, codecs: [.hevc422, .hevc, .h264], display: display)))
+    }
+
+    // MARK: pausing what cannot be seen
+
+    /// Whether the stream is given up because the picture is out of sight (see `VideoPause`).
+    private var pause = VideoPause()
+    var videoPaused: Bool { pause.paused }
+    /// Test hooks that count frames (`--exit-after`), or `--keep-streaming`, keep every picture running.
+    static let pausesHiddenVideo = opt("exit-after") == nil && !args.contains("--keep-streaming")
+
+    /// Whether the picture can be seen right now: called on every change the app hears of, and
+    /// once a second besides. Gives up the stream a while after it went out of sight, and asks for
+    /// it again as soon as it is back.
+    func visibilityChanged(_ visible: Bool) {
+        guard ViewerSession.pausesHiddenVideo, isIn, let t = target else { return }
+        switch pause.update(visible: visible, now: Date()) {
+        case .pause?:
+            // The last picture stays up behind it; what the server keeps (control, sound) is untouched.
+            client?.send(.unsubscribe(TargetRef(tid: t.tid)))
+            client?.queue.async { self.dropGrab() }
+        case .resume?:
+            subscribe(t)
+        case nil: break
+        }
+    }
+
+    /// The server takes `view.rate` (said in its welcome), and the rate last asked of it for the
+    /// target on show (`.some(nil)`: every frame; nil: nothing asked yet on this target).
+    private var serverTakesRate = false
+    private var askedRate: Double??
+
+    /// Ask the server for as many frames a second as the picture is worth now (see `FrameRatePolicy`).
+    func frameRateChanged(inFront: Bool, lowPower: Bool) {
+        guard ViewerSession.pausesHiddenVideo, serverTakesRate, isIn, let t = target else { return }
+        let wanted = FrameRatePolicy.wanted(inFront: inFront, lowPower: lowPower)
+        guard askedRate != .some(wanted) else { return }
+        askedRate = .some(wanted)
+        client?.send(.viewRate(ViewRate(tid: t.tid, maxFps: wanted)))
     }
 
     /// Show another display of the target on show.
     func showDisplay(_ id: String) {
         guard let t = target, let d = t.displays?.first(where: { $0.id == id }), d.id != currentDisplay?.id else { return }
         chosenDisplay[t.id] = id
+        pause.reset()
         noSignal = d.video == nil; noSignalText = nil; pictureSeen = false
         client?.queue.async {
             // Nothing of the old display stays up: a pointer position means something else on the new one.
@@ -328,6 +369,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     func welcomed(_ w: Welcome) {
         let reconnected = reconnectAttempt > 0
         serverName = w.server; displayName = w.server
+        serverTakesRate = w.supports(ViewRate.feature); askedRate = nil
         failure = nil; awaitingCode = false; reconnectAttempt = 0; retryAt = nil; pictureSeen = false
         view.setAccessibilityLabel("Screen of \(w.server)")
         // How this Mac's picture was last scaled.
@@ -363,6 +405,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         setAudio(false, byUser: false)
         setPointerCapture(false); view.resetInputState(); view.hidesCursor = false
         target = t; haveControl = false; heldByOther = t.controller != nil
+        pause.reset()                                                          // a new subscription follows
+        askedRate = nil                                                        // and this target has not been asked for a rate
         noSignal = watchedVideo == nil; noSignalText = nil
         pendingPaste = nil; typing = nil; pictureSeen = false; announcedState = nil
         stats = StreamStats(); announcedPowerStep = t.powerStep; streamLine = ""
@@ -1049,7 +1093,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     // MARK: screenshots and text
 
     /// There is a picture to take a still of.
-    var canCapture: Bool { isIn && target != nil && !noSignal && pictureSeen }
+    var canCapture: Bool { isIn && target != nil && !noSignal && pictureSeen && !pause.paused }
     /// For the test hooks: the picture has arrived.
     var hasPicture: Bool { pictureSeen }
 
@@ -1353,6 +1397,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             DispatchQueue.main.async {
                 if fps > 0 { self.noSignal = false; self.noSignalText = nil }
                 guard self.isIn else { return }             // dropped since this second's count was taken
+                guard !self.pause.paused else { return }    // out of sight: the last figures stand until it is back
                 self.pictureSeen = seen
                 self.refreshStatus()
                 // "No signal" stays up for as long as it is true; a still screen (0 fps) is something else.
