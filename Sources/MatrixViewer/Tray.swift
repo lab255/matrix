@@ -27,6 +27,7 @@ final class TrayController: NSObject, NSMenuDelegate {
         item = i
         updateIcon()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.updateIcon() }
+        timer?.tolerance = 0.5              // it runs all day: let macOS fold it in with other wake-ups
     }
 
     /// The sharing state, as the icon and the menu's first line show it.

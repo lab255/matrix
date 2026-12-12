@@ -182,6 +182,13 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         app.selectionChanged(self)
         // Once the keyboard has settled where it is going (the picture hears of it a moment later).
         if case .session(let s) = item { DispatchQueue.main.async { if self.selectedSession === s { s.cameOnShow() } } }
+        app.updateVideoVisibility()
+    }
+
+    /// Whether a Mac's picture can be seen: it is the one selected, and the window is on screen,
+    /// not minimised, and not wholly covered.
+    func isOnShow(_ s: ViewerSession) -> Bool {
+        selectedSession === s && window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
     }
 
     /// The keyboard goes to the Mac on show (it can be got back with ⌃⌥⌘).

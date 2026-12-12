@@ -86,6 +86,18 @@ public final class VideoEncoder {
         if let s { VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitsPerSecond as CFNumber) }
     }
 
+    /// Encode at most one frame per this many microseconds (0: every frame offered), going by the
+    /// frames' timestamps, for viewers who have no use for the full rate (see `ViewRate`). Unlike
+    /// `frameDivisor`, which counts frames, it never passes over a frame that comes after a quiet
+    /// spell, so a source that only sends frames when something changes still has its last change
+    /// encoded. Safe to call from any thread.
+    public var minimumInterval: UInt64 {
+        get { lock.lock(); defer { lock.unlock() }; return interval }
+        set { lock.lock(); interval = newValue; lock.unlock() }
+    }
+    private var interval: UInt64 = 0
+    private var lastEncodedPts: UInt64?
+
     /// Make the next encoded frame a keyframe. Safe to call from any thread.
     public func requestKeyframe() { lock.lock(); wantKeyframe = true; lock.unlock() }
 
@@ -98,6 +110,9 @@ public final class VideoEncoder {
         if skippable && !wantKeyframe { lock.unlock(); return }
         offered += 1
         if divisor > 1 && offered % divisor != 0 && !wantKeyframe { lock.unlock(); return }
+        // A tenth of the interval to spare, so frames arriving on a slightly uneven clock are not halved again.
+        if interval > 0 && !wantKeyframe, let last = lastEncodedPts, ptsMicros >= last, ptsMicros - last < interval - interval / 10 { lock.unlock(); return }
+        lastEncodedPts = ptsMicros
         let key = wantKeyframe; wantKeyframe = false
         lock.unlock()
         let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil

@@ -98,9 +98,24 @@ public struct Welcome: Codable, Equatable, Sendable {
     public var clientId: String
     public var tenant: String
     public var targets: [TargetInfo]
-    public init(v: Int = MatrixVersion.proto, server: String, clientId: String, tenant: String, targets: [TargetInfo]) {
-        self.v = v; self.server = server; self.clientId = clientId; self.tenant = tenant; self.targets = targets
+    /// Optional messages this server understands, so that a client sends them only to one that
+    /// does (an older server refuses a message it cannot decode). Absent from older servers.
+    public var features: [String]?
+    public init(v: Int = MatrixVersion.proto, server: String, clientId: String, tenant: String, targets: [TargetInfo], features: [String]? = nil) {
+        self.v = v; self.server = server; self.clientId = clientId; self.tenant = tenant; self.targets = targets; self.features = features
     }
+    public func supports(_ feature: String) -> Bool { features?.contains(feature) == true }
+}
+
+/// Client to server: how many frames a second this client has use for on a target, now. A picture
+/// in a window at the back, or on a Mac saving power, needs fewer than one being worked in; the
+/// server encodes (and where it can, captures) no more often than its viewers want. Nil: as many
+/// as there are. Only sent to servers whose `welcome` lists `ViewRate.feature`.
+public struct ViewRate: Codable, Equatable, Sendable {
+    public static let feature = "view.rate"
+    public var tid: Int
+    public var maxFps: Double?
+    public init(tid: Int, maxFps: Double?) { self.tid = tid; self.maxFps = maxFps }
 }
 
 public struct ErrorInfo: Codable, Equatable, Sendable {
@@ -283,6 +298,7 @@ public enum ControlMessage: Equatable, Sendable {
     case audioUnsubscribe(TargetRef)
     case power(PowerAction)
     case record(RecordRequest)
+    case viewRate(ViewRate)
     // server -> client
     case audio(AudioInfo)
     case audioEnd(TargetRef)
@@ -314,7 +330,7 @@ public enum ControlMessage: Equatable, Sendable {
         case .clipboardSet: return "clipboard.set"
         case .audioSubscribe: return "audio.subscribe"; case .audioUnsubscribe: return "audio.unsubscribe"
         case .audio: return "audio"; case .audioEnd: return "audio.end"
-        case .power: return "power"; case .record: return "record"
+        case .power: return "power"; case .record: return "record"; case .viewRate: return "view.rate"
         case .error: return "error"; case .ping: return "ping"; case .pong: return "pong"
         }
     }
@@ -343,6 +359,7 @@ extension ControlMessage: Codable {
         case .audio(let p): try p.encode(to: encoder)
         case .power(let p): try p.encode(to: encoder)
         case .record(let p): try p.encode(to: encoder)
+        case .viewRate(let p): try p.encode(to: encoder)
         case .controlRequest(let p): try p.encode(to: encoder)
         case .paste(let p): try p.encode(to: encoder)
         case .videoAck(let p): try p.encode(to: encoder)
@@ -391,6 +408,7 @@ extension ControlMessage: Codable {
         case "audio.end": self = .audioEnd(try TargetRef(from: decoder))
         case "power": self = .power(try PowerAction(from: decoder))
         case "record": self = .record(try RecordRequest(from: decoder))
+        case "view.rate": self = .viewRate(try ViewRate(from: decoder))
         case "error": self = .error(try ErrorInfo(from: decoder))
         case "ping": self = .ping(try Ping(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))

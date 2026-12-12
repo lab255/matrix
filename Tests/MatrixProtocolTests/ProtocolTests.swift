@@ -114,6 +114,7 @@ import Foundation
             .audioSubscribe(TargetRef(tid: 1)), .audioUnsubscribe(TargetRef(tid: 1)), .audio(AudioInfo(tid: 1, stream: 9)), .audioEnd(TargetRef(tid: 1)), .power(PowerAction(tid: 1, action: "press")),
             .error(ErrorInfo(code: "unauthorized", message: "not paired")),
             .ping(Ping(id: 1, ts: 12.5)), .pong(Pong(id: 1, ts: 12.5, st: 99)),
+            .viewRate(ViewRate(tid: 1, maxFps: 30)),
         ]
         var names = Set<String>()
         for m in all {
@@ -121,6 +122,16 @@ import Foundation
             names.insert(m.typeName)
         }
         #expect(names.count == all.count)
+    }
+    @Test func aViewRateOfNullMeansEveryFrameAndOldServersSayNothing() throws {
+        let all = ControlMessage.viewRate(ViewRate(tid: 2, maxFps: nil))
+        #expect(try ControlMessage.decodeJSON(all.encodeJSON()) == all)
+        #expect(try ControlMessage.decodeJSON(Data(#"{"t":"view.rate","tid":2,"maxFps":null}"#.utf8)) == all)
+        let old = Welcome(server: "m", clientId: "c1", tenant: "default", targets: [])
+        #expect(!old.supports(ViewRate.feature))
+        let new = Welcome(server: "m", clientId: "c1", tenant: "default", targets: [], features: [ViewRate.feature])
+        #expect(try ControlMessage.decodeJSON(ControlMessage.welcome(new).encodeJSON()) == .welcome(new))
+        #expect(new.supports(ViewRate.feature))
     }
     @Test func unknownTypeThrows() {
         #expect(throws: DecodingError.self) { try ControlMessage.decodeJSON(Data(#"{"t":"nope"}"#.utf8)) }

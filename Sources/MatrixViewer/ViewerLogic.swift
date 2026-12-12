@@ -490,3 +490,52 @@ enum RecognisedText {
         return rows.map { $0.sorted { $0.box.minX < $1.box.minX }.map(\.text).joined(separator: "  ") }
     }
 }
+
+/// Video for a picture nobody can see is stopped. A Mac that is not the one on show in its
+/// window, a window that is minimised, hidden or covered, and a screen that has gone to sleep all
+/// still cost a capture, an encoder and a network stream on the server and a decoder here, every
+/// frame, for nothing. Once a picture has been out of sight for `delay` seconds its stream is
+/// given up (the server stops capturing if nobody else watches), and asked for again the moment
+/// it can be seen; the last picture stays up meanwhile. The delay keeps a quick look elsewhere
+/// (⌘Tab and back, a glance at another Mac) from costing a new keyframe each time.
+struct VideoPause: Equatable {
+    static let delay: TimeInterval = 3
+    enum Action: Equatable { case pause, resume }
+
+    private(set) var paused = false
+    private var hiddenSince: Date?
+
+    /// Say whether the picture can be seen now; returns what to do about it, if anything.
+    mutating func update(visible: Bool, now: Date) -> Action? {
+        if visible {
+            hiddenSince = nil
+            guard paused else { return nil }
+            paused = false
+            return .resume
+        }
+        guard !paused else { return nil }
+        let since = hiddenSince ?? now
+        hiddenSince = since
+        guard now.timeIntervalSince(since) >= VideoPause.delay else { return nil }
+        paused = true
+        return .pause
+    }
+
+    /// A new subscription has just been asked for (another target, a reconnect): it is running.
+    mutating func reset() { paused = false; hiddenSince = nil }
+}
+
+/// How many frames a second a picture on show is worth (see `ViewRate`). The one being worked in
+/// gets every frame the server has. One that is only being looked at (another app or window has
+/// the keyboard) moves smoothly enough at 30, and saves the server encoding, the network carrying
+/// and this Mac decoding half of them. In Low Power Mode both halve again.
+enum FrameRatePolicy {
+    /// Nil: every frame.
+    static func wanted(inFront: Bool, lowPower: Bool) -> Double? {
+        switch (inFront, lowPower) {
+        case (true, false): return nil
+        case (false, false), (true, true): return 30
+        case (false, true): return 15
+        }
+    }
+}
