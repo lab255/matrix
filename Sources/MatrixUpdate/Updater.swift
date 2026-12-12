@@ -111,6 +111,10 @@ struct InstallJob: @unchecked Sendable {
     ///   install stands; only the watch over it could not be started).
     func install(_ p: PreparedUpdate, mode: RelaunchMode, arguments: [String], fetch: (URL) throws -> Data) throws -> String? {
         try Installer.checkLocation(appURL)
+        // One install at a time: the helper of the last one may still be watching it start.
+        if let last = try store.read().pending, Date().timeIntervalSince(last.at) < 120 {
+            throw InstallError.failed("Matrix \(last.version) was installed moments ago and is still being checked; try again in a few minutes")
+        }
         // Matrix may have been replaced since this process started (another install, a manual copy).
         let onDisk = NSDictionary(contentsOf: appURL.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
         guard onDisk?["CFBundleShortVersionString"] as? String == version, onDisk?["CFBundleVersion"] as? String == build else {

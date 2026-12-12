@@ -137,7 +137,8 @@ public enum UpdateHelper {
         usleep(1_000_000)
         for p in appProcesses(app) { kill(p, SIGKILL) }
         guard let pending = stillPending() else {
-            recordFailure(store, o.version, problem: nil)
+            // Another install (or a restore) has happened since: this watch is over.
+            log(o, "no install of \(o.version) is pending any more; nothing to restore")
             return .abandoned("no pending record for \(o.version)")
         }
         do {

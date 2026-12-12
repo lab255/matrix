@@ -628,6 +628,15 @@ enum HandZip {
         #expect(!FileManager.default.fileExists(atPath: w.paths.previousApp.path))
     }
 
+    @Test func oneInstallAtATime() throws {
+        let w = try World()
+        try UpdateStore(paths: w.paths).update {
+            $0.pending = PendingInstall(version: "0.9.0", build: 9, from: "0.8.0", fromBuild: "8", appPath: w.app.path, at: Date(), requirement: "", relaunch: true)
+        }
+        #expect(throws: InstallError.self) { try w.job().install(w.prepared, mode: .selftest, arguments: [], fetch: w.serve()) }
+        #expect(FakeApp.version(w.app) == "1.0.0")
+    }
+
     @Test func dropsItWhenMatrixWasReplacedMeanwhile() throws {
         let w = try World()
         try FakeApp.signed(at: w.app, version: "3.0.0", build: "3")

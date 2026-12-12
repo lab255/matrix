@@ -37,7 +37,6 @@ func opt(_ name: String) -> String? {
 }
 // Test hook, development-key builds only: check, install and quit (see `runUpdateHookAndExit`).
 if args.contains("--update-check-and-install") { MainActor.assumeIsolated { runUpdateHookAndExit() } }
-if args.contains(UpdateHelper.selfTestFlag) { MainActor.assumeIsolated { runUpdateSelfTestAndExit() } }
 
 struct SavedServer: Codable, Equatable {
     var host: String; var port: UInt16; var serverKey: String; var tls: Bool?
@@ -1189,6 +1188,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func menuNeedsUpdate(_ menu: NSMenu) { if menu === targetMenu { rebuildTargetMenu() } }
 }
 
+// After an install at quit, the update helper runs the new version this way once (see
+// `runUpdateSelfTestAndExit`). Here, once every global above has its value.
+if args.contains(UpdateHelper.selfTestFlag) { MainActor.assumeIsolated { runUpdateSelfTestAndExit() } }
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let delegate = AppDelegate()
