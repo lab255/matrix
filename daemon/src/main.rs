@@ -8,6 +8,9 @@
 //! NOTE: the framing is unit tested; the HID and clipboard access have not been run against a
 //! real bridge yet.
 
+// Installed builds start at logon; without this Windows opens a console window for them.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod framing;
 
 use std::{

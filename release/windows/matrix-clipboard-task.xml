@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- "Matrix Clipboard" scheduled task, registered by the MSI with `schtasks /Create /XML`
+     (re-encoded as UTF-16 by build.ps1). No trigger: the MSI runs it on demand after an install or
+     upgrade (`schtasks /Run`) to start matrix-clipd.exe again in the sessions of logged-on users,
+     since the install stops it and a SYSTEM install cannot start programs in a user's session.
+     At logon the HKLM Run value starts it. Principal: the Users group, interactive, no elevation. -->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Starts the Matrix clipboard daemon in the sessions of logged-on users after an update.</Description>
+    <URI>\Matrix Clipboard</URI>
+  </RegistrationInfo>
+  <Triggers />
+  <Principals>
+    <Principal id="Users">
+      <GroupId>S-1-5-32-545</GroupId>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Users">
+    <Exec>
+      <Command>%ProgramFiles%\Matrix\matrix-clipd.exe</Command>
+    </Exec>
+  </Actions>
+</Task>
