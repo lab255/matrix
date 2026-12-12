@@ -271,10 +271,44 @@ public final class MatrixServer {
     public var pairingBackoff: [TimeInterval] = PairingThrottle.defaultDelays { didSet { queue.async { self.throttle.delays = self.pairingBackoff } } }
     private var throttle = PairingThrottle()
 
-    private func pairingFailed(_ why: String) {
-        throttle.failed(now: Date())
-        let wait = throttle.blockedUntil.map { max(0, $0.timeIntervalSinceNow) } ?? 0
+    /// A request that ended before any of its code was revealed taught its sender nothing about any
+    /// code, so it does not count towards `throttle`: that would let anyone shut pairing off for
+    /// everyone by asking and walking away. It slows down requests from the same source instead
+    /// (all of a relay's clients share one), which is what limits prompts popping up on this Mac.
+    public var unansweredPairingBackoff: [TimeInterval] = [10, 60, 300, 900] { didSet { queue.async { self.promptThrottles = [:] } } }
+    private var promptThrottles = [String: PairingThrottle]()
+    /// Until when the person at this Mac asked not to be shown pairing requests.
+    private var pairingIgnoredUntil: Date?
+
+    /// Take no pairing requests for a while (the person at this Mac chose to ignore them). Any thread.
+    public func ignorePairingRequests(for seconds: TimeInterval) {
+        queue.async {
+            self.pairingIgnoredUntil = Date().addingTimeInterval(seconds)
+            self.log("pairing requests ignored for \(Int(seconds / 60)) minutes, as asked on this Mac")
+        }
+    }
+
+    private func pairingFailed(_ why: String, source: String, codeRevealed: Bool) {
+        let now = Date()
+        guard codeRevealed else {
+            var t = promptThrottles[source] ?? PairingThrottle(delays: unansweredPairingBackoff)
+            t.failed(now: now); promptThrottles[source] = t
+            if promptThrottles.count > 1024 { promptThrottles = promptThrottles.filter { $0.value.blockedUntil.map { $0 > now } ?? false } }
+            let wait = t.blockedUntil.map { max(0, $0.timeIntervalSince(now)) } ?? 0
+            log("pairing request ended unanswered (\(why)); next request from \(source) accepted in \(Int(wait.rounded(.up))) s")
+            return
+        }
+        throttle.failed(now: now)
+        let wait = throttle.blockedUntil.map { max(0, $0.timeIntervalSince(now)) } ?? 0
         log("pairing failed (\(why)); \(throttle.failures) in a row, next request accepted in \(Int(wait.rounded(.up))) s")
+    }
+
+    /// Seconds a new pairing request from `source` has to wait, or nil if it is taken now.
+    private func pairingWait(source: String) -> TimeInterval? {
+        let now = Date()
+        let waits = [throttle.wait(now: now), promptThrottles[source]?.wait(now: now),
+                     pairingIgnoredUntil.flatMap { $0 > now ? $0.timeIntervalSince(now) : nil }].compactMap { $0 }
+        return waits.max()
     }
     private var isAdvertised = false
     private let startedAt = Date()
@@ -575,7 +609,11 @@ public final class MatrixServer {
             log("relay: not sending the relay secret over an unencrypted connection; use a wss:// relay address")
         }
         while relayIdle.count < relayPoolSize {
-            let headers = secretIsSafe ? relay.secret.map { [("Authorization", "Bearer \($0)")] } ?? [] : []
+            var headers = secretIsSafe ? relay.secret.map { [("Authorization", "Bearer \($0)")] } ?? [] : []
+            // Every parked connection proves it is this server's, so no one else can park in its room.
+            do { headers += try RelayRoom.hostProofHeaders(identity: store.identity, relayHost: url.host ?? "") } catch {
+                log("relay: cannot sign the proof of this server's key: \(error)"); return
+            }
             let tls = url.scheme == "wss" ? NWProtocolTLS.Options() : nil        // a relay is a public server: verify its certificate
             let connection = NWConnection(to: .url(url), using: Transport.parameters(tls: tls, headers: headers))
             let link = PeerLink(connection: connection, role: .responder, identity: store.identity, queue: queue)
@@ -651,7 +689,7 @@ public final class MatrixServer {
     private func closed(_ session: Session, _ reason: String) {
         guard sessions.removeValue(forKey: session.number) != nil else { return }
         pendingNames[session.number] = nil
-        if let p = pendingPair, p.session === session { p.close(); pendingPair = nil; pairingFailed("request from \(p.key.hex.prefix(12)) withdrawn") }
+        if let p = pendingPair, p.session === session { p.close(); pendingPair = nil; pairingFailed("request from \(p.key.hex.prefix(12)) withdrawn", source: session.source, codeRevealed: p.verifier.started) }
         log("\(session.clientId) disconnected: \(reason)")
         for t in targets {
             unsubscribe(session, t)
@@ -765,9 +803,9 @@ public final class MatrixServer {
         let wantsCode = h.pairRequest == true && (client == nil || (h.proveServer == true && h.pairToken == nil && !admitsWithoutProofForTests))
         if wantsCode, let approve = approvePairing {
             // A new request (not the same client reconnecting to the one on show) waits out the back-off.
-            if pendingPair?.key != key, let wait = throttle.wait(now: Date()) {
+            if pendingPair?.key != key, let wait = pairingWait(source: session.source) {
                 let s = Int(wait.rounded(.up))
-                fail(session, "rate_limited", "too many failed pairing attempts; try again in \(s >= 120 ? "\(s / 60) minutes" : "\(s) seconds")", close: true); return
+                fail(session, "rate_limited", "\(config.name) is not taking pairing requests from here right now; try again in \(s >= 120 ? "\(s / 60) minutes" : "\(s) seconds")", close: true); return
             }
             askToPair(session, key: key, name: name, kind: kind, approve: approve); return
         }
@@ -806,7 +844,7 @@ public final class MatrixServer {
                 guard let self, let p = self.pendingPair, p.key == key, p.code == code else { return }
                 self.pendingPair = nil
                 self.log("pairing with \(name) cancelled on this Mac")
-                self.pairingFailed("cancelled")
+                self.pairingFailed("cancelled", source: p.session.source, codeRevealed: p.verifier.started)
                 self.fail(p.session, "unauthorized", "pairing was cancelled on \(self.config.name)", close: true)
             }
         }
@@ -817,7 +855,7 @@ public final class MatrixServer {
         queue.asyncAfter(deadline: .now() + 180) { [weak self] in
             guard let self, let p = self.pendingPair, p.key == key, p.code == code else { return }
             p.close(); self.pendingPair = nil
-            self.pairingFailed("code expired")
+            self.pairingFailed("code expired", source: p.session.source, codeRevealed: p.verifier.started)
             self.fail(p.session, "unauthorized", "the pairing code expired", close: true)
         }
     }
@@ -834,7 +872,7 @@ public final class MatrixServer {
     private func endPairing(_ why: String) {
         guard let p = pendingPair else { return }
         p.close(); pendingPair = nil
-        pairingFailed(why)
+        pairingFailed(why, source: p.session.source, codeRevealed: p.verifier.started)
     }
 
     private var pendingNames = [Int: String]()
@@ -881,13 +919,13 @@ public final class MatrixServer {
         if let known = authenticate(p.key, session.hello ?? Hello(name: name, kind: session.kind)) {
             // Already paired, and asked for the code only to check this server: as it was, access unchanged.
             log("\(name) checked this server with a code")
-            throttle.succeeded()
+            throttle.succeeded(); promptThrottles[session.source] = nil
             admit(session, known, kind: session.kind); return
         }
         do {
             let record = try store.pair(key: p.key, name: name, tenant: ServerConfig.defaultTenant)
             log("paired new client \(name) (\(p.key.hex.prefix(12))) with a code")
-            throttle.succeeded()
+            throttle.succeeded(); promptThrottles[session.source] = nil
             admit(session, record, kind: session.kind)
         } catch {
             fail(session, "server_error", "the server could not save the pairing", close: true)

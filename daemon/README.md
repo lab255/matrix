@@ -18,5 +18,8 @@ hidraw device, for example with a udev rule:
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", TAG+="uaccess"
 ```
 
+The bridge uses a shared test USB ID (pid.codes 1209:0001), so the daemon also requires the
+product name "Matrix HID Bridge", and sends nothing while more than one device matches.
+
 State: the framing is unit tested (`cargo test`). Clipboard polling and HID output have not been
 run against a real bridge yet. Text only; clipboards larger than 256 kB are skipped.

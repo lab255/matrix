@@ -1,6 +1,8 @@
 // Local stand-in for the Cloudflare relay (worker.js), with the same pairing behaviour.
 // Usage: node local-relay.mjs [port] [--secret s] [--web dir]
 import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+import { verifyHostProof, KEY_HEADER, PROOF_HEADER } from './host-proof.mjs';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { WebSocketServer } from 'ws';
@@ -12,6 +14,8 @@ const secret = opt('secret'), webDir = opt('web');
 // --throttle-mbps n: limit server-to-client forwarding, to imitate a slow path when testing.
 const throttle = Number(opt('throttle-mbps') ?? 0) * 1e6 / 8;      // bytes per second, 0 = unlimited
 const ROUTE = /^\/v1\/(host|client)\/([0-9a-f]{32})$/;
+// The same headers the Matrix server and the Worker send with the browser client.
+const PAGE_HEADERS = { 'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss: ws:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 
 const parked = new Map();          // room -> idle host sockets
@@ -19,7 +23,7 @@ const stats = { hosts: 0, clients: 0, refused: 0, messages: 0, bytes: 0 };
 
 const http = createServer(async (req, res) => {
   const path = normalize(new URL(req.url, 'http://x').pathname);
-  if (path === '/stats') { res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(stats)); return; }
+  if (path === '/stats') { res.writeHead(200, { ...PAGE_HEADERS, 'Content-Type': 'application/json' }).end(JSON.stringify(stats)); return; }
   if (!webDir || path.includes('..') || path.startsWith('/test')) { res.writeHead(404).end('not found\n'); return; }
   try {
     const file = join(webDir, path.endsWith('/') ? path + 'index.html' : path);
@@ -28,12 +32,18 @@ const http = createServer(async (req, res) => {
 });
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
-http.on('upgrade', (req, socket, head) => {
+http.on('upgrade', async (req, socket, head) => {
   const m = new URL(req.url, 'http://x').pathname.match(ROUTE);
   const refuse = (status) => { stats.refused++; socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`); };
   if (!m) return refuse('404 Not Found');
   const [, role, room] = m;
-  if (role === 'host' && secret && req.headers.authorization !== `Bearer ${secret}`) return refuse('403 Forbidden');
+  if (role === 'host') {
+    // As in worker.js: the holder of the room's key, and (with --secret) one of this relay's servers.
+    const given = Buffer.from(req.headers.authorization ?? ''), wanted = Buffer.from(`Bearer ${secret}`);
+    if (secret && (given.length !== wanted.length || !timingSafeEqual(given, wanted))) return refuse('403 Forbidden');
+    const relayHost = req.headers.host ?? '';
+    if (!await verifyHostProof({ key: req.headers[KEY_HEADER], proof: req.headers[PROOF_HEADER], room, host: relayHost })) return refuse('403 Forbidden');
+  }
   let host = null;
   if (role === 'client') {
     const idle = parked.get(room) ?? [];

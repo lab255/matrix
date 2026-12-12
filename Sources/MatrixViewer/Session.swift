@@ -28,7 +28,9 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
     var builder: SampleBufferBuilder?
     var target: TargetInfo?
     var streamInfo: StreamInfo?
-    var haveControl = false { didSet { if haveControl != oldValue { keyboardMoved() } } }
+    var haveControl = false { didSet { if haveControl != oldValue { controlEpoch += 1; keyboardMoved() } } }
+    /// Counts every change of control, so that an offer made while in control can tell it has lapsed.
+    private var controlEpoch = 0
     /// Where macOS's own shortcuts go follows the keyboard and control (see `SystemShortcuts`).
     private func keyboardMoved() { (NSApp.delegate as? AppDelegate)?.updateSystemShortcuts() }
     /// The server's name once it has let this viewer in; empty before and while reconnecting.
@@ -627,8 +629,15 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             pasteResult(r)
         case .clipboard(let c):
             guard haveControl, c.tid == target?.tid else { return }      // never overwrite the Mac's clipboard from a target we are only watching
-            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c.text, forType: .string)
-            flash(HUDMessage(symbol: "doc.on.clipboard", text: "Clipboard copied from \(target?.name ?? displayName)"))
+            // Offered, not written: the target is not trusted with this Mac's clipboard (software on
+            // it could swap a command or an address the person copied here). Copy puts it there.
+            let epoch = controlEpoch, tid = c.tid, text = c.text
+            let preview = String(text.replacingOccurrences(of: "\n", with: " ⏎ ").prefix(80)) + (text.count > 80 ? "…" : "")
+            flash(HUDMessage(symbol: "doc.on.clipboard", text: "\(target?.name ?? displayName) copied \(text.count) characters",
+                             detail: preview, buttons: [.init(title: "Copy") { [weak self] in
+                guard let self, self.haveControl, self.controlEpoch == epoch, self.target?.tid == tid else { return }
+                NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
+            }]), for: 10)
         case .error(let e):
             print("server error: \(e.code): \(e.message)")
             // "busy" before being let in means another viewer is pairing; afterwards it answers a

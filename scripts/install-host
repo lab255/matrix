@@ -23,14 +23,16 @@ agent="$HOME/Library/LaunchAgents/$label.plist"
 tray_label=dev.matrix.tray
 tray_agent="$HOME/Library/LaunchAgents/$tray_label.plist"
 log="$state/server.log"
+links_file="$state/server/pairing-links"   # the service writes its pairing links here, not to the log
 domain="gui/$(id -u)"
 here="$(cd "$(dirname "$0")" && pwd)"
 
-links() {   # wait for the server to print links after the given log line count, then show them
+links() {   # wait for the server to start after the given log line count, then show what it said and its links
   local from=$1
   for i in {1..40}; do
     if tail -n +$((from + 1)) "$log" 2>/dev/null | grep -q '^pid '; then
-      tail -n +$((from + 1)) "$log" | grep -E '^(pair:|web:|targets:|waiting|failed)' || true
+      tail -n +$((from + 1)) "$log" | grep -E '^(targets:|waiting|failed)' || true
+      grep -E '^(pair:|web:)' "$links_file" 2>/dev/null || true
       return 0
     fi
     sleep 0.5
@@ -40,9 +42,10 @@ links() {   # wait for the server to print links after the given log line count,
 
 case "${1:-}" in
   pair)
-    n=0; [[ -f "$log" ]] && n=$(wc -l < "$log")
+    before=$(stat -f %m:%i "$links_file" 2>/dev/null || true)
     launchctl kill SIGUSR1 "$domain/$label"
-    sleep 1; tail -n +$((n + 1)) "$log" | grep -E '^(pair:|web:)'
+    for i in {1..20}; do [[ "$(stat -f %m:%i "$links_file" 2>/dev/null)" != "$before" ]] && break; sleep 0.25; done
+    grep -E '^(pair:|web:)' "$links_file"
     exit 0 ;;
   uninstall)
     launchctl bootout "$domain/$label" 2>/dev/null || true

@@ -86,7 +86,8 @@ public enum Passkey {
         public private(set) var round = 0
         private var failed = false
         /// The server has revealed at least one bit of the code, so this code must not be used again with anyone else.
-        public var started: Bool { round > 0 || pending != nil }
+        /// Stays true after a failure (a wrong opening in the first round still followed a revealed bit).
+        public private(set) var started = false
         public var succeeded: Bool { round == Passkey.rounds && !failed }
 
         public init?(code: String, transcript: Data, clientKeyID: Data, serverKeyID: Data) {
@@ -97,7 +98,7 @@ public enum Passkey {
         /// The client's commitment for this round: the server's bit to send back.
         public func commit(round r: Int, commitment: Data) throws -> Int {
             guard !failed, r == round, round < Passkey.rounds, pending == nil, commitment.count == Passkey.commitmentLength else { failed = true; throw Failure.protocolError }
-            pending = commitment
+            pending = commitment; started = true
             return Passkey.bit(value, round)
         }
 

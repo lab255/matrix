@@ -22,7 +22,7 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
     }
     if let log = opt("log") {       // an app bundle started with `open` has no terminal
         let path = (log as NSString).expandingTildeInPath
-        // The log carries pairing links, which let whoever reads them in: keep it to this user.
+        // The log names clients and addresses (pairing links go to a file of their own): keep it to this user.
         let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
         if fd >= 0 { fchmod(fd, 0o600); close(fd) }
         freopen(path, "a", stdout); freopen(path, "a", stderr)
@@ -142,7 +142,11 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         server.advertisedHost = host
         server.advertise = !args.contains("--no-advertise")
         // Viewers that found this server on the network ask to pair; a person at this Mac answers.
-        if !args.contains("--no-pairing-prompt") { server.approvePairing = PairingPrompt.ask }
+        if !args.contains("--no-pairing-prompt") {
+            server.approvePairing = { [weak server] name, code, dismissed in
+                PairingPrompt.ask(clientName: name, code: code, dismissed: dismissed, ignore: { server?.ignorePairingRequests(for: 15 * 60) })
+            }
+        }
         let port = try server.start()
         print("targets: \(config.targets.map { t in "\(t.id) (\(t.sources.map(\.kind).joined(separator: ", ")))" }.joined(separator: ", "))")
         let recorded = config.targets.filter(\.record).map(\.id)
@@ -154,18 +158,31 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         // --tenant name: the links printed pair clients into that tenant, which then see only its targets.
         let pairTenant = opt("tenant") ?? ServerConfig.defaultTenant
         if !config.targets.contains(where: { $0.tenant == pairTenant }) { print("note: no target belongs to tenant \(pairTenant)") }
+        let logged = opt("log") != nil
+        let linksURL = stateDir.appendingPathComponent("pairing-links")
         func printLinks() {
-            print("pair: matrix://\(host):\(port)?pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))\(config.tls != nil ? "&tls=1" : "")")
+            var lines = [String]()
+            lines.append("pair: matrix://\(host):\(port)?pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))\(config.tls != nil ? "&tls=1" : "")")
             if server.httpPort != 0 {
                 let scheme = config.tls != nil ? "https" : "http"
-                print("web:  \(scheme)://\(host):\(server.httpPort)/#pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))&ws=\(port)")
-                if config.tls == nil { print("      (browsers only run the web client over https or on localhost; see docs/running.md)") }
+                lines.append("web:  \(scheme)://\(host):\(server.httpPort)/#pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))&ws=\(port)")
+                if config.tls == nil { lines.append("      (browsers only run the web client over https or on localhost; see docs/running.md)") }
             }
             if let relay = config.relay, let u = URLComponents(string: relay.url), let rhost = u.host {
                 let secure = u.scheme == "wss"
                 let rport = u.port ?? (secure ? 443 : 80)
-                print("relay pair: matrix://\(rhost):\(rport)/v1/client/\(server.relayRoom)?pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))\(secure ? "&tls=1" : "")")
-                print("relay web:  \(secure ? "https" : "http")://\(rhost)\(u.port.map { ":\($0)" } ?? "")/#pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))&relay=\(server.relayRoom)")
+                lines.append("relay pair: matrix://\(rhost):\(rport)/v1/client/\(server.relayRoom)?pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))\(secure ? "&tls=1" : "")")
+                lines.append("relay web:  \(secure ? "https" : "http")://\(rhost)\(u.port.map { ":\($0)" } ?? "")/#pk=\(pk)&token=\(server.createPairingToken(tenant: pairTenant))&relay=\(server.relayRoom)")
+            }
+            // Run as a service (--log), the links go to a file only this user can read, not to the log:
+            // they let whoever has them in, and logs get read and shared. In a terminal, they are printed.
+            if logged {
+                do {
+                    try PrivateFile.write(Data((lines.joined(separator: "\n") + "\n").utf8), to: linksURL)
+                    print("new pairing links written to \(linksURL.path)")
+                } catch { print("could not write the pairing links to \(linksURL.path): \(error)") }
+            } else {
+                lines.forEach { print($0) }
             }
         }
         printLinks()
@@ -209,14 +226,16 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
 }
 
 /// Shows the pairing code on this Mac's screen with a system alert, which works from a background
-/// process without an app of its own. Its only button cancels; the server takes it down once the
-/// code has been typed into the viewer.
+/// process without an app of its own. Its buttons cancel, or cancel and ignore further requests for
+/// a while (for someone being pestered with them); the server takes it down once the code has been
+/// typed into the viewer. The name is the requester's own claim, and is shown as one.
 enum PairingPrompt {
-    static func ask(clientName: String, code: String, dismissed: @escaping () -> Void) -> (() -> Void) {
+    static func ask(clientName: String, code: String, dismissed: @escaping () -> Void, ignore: @escaping () -> Void) -> (() -> Void) {
         let fields: [CFString: Any] = [
-            kCFUserNotificationAlertHeaderKey: "Pairing code for “\(clientName)”",
-            kCFUserNotificationAlertMessageKey: "Type this code into Matrix on \(clientName) to let it view and control this Mac:\n\n\(code)\n\nThis closes by itself when pairing is done. If you did not ask for this, cancel.",
+            kCFUserNotificationAlertHeaderKey: "Pairing code for a device calling itself “\(clientName)”",
+            kCFUserNotificationAlertMessageKey: "Type this code into Matrix on that device yourself to let it view and control this Mac:\n\n\(code)\n\nNever read or send this code to anyone: whoever has it can control this Mac. This closes by itself when pairing is done. If you did not ask for this, cancel.",
             kCFUserNotificationDefaultButtonTitleKey: "Cancel",
+            kCFUserNotificationAlternateButtonTitleKey: "Ignore Requests for 15 Minutes",
         ]
         var error: Int32 = 0
         guard let n = CFUserNotificationCreate(nil, 0, CFOptionFlags(kCFUserNotificationNoteAlertLevel), &error, fields as CFDictionary) else {
@@ -229,7 +248,9 @@ enum PairingPrompt {
             var response: CFOptionFlags = 0
             _ = CFUserNotificationReceiveResponse(n, 0, &response)
             lock.lock(); let byServer = takenDown; lock.unlock()
-            if !byServer { dismissed() }                   // the person pressed Cancel
+            guard !byServer else { return }
+            if response & 0x3 == CFOptionFlags(kCFUserNotificationAlternateResponse) { ignore() }
+            dismissed()                                    // the person pressed a button
         }
         return {
             lock.lock(); takenDown = true; lock.unlock()

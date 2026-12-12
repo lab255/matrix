@@ -42,6 +42,31 @@ public enum RelayRoom {
     }
 }
 
+extension RelayRoom {
+    /// What a server sends with each connection it parks at a relay, to prove that it holds the key
+    /// its room is named after (relay/host-proof.mjs checks it): headers for the WebSocket upgrade.
+    /// `relayHost` is the relay's host name as in the address the server dials; the proof is only
+    /// good for that relay and room, and for ten minutes either side of `time`.
+    public static func hostProofHeaders(identity: DeviceIdentity, relayHost: String, time: Date = Date()) throws -> [(String, String)] {
+        let seconds = String(Int(time.timeIntervalSince1970))
+        let host = bareHost(relayHost)
+        let room = name(serverKey: identity.keyID)
+        let signed = Data("matrix-relay-host-v1\n\(host)\n\(room)\n\(seconds)".utf8)
+        let signature = try identity.sign(signed, context: hostProofContext)
+        return [("Matrix-Host-Key", identity.publicKey.base64EncodedString()),
+                ("Matrix-Host-Proof", "\(seconds).\(signature.base64EncodedString())")]
+    }
+
+    static let hostProofContext = Data("Matrix relay host".utf8)
+
+    /// A host name without IPv6 brackets, lower case, as both sides sign it.
+    static func bareHost(_ host: String) -> String {
+        var h = host.lowercased()
+        if h.hasPrefix("["), h.hasSuffix("]") { h = String(h.dropFirst().dropLast()) }
+        return h
+    }
+}
+
 extension DeviceIdentity {
     public enum LoadError: Error, CustomStringConvertible {
         case unreadable(String, Error)
