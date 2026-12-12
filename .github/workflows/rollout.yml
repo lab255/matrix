@@ -247,9 +247,14 @@ jobs:
           base="$(tr -d '[:space:]' < release/update-feed-base)"
           for f in next/update-*.json; do
             name="$(basename "$f")"
-            if curl -fsSL --max-time 30 -o "check/anon-$name" "$base/$name" && cmp -s "check/anon-$name" "$f"; then
-              echo "$base/$name: readable without credentials and current"
-            else
-              echo "::warning::$base/$name is not readable without credentials (or not current yet). Installed apps only see this change once the feed is public: see docs/release.md, 'Where the feed is'."
-            fi
+            ok=false
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              if curl -fsSL --max-time 30 -o "check/anon-$name" "$base/$name" && curl -fsSL --max-time 30 -o "check/anon-$name.sig" "$base/$name.sig" \
+                 && cmp -s "check/anon-$name" "$f" && cmp -s "check/anon-$name.sig" "$f.sig"; then
+                ok=true; break
+              fi
+              echo "attempt $attempt: $base/$name is not serving the new manifest without credentials yet"; sleep 15
+            done
+            $ok || { echo "::error::$base/$name does not serve the new manifest without credentials; installed apps do not see this change (docs/release.md, 'Where the feed is')"; exit 1; }
+            echo "$base/$name: readable without credentials and current"
           done

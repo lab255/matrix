@@ -17,8 +17,15 @@ Two workflows do everything: `.github/workflows/release.yml` builds, signs and p
 - Releases are published in this repository with the workflow's own `GITHUB_TOKEN`. There is no
   releases repository and no cross-repository credential. The secrets `RELEASES_REPO_TOKEN` and
   `RELEASES_DEPLOY_KEY` and the variable `RELEASES_REPO` are not used; delete them if they exist.
-- **Open:** this repository is private, so the feed address built into the apps cannot be read
-  without credentials and no installed app can update. See "Where the feed is".
+- This repository is public, so the feed and the installers are readable without credentials.
+  Secret scanning (with non-provider patterns) and push protection are on: a push containing
+  something that looks like a credential is rejected, which is the first thing to check when a push
+  fails.
+- Only `release/keys/update-release.pub` is committed; its private seed exists only as the secret
+  `UPDATE_SIGNING_KEY` (and wherever the owner keeps the backup). `.gitignore` ignores `*.key`,
+  `*.p12`, `*.pfx`, `*.p8`, `*.pem`, `dist/` and `.build/`, and the `gate` job fails any run in which
+  such a file is tracked. The one exception is `release/keys/update-dev.key`, the development key,
+  public on purpose.
 - No workflow run has completed yet.
 
 A release-mode run that lacks something stops in `gate` or `preflight` and names every missing item.
@@ -53,8 +60,8 @@ the pushed tag as a draft, uploads every file the build produced in `dist/releas
 the MSI and its `.sha384`, both manifests with their `.sig` files, `SHA384SUMS`), checks that the
 draft holds exactly those names, and only then publishes it as latest. Drafts are invisible to
 `releases/latest`, so the feed never points at a half-uploaded release. Afterwards it downloads the
-manifests from the latest release and verifies them, and tries the feed address without credentials,
-warning if that fails. A failed attempt leaves a draft; the next attempt replaces it but never
+manifests from the latest release and verifies them, and fetches the feed address without
+credentials, failing if it does not serve them. A failed attempt leaves a draft; the next attempt replaces it but never
 touches a published release.
 
 ## Dry run
@@ -212,15 +219,12 @@ writes `<base>/update-macos.json` into the app's Info.plist, and the Windows job
 `<base>/update-windows-x64.json` into `matrix-updater`. For one build it can be overridden with
 `MATRIX_UPDATE_FEED_BASE=<address>` or `MATRIX_RELEASES_REPO=<owner>/<name>`.
 
-**This repository is private, and the updaters fetch without credentials.** Until that changes, the
-feed address answers 404 to every installed app and nothing updates; the same goes for the installer
-addresses inside the manifests (`…/releases/download/vX.Y.Z/…`). `publish` and `rollout.yml` warn
-about it in every run. Two ways out, to be decided:
-
-- make the repository public: nothing else changes;
-- mirror the release files to a public address: change `release/update-feed-base` to it, and change
-  the `download` address in the `manifests` job of `release.yml` to where the installers are
-  mirrored. Apps already installed keep the address they were built with.
+The updaters fetch without credentials, so this works only while the repository is public (it is).
+`publish` and `rollout.yml` fetch the feed address without credentials at the end of every run and
+fail if it does not serve the new manifests. If the repository is ever made private again, mirror the
+release files to a public address, change `release/update-feed-base` to it, and change the `download`
+address in the `manifests` job of `release.yml` to where the installers are mirrored. Apps already
+installed keep the address they were built with.
 
 `SHA384SUMS` lists the three installers only; the manifests carry their own signatures and change
 with every rollout. Do not turn on immutable releases: rollouts replace the manifest assets of the
@@ -350,6 +354,6 @@ provider with a different subject would cut installed copies off from updates.
 - No Windows client yet; the MSI holds the clipboard daemon and the updater. `Matrix.wxs` and
   `build.ps1` mark where a client executable goes.
 - No Linux packages.
-- No build-provenance attestations: they would be issued for the private source repository and
-  could not be checked by anyone without access to it.
+- No build-provenance attestations. The repository is public now, so they could be added
+  (`actions/attest-build-provenance`); nothing issues them yet.
 - No release notes beyond a fixed text; edit the release on GitHub if needed.
