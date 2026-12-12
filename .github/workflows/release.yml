@@ -3,10 +3,13 @@
 #   tag vX.Y.Z   release signing, notarisation, signed update manifests, published as a GitHub Release
 #                in the public releases repository (vars.RELEASES_REPO, default lab255/matrix-releases).
 #   dispatch     dry run: builds, signs (development by default), makes and verifies manifests, and
-#                keeps everything as workflow artefacts. A dispatch never publishes.
+#                keeps everything as workflow artefacts. A dispatch never publishes. With
+#                -f signing=release it must be dispatched on a v* tag ref (--ref), because the
+#                `release` environment admits v* tags only.
 #
-# Order: gate (no secrets: mode, version, commit is on main, key files) → preflight (secrets present,
-# signing key matches its public key) → macos + windows → manifests → publish (tags only).
+# Order: gate (no secrets: mode, version, tag ref, commit is on main) → preflight (secrets and
+# variables present, key files, signing key matches its public key) → macos + windows → manifests
+# → publish (tag pushes only).
 name: release
 
 on:
@@ -48,8 +51,6 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       build: ${{ steps.resolve.outputs.build }}
       publish: ${{ steps.resolve.outputs.publish }}
-      rollout: ${{ steps.resolve.outputs.rollout }}
-      releases_repo: ${{ steps.resolve.outputs.releases_repo }}
       environment: ${{ steps.resolve.outputs.environment }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,29 +58,25 @@ jobs:
           persist-credentials: false
           fetch-depth: 0   # all branches, for the "commit is on main" check
 
-      - name: Resolve mode, check the commit and the key files
+      - name: Resolve mode and check the commit
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
           RUN_NUMBER: ${{ github.run_number }}
           IN_SIGNING: ${{ inputs.signing }}
           IN_VERSION: ${{ inputs.version }}
-          IN_ROLLOUT: ${{ inputs.rollout }}
-          INITIAL_ROLLOUT: ${{ vars.INITIAL_ROLLOUT }}
-          RELEASES_REPO: ${{ vars.RELEASES_REPO || 'lab255/matrix-releases' }}
-          SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
-          FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
         run: |
           set -euo pipefail
           problems=()
 
           # Only a tag push publishes, and a tag push always signs for release. A dispatch never publishes.
           if [[ "$EVENT_NAME" == push ]]; then
-            signing=release; publish=true; version="${REF_NAME#v}"; rollout="${INITIAL_ROLLOUT:-100}"
+            signing=release; publish=true; version="${REF_NAME#v}"
           else
-            signing="$IN_SIGNING"; publish=false; version="$IN_VERSION"; rollout="${IN_ROLLOUT:-100}"
+            signing="$IN_SIGNING"; publish=false; version="$IN_VERSION"
           fi
           [[ "$signing" == release || "$signing" == development ]] || problems+=("unknown signing mode '$signing'")
           environment=""; [[ "$signing" == release ]] && environment=release
@@ -92,38 +89,19 @@ jobs:
           else
             problems+=("version '$version' is not X.Y.Z")
           fi
-          if ! [[ "$rollout" =~ ^[0-9]+$ ]] || (( rollout > 100 )); then
-            problems+=("rollout '$rollout' is not an integer 0..100 (input rollout, or variable INITIAL_ROLLOUT on tags)")
-          fi
-
-          keyhash() { tr -d '[:space:]' < "$1" | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1; }
-          dev_hash="$(keyhash release/keys/update-dev.pub 2>/dev/null || true)"
 
           if [[ "$signing" == release ]]; then
+            # The release environment admits v* tags only, so release signing runs on a tag ref:
+            # a pushed vX.Y.Z, or a dispatch with --ref <tag> (dry run).
+            [[ "$REF" == refs/tags/v* ]] \
+              || problems+=("release signing must run on a v* tag ref (the 'release' environment admits only those); dispatch with: gh workflow run release.yml --ref <tag> -f signing=release")
             # Release credentials are only ever used on commits that are on main.
             if ! git rev-parse --verify -q origin/main > /dev/null; then
               problems+=("origin/main is not available to check the commit against")
             elif ! git merge-base --is-ancestor "$COMMIT" origin/main; then
               problems+=("commit $COMMIT is not on main; release signing only builds commits that are on main")
             fi
-            # Public keys: present, one line of base64, and never the development key.
-            [[ -s release/keys/update-release.pub ]] \
-              || problems+=("file release/keys/update-release.pub is missing (create the pair with 'matrix-release keygen', commit the public half, store the private half as UPDATE_SIGNING_KEY)")
-            for f in $(printf '%s\n' release/keys/update-release.pub "$SIGNING_PUB" "$FEED_PUB" | sort -u); do
-              if [[ ! -s "$f" ]]; then
-                [[ "$f" == release/keys/update-release.pub ]] || problems+=("file $f (variable UPDATE_SIGNING_PUBLIC_KEY_FILE or UPDATE_FEED_PUBLIC_KEY_FILE) is missing")
-                continue
-              fi
-              if [[ "$(tr -d '[:space:]' < "$f" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" != 2592 ]]; then
-                problems+=("$f is not a base64 ML-DSA-87 public key (2592 bytes)")
-              elif [[ -n "$dev_hash" && "$(keyhash "$f")" == "$dev_hash" ]]; then
-                problems+=("$f is the DEVELOPMENT public key; a release must never trust or be verified with it")
-              fi
-            done
           else
-            for f in release/keys/update-dev.pub release/keys/update-dev.key; do
-              [[ -s "$f" ]] || problems+=("file $f is missing (the committed development update key pair)")
-            done
             {
               echo '## DEVELOPMENT BUILD: NOTHING PRODUCED BY THIS RUN IS DISTRIBUTABLE'
               echo
@@ -146,39 +124,39 @@ jobs:
             echo "version=$version"
             echo "build=$RUN_NUMBER"
             echo "publish=$publish"
-            echo "rollout=$rollout"
-            echo "releases_repo=$RELEASES_REPO"
             echo "environment=$environment"
           } >> "$GITHUB_OUTPUT"
-          echo "mode=$signing version=$version build=$RUN_NUMBER publish=$publish rollout=$rollout repo=$RELEASES_REPO commit=$COMMIT"
-          {
-            echo
-            echo "| signing | version | build | publish | rollout | releases repository | commit |"
-            echo "|---|---|---|---|---|---|---|"
-            echo "| $signing | $version | $RUN_NUMBER | $publish | $rollout | $RELEASES_REPO | $COMMIT |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "mode=$signing version=$version build=$RUN_NUMBER publish=$publish ref=$REF commit=$COMMIT"
 
   preflight:
     name: preflight (secrets)
     needs: gate
     runs-on: ubuntu-latest
-    # Release-mode runs read the `release` environment's secrets; development runs use no environment.
+    # Release-mode runs read the `release` environment's secrets and variables; development runs use
+    # no environment (repository variables and defaults only).
     environment: ${{ needs.gate.outputs.environment }}
     outputs:
-      notary: ${{ steps.secrets.outputs.notary }}
+      notary: ${{ steps.check.outputs.notary }}
+      rollout: ${{ steps.check.outputs.rollout }}
+      releases_repo: ${{ steps.check.outputs.releases_repo }}
     env:
       SIGNING: ${{ needs.gate.outputs.signing }}
       VERSION: ${{ needs.gate.outputs.version }}
       PUBLISH: ${{ needs.gate.outputs.publish }}
-      RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      BUILD: ${{ needs.gate.outputs.build }}
+      COMMIT: ${{ github.sha }}
+      IN_ROLLOUT: ${{ inputs.rollout }}
+      INITIAL_ROLLOUT: ${{ vars.INITIAL_ROLLOUT }}
+      RELEASES_REPO: ${{ vars.RELEASES_REPO || 'lab255/matrix-releases' }}
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+      FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check every secret
-        id: secrets
+      - name: Check every secret, variable and key file
+        id: check
         env:
           # Secrets are only tested for being non-empty; their values are never printed.
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -189,20 +167,36 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
         run: |
           set -euo pipefail
           problems=()
           notary=none
+          if [[ "$PUBLISH" == true ]]; then rollout="${INITIAL_ROLLOUT:-100}"; else rollout="${IN_ROLLOUT:-100}"; fi
+          if ! [[ "$rollout" =~ ^[0-9]+$ ]] || (( rollout > 100 )); then
+            problems+=("rollout '$rollout' is not an integer 0..100 (input rollout, or variable INITIAL_ROLLOUT on tags)")
+          fi
+
+          keyhash() { tr -d '[:space:]' < "$1" | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1; }
+          dev_hash="$(keyhash release/keys/update-dev.pub 2>/dev/null || true)"
+
           if [[ "$SIGNING" == release ]]; then
-            required=(MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD WINDOWS_CERTIFICATE_PFX WINDOWS_CERTIFICATE_PASSWORD UPDATE_SIGNING_KEY)
-            [[ "$PUBLISH" == true ]] && required+=(RELEASES_REPO_TOKEN)
-            for name in "${required[@]}"; do
+            for name in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET UPDATE_SIGNING_KEY; do
               [[ -n "${!name:-}" ]] || problems+=("secret $name is empty or missing")
             done
+            for name in AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE; do
+              [[ -n "${!name:-}" ]] || problems+=("variable $name is empty or missing")
+            done
+            if [[ "$PUBLISH" == true && -z "${RELEASES_REPO_TOKEN:-}" ]]; then
+              problems+=("secret RELEASES_REPO_TOKEN is empty or missing (needed to publish)")
+            fi
 
             # Notarisation: exactly one complete credential set; the macOS job uses what this decides.
             api=(APPSTORE_CONNECT_API_KEY_P8 APPSTORE_CONNECT_KEY_ID APPSTORE_CONNECT_ISSUER_ID)
@@ -219,8 +213,23 @@ jobs:
               notary=appleid
               (( ${#api_missing[@]} == 3 )) || echo "::warning::incomplete App Store Connect API key secrets are ignored; the Apple ID is used"
             else
-              problems+=("no complete notarisation credential set: App Store Connect API key set is missing ${api_missing[*]}; Apple ID set is missing ${aid_missing[*]}")
+              problems+=("no complete notarisation credential set: secrets ${aid_missing[*]} (Apple ID set), or ${api_missing[*]} (App Store Connect API key set)")
             fi
+
+            # Public keys: present, ML-DSA-87 size, and never the development key.
+            [[ -s release/keys/update-release.pub ]] \
+              || problems+=("file release/keys/update-release.pub is missing (create the pair with 'matrix-release keygen', commit the public half, store the private half as UPDATE_SIGNING_KEY)")
+            for f in $(printf '%s\n' release/keys/update-release.pub "$SIGNING_PUB" "$FEED_PUB" | sort -u); do
+              if [[ ! -s "$f" ]]; then
+                [[ "$f" == release/keys/update-release.pub ]] || problems+=("file $f (variable UPDATE_SIGNING_PUBLIC_KEY_FILE or UPDATE_FEED_PUBLIC_KEY_FILE) is missing")
+                continue
+              fi
+              if [[ "$(tr -d '[:space:]' < "$f" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" != 2592 ]]; then
+                problems+=("$f is not a base64 ML-DSA-87 public key (2592 bytes)")
+              elif [[ -n "$dev_hash" && "$(keyhash "$f")" == "$dev_hash" ]]; then
+                problems+=("$f is the DEVELOPMENT public key; a release must never trust or be verified with it")
+              fi
+            done
 
             # A tag must be higher than what the releases repository serves as latest (checked again under the publish lock).
             if [[ "$PUBLISH" == true ]]; then
@@ -244,6 +253,10 @@ jobs:
                 echo "::warning::$RELEASES_REPO not reachable (HTTP $code); version order checked again before publishing"
               fi
             fi
+          else
+            for f in release/keys/update-dev.pub release/keys/update-dev.key; do
+              [[ -s "$f" ]] || problems+=("file $f is missing (the committed development update key pair)")
+            done
           fi
 
           if (( ${#problems[@]} > 0 )); then
@@ -252,8 +265,18 @@ jobs:
             { echo "## Preflight failed ($SIGNING mode)"; for p in "${problems[@]}"; do echo "- $p"; done; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo "notary=$notary" >> "$GITHUB_OUTPUT"
-          echo "secrets complete ($SIGNING mode); notarisation: $notary"
+          {
+            echo "notary=$notary"
+            echo "rollout=$rollout"
+            echo "releases_repo=$RELEASES_REPO"
+          } >> "$GITHUB_OUTPUT"
+          echo "preflight complete ($SIGNING mode); notarisation: $notary; rollout $rollout; releases repository $RELEASES_REPO"
+          {
+            echo
+            echo "| signing | version | build | publish | rollout | releases repository | commit |"
+            echo "|---|---|---|---|---|---|---|"
+            echo "| $SIGNING | $VERSION | $BUILD | $PUBLISH | $rollout | $RELEASES_REPO | $COMMIT |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build matrix-release
         if: needs.gate.outputs.signing == 'release'
@@ -287,7 +310,7 @@ jobs:
       MATRIX_VERSION: ${{ needs.gate.outputs.version }}
       MATRIX_BUILD: ${{ needs.gate.outputs.build }}
       MATRIX_SIGNING: ${{ needs.gate.outputs.signing }}
-      MATRIX_RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      MATRIX_RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       NOTARY: ${{ needs.preflight.outputs.notary }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -398,7 +421,7 @@ jobs:
       MATRIX_VERSION: ${{ needs.gate.outputs.version }}
       MATRIX_BUILD: ${{ needs.gate.outputs.build }}
       MATRIX_SIGNING: ${{ needs.gate.outputs.signing }}
-      MATRIX_RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      MATRIX_RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       WIX_VERSION: '5.0.2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -431,15 +454,54 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'wix install failed' }
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:USERPROFILE '.dotnet\tools')
 
-      # The signing secrets are only in the two signing steps; staging, WiX and the final checks
-      # run without them.
+      # Release signing: Azure Trusted Signing, set up exactly as in OpenBook's release workflow.
+      - name: Install Azure Trusted Signing CLI
+        if: needs.gate.outputs.signing == 'release'
+        shell: bash
+        run: |
+          # Upstream renamed it artifact-signing-cli; 0.9.0 is pinned and its flags verified.
+          cargo install --locked trusted-signing-cli --version 0.9.0
+
+      - name: Resolve Windows signing tools
+        if: needs.gate.outputs.signing == 'release'
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Where-Object { $_.Directory.Parent.Name -match '^\d+(\.\d+)+$' } | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            Write-Error "signtool.exe not found"
+            exit 1
+          }
+          "SIGNTOOL_PATH=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Seed pinned Azure Trusted Signing dlib
+        if: needs.gate.outputs.signing == 'release'
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP "Microsoft.Trusted.Signing.Client.1.0.95.zip"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client/1.0.95" -OutFile $package
+          $expectedSha256 = "3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f"
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 $package).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            Write-Error "Trusted Signing dlib SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+            exit 1
+          }
+          $destination = Join-Path $env:USERPROFILE ".trusted-signing-cli\lib"
+          New-Item -ItemType Directory -Path $destination -Force | Out-Null
+          Expand-Archive -LiteralPath $package -DestinationPath $destination -Force
+
+      # The Azure credentials are only in the two signing steps; staging, WiX and the final checks
+      # run without them. The Azure CLI login made by trusted-signing-cli lives in AZURE_CONFIG_DIR,
+      # which the always() step below removes.
       - name: Stage the executables
         run: ./release/windows/build.ps1 -Phase stage -Mode $env:MATRIX_SIGNING -Version $env:MATRIX_VERSION
 
       - name: Sign the executables
         env:
-          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_TENANT_ID: ${{ needs.gate.outputs.signing == 'release' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ needs.gate.outputs.signing == 'release' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ needs.gate.outputs.signing == 'release' && secrets.AZURE_CLIENT_SECRET || '' }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_CONFIG_DIR: ${{ runner.temp }}\azure-signing
         run: |
           $files = @(Get-ChildItem dist/windows-stage/bin/*.exe | ForEach-Object FullName)
           ./release/windows/sign.ps1 -Mode $env:MATRIX_SIGNING -Files $files -DevCertificatePfx dist/windows-stage/dev-signing.pfx
@@ -449,9 +511,18 @@ jobs:
 
       - name: Sign the MSI
         env:
-          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_TENANT_ID: ${{ needs.gate.outputs.signing == 'release' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ needs.gate.outputs.signing == 'release' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ needs.gate.outputs.signing == 'release' && secrets.AZURE_CLIENT_SECRET || '' }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_CONFIG_DIR: ${{ runner.temp }}\azure-signing
         run: ./release/windows/sign.ps1 -Mode $env:MATRIX_SIGNING -Files "dist/windows-stage/Matrix-$($env:MATRIX_VERSION)-windows-x64.msi" -DevCertificatePfx dist/windows-stage/dev-signing.pfx
+
+      - name: Remove Azure signing credentials
+        if: always()
+        run: Remove-Item -LiteralPath "${{ runner.temp }}\azure-signing" -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Verify signatures and finish
         run: ./release/windows/build.ps1 -Phase finish -Mode $env:MATRIX_SIGNING -Version $env:MATRIX_VERSION
@@ -474,8 +545,8 @@ jobs:
       BUILD: ${{ needs.gate.outputs.build }}
       SIGNING: ${{ needs.gate.outputs.signing }}
       PUBLISH: ${{ needs.gate.outputs.publish }}
-      ROLLOUT: ${{ needs.gate.outputs.rollout }}
-      RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      ROLLOUT: ${{ needs.preflight.outputs.rollout }}
+      RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -602,7 +673,7 @@ jobs:
 
   publish:
     name: publish to the releases repository
-    needs: [gate, manifests]
+    needs: [gate, preflight, manifests]
     # Tag pushes only, and only release signing (the gate makes publish=true imply signing=release;
     # this condition and the artefact name repeat it).
     if: needs.gate.outputs.publish == 'true' && needs.gate.outputs.signing == 'release' && github.event_name == 'push'
@@ -615,7 +686,7 @@ jobs:
     env:
       VERSION: ${{ needs.gate.outputs.version }}
       BUILD: ${{ needs.gate.outputs.build }}
-      RELEASES_REPO: ${{ needs.gate.outputs.releases_repo }}
+      RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
       FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
     steps:

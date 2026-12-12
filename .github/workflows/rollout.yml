@@ -5,7 +5,12 @@
 #   halt         release.rollout := 0 (nobody is offered the release; manual checks still are)
 #   rollback     release := previous, previous := null, revoked += the bad version, rollout 100
 # then re-signs with UPDATE_SIGNING_KEY, verifies, and swaps the assets in place. It first completes
-# or undoes a swap that an earlier run left half done. Run it from main.
+# or undoes a swap that an earlier run left half done.
+#
+# The `release` environment admits v* tags only, so dispatch this on a release tag, normally the
+# latest one:   gh workflow run rollout.yml --ref vX.Y.Z -f action=... (docs/release.md)
+# The workflow file that runs is the one in that tag. A secretless gate job first checks that the
+# tag's commit is on main.
 name: rollout
 
 on:
@@ -36,9 +41,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  gate:
+    name: gate (no secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # all branches, for the "commit is on main" check
+
+      - name: Check the ref and the commit
+        env:
+          REF: ${{ github.ref }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          problems=()
+          [[ "$REF" == refs/tags/v* ]] \
+            || problems+=("dispatch rollout.yml on a release tag (gh workflow run rollout.yml --ref vX.Y.Z ...); the 'release' environment admits v* tags only, and $REF is not one")
+          if ! git rev-parse --verify -q origin/main > /dev/null; then
+            problems+=("origin/main is not available to check the commit against")
+          elif ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            problems+=("commit $COMMIT of $REF is not on main")
+          fi
+          if (( ${#problems[@]} > 0 )); then
+            for p in "${problems[@]}"; do echo "::error::$p"; done
+            exit 1
+          fi
+          echo "$REF ($COMMIT) is a tag on main"
+
   rollout:
-    # The release environment's secrets are only used from main.
-    if: github.ref == 'refs/heads/main'
+    needs: gate
     runs-on: ubuntu-latest
     environment: release
     env:

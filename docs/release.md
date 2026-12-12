@@ -3,9 +3,28 @@
 Two workflows do everything: `.github/workflows/release.yml` builds, signs and publishes;
 `.github/workflows/rollout.yml` changes what the update feed offers after a release.
 
-**Current state: the `release` environment, its secrets, the repository rules below and
-`release/keys/update-release.pub` do not exist yet.** Until they do, only development dry runs work.
-A release-mode run stops in `gate` or `preflight` with the list of what is missing.
+## Current state (GitHub side)
+
+- Environment `release` exists. Deployment policy: `v*` tags only. No required reviewers (the
+  repository's plan rejects them with HTTP 422).
+- Releases repository `lab255/matrix-releases` exists and is public; the environment variable
+  `RELEASES_REPO` is set to it.
+- Environment secrets present: `MACOS_CERTIFICATE_P12` (Developer ID Application: Lab255 Private
+  Limited (CPSYSMAZTA)), `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`,
+  `APPLE_TEAM_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`.
+- Environment variables present: `RELEASES_REPO`, `AZURE_SIGNING_ENDPOINT`
+  (`https://eus.codesigning.azure.net`), `AZURE_SIGNING_ACCOUNT` (`Lab255`), `AZURE_SIGNING_PROFILE`
+  (`Lab255`).
+- `release/keys/update-release.pub` is committed.
+- **Still missing:** the secrets `UPDATE_SIGNING_KEY` (every release-mode run stops in `preflight`
+  until it is set) and `RELEASES_REPO_TOKEN` (needed only by tag pushes, which publish).
+
+A release-mode run that lacks something stops in `gate` or `preflight` and names every missing item.
+
+Because the environment admits `v*` tags only, everything that uses it runs on a tag ref: tag pushes,
+release-signed dry runs (dispatched with `--ref <tag>`) and `rollout.yml` (dispatched with
+`--ref <latest release tag>`). A dispatch from `main` with `-f signing=release` cannot enter the
+environment, and `gate` rejects it before that with the command to use instead.
 
 ## Cutting a release
 
@@ -15,12 +34,12 @@ git tag v1.2.3 origin/main && git push origin v1.2.3
 
 A tag `vX.Y.Z` always means release signing and publishing. The run goes:
 
-1. `gate`: no secrets. Resolves mode, version and build number (the run number), and checks that
-   the tagged commit is on `main`, that `release/keys/update-release.pub` exists and is not the
-   development key.
-2. `preflight`: in the `release` environment. Checks every secret, picks the notarisation method,
-   checks the version is higher than the latest published one, and checks that `UPDATE_SIGNING_KEY`
-   belongs to the public key (signs a probe manifest and verifies it).
+1. `gate`: no environment, no secrets. Resolves mode, version and build number (the run number),
+   and in release mode checks that the ref is a `v*` tag and that its commit is on `main`.
+2. `preflight`: in the `release` environment. Checks every secret and variable listed below, picks
+   the notarisation method, checks that `release/keys/update-release.pub` exists and is not the
+   development key, checks the version is higher than the latest published one, and checks that
+   `UPDATE_SIGNING_KEY` belongs to the public key (signs a probe manifest and verifies it).
 3. `macos` and `windows` in parallel, then `manifests`, then `publish`.
 
 `publish` holds the feed lock shared with `rollout.yml`, re-checks that the latest release and its
@@ -39,15 +58,29 @@ gh workflow run release.yml -f signing=development -f version=1.2.3 -f rollout=2
 ```
 
 Runs everything except `publish`. The files are attached to the run as the workflow artefact
-`release-files-development`. A dispatch never publishes, also with `-f signing=release` (which needs
-the `release` environment, a commit on `main`, and checks real signing end to end).
+`release-files-development`. Development runs use no environment and no secrets.
+
+A release-signed dry run checks real signing, notarisation and manifest signing end to end without
+publishing. It needs the `release` environment, so it must run on a `v*` tag whose commit is on
+`main`. Use a tag that the push trigger (`vX.Y.Z` exactly) ignores, so pushing it starts nothing:
+
+```
+git tag v0.0.1-dryrun.1 origin/main && git push origin v0.0.1-dryrun.1
+gh workflow run release.yml --ref v0.0.1-dryrun.1 -f signing=release -f version=0.0.1
+git push origin :refs/tags/v0.0.1-dryrun.1     # afterwards
+```
+
+The workflow file that runs is the one in that tag. A dispatch never publishes, whatever the ref;
+the files are kept as the artefact `release-files-release` of that run. Dispatching on a real
+release tag (`--ref v1.2.3`) also works and is equally unpublished. The tag ruleset below applies to
+these tags too, so only people allowed to release can create them.
 
 ## Signing modes
 
 | | development | release |
 |---|---|---|
 | macOS app | `SIGN_IDENTITY` if set, else a local self-signed identity; not notarised | Developer ID Application, hardened runtime, notarised and stapled |
-| Windows files | one throwaway self-signed certificate per build, timestamped | the certificate in `WINDOWS_CERTIFICATE_PFX`, signtool, RFC 3161 timestamp |
+| Windows files | one throwaway self-signed certificate per build, timestamped | Azure Trusted Signing (`trusted-signing-cli`), RFC 3161 timestamp from `timestamp.acs.microsoft.com` |
 | Update manifests | `release/keys/update-dev.key` (committed on purpose) | `UPDATE_SIGNING_KEY` |
 | Key compiled into builds | `release/keys/update-dev.pub` | `release/keys/update-release.pub` |
 | Published | never | on tags |
@@ -72,20 +105,28 @@ Apply all of these before adding any secret:
 2. **Branch protection for `main`** (ruleset on the default branch): require a pull request with at
    least one approving review, block force pushes and deletions. The `gate` job refuses tags whose
    commit is not on `main`, so this is what makes "on main" mean "reviewed".
-3. **Environment `release`** (Settings → Environments → New environment):
-   - Deployment branches and tags: "Selected branches and tags", add the tag pattern `v*` and the
-     branch `main` (main is needed for `rollout.yml` and for release-mode dry runs). Together with
-     the tag ruleset, only protected tags and `main` reach the secrets.
-   - Required reviewers: at least one person other than whoever tags. They are asked once per job
-     that uses the environment (`preflight`, `macos`, `windows`, `manifests`, `publish`).
-   - "Prevent self-review" on.
-   - Add the secrets below to this environment only, never as repository secrets.
+3. **Environment `release`** (exists): deployment branches and tags "Selected branches and tags"
+   with the tag pattern `v*` only. Together with the tag ruleset, only protected tags reach the
+   secrets. Required reviewers are not available on the repository's plan (HTTP 422), so the tag
+   ruleset and the `main` protection are what decide who can release. Keep the secrets below in this
+   environment only, never as repository secrets. Do not add `main` to the policy: the workflows
+   are built to run on tag refs, and each one checks in a secretless `gate` job that the tag's commit
+   is on `main`.
 4. Actions are pinned to commit SHAs in the workflows; update them deliberately (the comment after
    each SHA names the version).
 
 ## Secrets and variables
 
-Set a secret from a file with `gh secret set NAME --env release < file`.
+Set a secret from a file with `gh secret set NAME --env release < file`, a variable with
+`gh variable set NAME --env release --body VALUE`.
+
+Required in release mode (`preflight` lists every one that is missing):
+
+- secrets `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`;
+- one complete notarisation set (below);
+- secrets `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `UPDATE_SIGNING_KEY`;
+- variables `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`;
+- secret `RELEASES_REPO_TOKEN`, only when publishing (tag pushes; `rollout.yml` always).
 
 | Secret | What it is | How to produce it |
 |---|---|---|
@@ -97,8 +138,9 @@ Set a secret from a file with `gh secret set NAME --env release < file`.
 | `APPLE_ID` | Alternative to the three above: Apple Account email | — |
 | `APPLE_APP_SPECIFIC_PASSWORD` | App-specific password for that account | account.apple.com → Sign-In and Security → App-Specific Passwords |
 | `APPLE_TEAM_ID` | Ten-character team ID | developer.apple.com → Membership |
-| `WINDOWS_CERTIFICATE_PFX` | Base64 of the Authenticode code-signing certificate with its private key (.pfx) | `[Convert]::ToBase64String([IO.File]::ReadAllBytes('codesign.pfx'))`, see the note below |
-| `WINDOWS_CERTIFICATE_PASSWORD` | Password of that .pfx | chosen when exporting |
+| `AZURE_TENANT_ID` | Entra tenant of the service principal that signs | Entra ID → App registrations → the app → Overview |
+| `AZURE_CLIENT_ID` | Application (client) ID of that service principal | same page |
+| `AZURE_CLIENT_SECRET` | A client secret of that app | the app → Certificates & secrets; note its expiry. The app needs the role "Trusted Signing Certificate Profile Signer" on the signing account or profile |
 | `UPDATE_SIGNING_KEY` | ML-DSA-87 update signing key: base64 of the 32-byte seed | see "Update key" below |
 | `RELEASES_REPO_TOKEN` | Token that can create releases in the releases repository | fine-grained personal access token, resource owner lab255, only repository `matrix-releases`, permission Contents: read and write; note its expiry |
 
@@ -106,17 +148,34 @@ Exactly one notarisation set must be complete: the three `APPSTORE_CONNECT_*` or
 Both complete is an error; an incomplete second set is ignored with a warning. `preflight` decides,
 and the macOS job passes only the chosen set to `scripts/release-macos`.
 
-Windows certificate note: publicly trusted code-signing certificates issued since June 2023 keep
-their private key in hardware (token or cloud HSM) and cannot be exported as a .pfx. `sign.ps1`
-needs an exportable key. With a hardware-backed certificate, the signing part of
-`release/windows/sign.ps1` has to be changed to the provider's tool (for example Azure Artifact
-Signing or a cloud HSM's signtool plug-in); the verification part stays the same.
+Environment variables of `release` for Windows signing (not secret):
 
-Repository variables (Settings → Secrets and variables → Actions → Variables), all optional:
+| Variable | Value | What |
+|---|---|---|
+| `AZURE_SIGNING_ENDPOINT` | `https://eus.codesigning.azure.net` | regional Trusted Signing endpoint of the account |
+| `AZURE_SIGNING_ACCOUNT` | `Lab255` | Trusted Signing account name |
+| `AZURE_SIGNING_PROFILE` | `Lab255` | certificate profile name |
+
+Windows release signing (`release/windows/sign.ps1 -Mode release`, mirroring OpenBook's pipeline):
+the job installs `trusted-signing-cli` 0.9.0 with `cargo install --locked`, sets `SIGNTOOL_PATH` to
+the newest x64 signtool of the Windows SDK, and seeds the Trusted Signing dlib from the NuGet package
+`Microsoft.Trusted.Signing.Client` 1.0.95, checked against a pinned SHA-256, so the CLI never
+downloads an unpinned one. The two signing steps (executables, then the MSI) are the only steps that
+receive the Azure secrets. `trusted-signing-cli` logs in with the Azure CLI that the runner image
+provides, into `AZURE_CONFIG_DIR` under the runner's temporary directory, and an `always()` step
+deletes that directory afterwards. It signs with `--fd SHA256 --tr http://timestamp.acs.microsoft.com
+--td SHA256` (and `--description Matrix`, which is the name UAC shows for the MSI). `sign.ps1` then
+checks every file: signature Valid, timestamped, and every file with the same signer subject. Without
+the CLI, signtool, the pinned dlib or any of the Azure values it fails and names each missing item;
+it never signs with anything else and never leaves a file unsigned.
+
+Other variables, all optional. Except `MACOS_RUNNER` (used in `runs-on`, which only sees repository
+variables), each may be set on the repository or on the `release` environment; environment values
+apply to release-mode runs and `rollout.yml` only.
 
 | Variable | Default | What |
 |---|---|---|
-| `RELEASES_REPO` | `lab255/matrix-releases` | where releases are published and where the feed is |
+| `RELEASES_REPO` | `lab255/matrix-releases` | where releases are published and where the feed is (set on the environment) |
 | `INITIAL_ROLLOUT` | `100` | rollout percentage of a new tag's manifests |
 | `MACOS_RUNNER` | `macos-26` | runner label for the macOS job |
 | `MACOS_XCODE` | runner default | path of an Xcode to select, e.g. `/Applications/Xcode_26.2.app` |
@@ -160,15 +219,21 @@ derived from its random install id and the version, is below that number; a user
 ignores it. Everyone else is offered `previous`, the release before.
 
 1. Release with a small rollout: set the variable `INITIAL_ROLLOUT` to e.g. `5`, then push the tag.
-2. Widen: `gh workflow run rollout.yml --ref main -f action=set-percent -f percent=25`, later `-f percent=100`.
-3. Halt: `gh workflow run rollout.yml --ref main -f action=halt` (rollout 0: nobody new is offered it).
-4. Roll back: `gh workflow run rollout.yml --ref main -f action=rollback`. The manifest's `release`
+2. Widen: `gh workflow run rollout.yml --ref v1.2.3 -f action=set-percent -f percent=25`, later `-f percent=100`.
+3. Halt: `gh workflow run rollout.yml --ref v1.2.3 -f action=halt` (rollout 0: nobody new is offered it).
+4. Roll back: `gh workflow run rollout.yml --ref v1.2.3 -f action=rollback`. The manifest's `release`
    becomes the previous version and the bad version is listed in `revoked`, so installations that
    already have it are moved back down to the previous version. Needs a `previous` (the first release
    cannot be rolled back). Then fix and release a higher version; `revoked` is carried forward.
 
-Add `-f platform=macos` or `-f platform=windows-x64` to change one feed only. The workflow runs only
-from `main`. It downloads the latest release's manifests, verifies them, rewrites them with
+Add `-f platform=macos` or `-f platform=windows-x64` to change one feed only.
+
+`rollout.yml` needs the `release` environment, which admits `v*` tags only, so it is dispatched on a
+tag ref, normally the latest release tag (`v1.2.3` above). The ref only selects which version of
+`rollout.yml` runs and lets the job into the environment; what is rewritten is always the latest
+release in the releases repository, whichever tag is given. A secretless `gate` job first refuses
+any ref that is not a `v*` tag or whose commit is not on `main`. A change to `rollout.yml` therefore
+takes effect with the next release tag (or a `v*` tag made on `main` for the purpose). It downloads the latest release's manifests, verifies them, rewrites them with
 `matrix-release`, re-signs, and replaces them on the same release. A client fetches a manifest and
 its `.sig` as two requests and GitHub cannot replace two assets at once, so both new files are first
 uploaded under staging names (`*.next`) and then swapped in with a few API calls. During those calls
@@ -200,9 +265,20 @@ identifier).
 up to four hours after 03:00). Its feed URL, public key and key kind are compiled in
 (`MATRIX_UPDATE_FEED_URL`, `MATRIX_UPDATE_PUBLIC_KEY`, `MATRIX_UPDATE_KEY_KIND`; absent means updating
 is off). Before installing, the downloaded MSI must match `size` and `sha384`, carry a valid
-Authenticode chain whose signer certificate subject equals that of the running updater, and have the
+Authenticode chain whose signer matches the running updater's, and have the
 product's UpgradeCode (`0C193F80-ADFB-4A75-8D1B-FAF46E7C8441`) and a ProductVersion equal to the
 manifest's version. The MSI allows downgrades, which is what a rollback installs.
+
+Signer match and Trusted Signing: Azure Trusted Signing issues a new short-lived certificate every
+few days (with the same subject, chained to the same Microsoft identity verification CA), so the
+updater installed from one release and the MSI of the next are signed by different certificates. The
+updater (`update/src/bin/matrix-updater/win.rs`, `check_same_signer`) handles this: in release
+builds it requires both chains to verify (with revocation checks over the whole chain) and compares
+the signer certificate's subject (DER), not its thumbprint; only development builds, whose
+self-signed certificates are untrusted, compare the SHA-256 thumbprint. Timestamps keep the
+signatures valid after the certificates expire. No change to the updater is needed for Trusted
+Signing. The subject is the validated organisation name of the signing account, so it stays stable
+as long as the same Trusted Signing identity is used.
 
 What the MSI (`release/windows/Matrix.wxs`) does so a silent update by SYSTEM works:
 
@@ -240,8 +316,9 @@ with separate keys during the change:
 
 Installations that never got the step 1 release stop receiving updates after step 2. For the
 code-signing certificates nothing like this is needed on macOS (the designated requirement names the
-team, not the certificate); on Windows the updater compares the signer subject, so a renewed
-certificate must keep the same subject.
+team, not the certificate); on Windows the updater compares the signer subject, so Trusted Signing's
+rotating certificates need nothing, but moving to a different identity validation or signing
+provider with a different subject would cut installed copies off from updates.
 
 ## Not covered
 

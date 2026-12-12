@@ -3,18 +3,27 @@
   Authenticode-sign Matrix Windows files (SHA-256, RFC 3161 timestamp) and verify them.
 
 .DESCRIPTION
-  release      Decodes WINDOWS_CERTIFICATE_PFX (base64 of the .pfx) with WINDOWS_CERTIFICATE_PASSWORD
-               into Cert:\CurrentUser\My, signs with signtool.exe (required: /tr + /td SHA256 is the
-               RFC 3161 guarantee), verifies (status Valid, timestamp present), and removes again
-               exactly the certificates this run added, with their keys. Any missing secret is a
-               hard failure.
+  release      Azure Trusted Signing through trusted-signing-cli 0.9.0 (which drives signtool with the
+               pinned Microsoft.Trusted.Signing.Client 1.0.95 dlib): SHA-256 file digest, RFC 3161
+               timestamp from http://timestamp.acs.microsoft.com, SHA-256 timestamp digest. Needs
+               AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT,
+               AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_PROFILE, AZURE_CONFIG_DIR (where the Azure CLI keeps
+               the login, removed by the workflow afterwards), trusted-signing-cli on PATH, signtool
+               (SIGNTOOL_PATH or the Windows SDK) and the pinned dlib already in
+               %USERPROFILE%\.trusted-signing-cli\lib (otherwise the CLI would download an unpinned
+               copy). Anything missing is a hard failure naming every missing item; never unsigned.
+               Then verifies every file: status Valid, timestamp present.
   development  Uses a throwaway self-signed code-signing certificate, timestamped, verified (signature
                and timestamp present; an untrusted root is expected). With -DevCertificatePfx the
                certificate is kept in that file between calls, so every file of one build (the
                executables and the MSI) has the same signer, as the installed updater requires. The
-               file is throwaway; build.ps1 deletes it. NOT FOR DISTRIBUTION.
+               file is throwaway; build.ps1 deletes it. No Azure, no network credentials.
+               NOT FOR DISTRIBUTION.
   -VerifyOnly  Signs nothing: checks that every file is signed and timestamped (release: status
-               Valid), and that all of them have the same signer certificate.
+               Valid) and that all have one signer, compared as the installed updater compares:
+               release, the same certificate subject (Trusted Signing certificates are renewed every
+               few days, so two signing calls may legitimately use different certificates with the
+               same subject; a differing thumbprint is reported); development, the same certificate.
 
   Works in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -35,7 +44,11 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+# Development signing (self-signed) timestamps here; release signing always uses Microsoft's.
 $TimestampServers = @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')
+$AzureTimestamp = 'http://timestamp.acs.microsoft.com'
+$AzureEnvironment = @('AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET',
+                      'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE', 'AZURE_CONFIG_DIR')
 $DevPfxPassword = 'matrix-development-throwaway'   # protects nothing; the key is throwaway
 
 function Write-Banner([string]$text) {
@@ -94,15 +107,6 @@ function Remove-AddedCertificates([string[]]$before) {
     if ($failures.Count -gt 0) { throw "could not remove what this run added to the certificate stores: $($failures -join '; ')" }
 }
 
-function Test-CodeSigningUsage($c) {
-    foreach ($ext in $c.Extensions) {
-        if ($ext -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
-            foreach ($oid in $ext.EnhancedKeyUsages) { if ($oid.Value -eq '1.3.6.1.5.5.7.3.3') { return $true } }
-        }
-    }
-    return $false
-}
-
 function Invoke-Sign([string]$file, $cert, [string]$signtool) {
     $lastError = $null
     foreach ($server in $TimestampServers) {
@@ -126,13 +130,64 @@ function Invoke-Sign([string]$file, $cert, [string]$signtool) {
     throw "could not sign and timestamp ${file}: $lastError"
 }
 
-# Returns the signer thumbprint; throws with every problem found.
-function Test-Signed([string]$file, [string]$expectedThumbprint) {
+function Find-ReleaseSignTool {
+    if ($env:SIGNTOOL_PATH) {
+        if (Test-Path -LiteralPath $env:SIGNTOOL_PATH -PathType Leaf) { return $env:SIGNTOOL_PATH }
+        return $null
+    }
+    return Find-SignTool
+}
+
+# Every prerequisite of release signing, as a list of what is missing.
+function Get-ReleaseSigningProblems {
+    $problems = @()
+    foreach ($name in $AzureEnvironment) {
+        $v = [Environment]::GetEnvironmentVariable($name)
+        if ([string]::IsNullOrWhiteSpace($v)) { $problems += "environment variable $name" }
+    }
+    if (-not (Get-Command trusted-signing-cli -ErrorAction SilentlyContinue)) {
+        $problems += 'trusted-signing-cli on PATH (cargo install --locked trusted-signing-cli --version 0.9.0)'
+    }
+    if (-not (Find-ReleaseSignTool)) { $problems += 'signtool.exe (SIGNTOOL_PATH or the Windows SDK)' }
+    $dlib = Join-Path $env:USERPROFILE '.trusted-signing-cli\lib\bin\x64\Azure.CodeSigning.Dlib.dll'
+    if (-not (Test-Path -LiteralPath $dlib)) { $problems += "the pinned Trusted Signing dlib at $dlib" }
+    return $problems
+}
+
+function Invoke-AzureSign([string[]]$files) {
+    $signtool = Find-ReleaseSignTool
+    $env:SIGNTOOL_PATH = $signtool   # trusted-signing-cli reads it
+    Write-Host "Azure Trusted Signing: account $($env:AZURE_SIGNING_ACCOUNT), profile $($env:AZURE_SIGNING_PROFILE), $($env:AZURE_SIGNING_ENDPOINT), signtool $signtool"
+    $arguments = @('--endpoint', $env:AZURE_SIGNING_ENDPOINT, '--account', $env:AZURE_SIGNING_ACCOUNT,
+                   '--certificate', $env:AZURE_SIGNING_PROFILE, '--fd', 'SHA256', '--tr', $AzureTimestamp,
+                   '--td', 'SHA256', '--description', $Description) + $files
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        # The CLI reads the Azure credentials from the environment; nothing secret is on this command line.
+        $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        & trusted-signing-cli @arguments 2>&1 | ForEach-Object { Write-Host "  $_" }
+        $code = $LASTEXITCODE; $ErrorActionPreference = $saved
+        if ($code -eq 0) { return }
+        Write-Host "  trusted-signing-cli attempt $attempt failed with exit code $code"
+        if ($attempt -lt 2) { Start-Sleep -Seconds 10 }
+    }
+    throw 'Azure Trusted Signing failed; nothing was released unsigned'
+}
+
+# Returns the signer certificate; throws with every problem found.
+function Test-Signed([string]$file, $expected) {
     $sig = Get-AuthenticodeSignature -FilePath $file
     $problems = @()
-    if (-not $sig.SignerCertificate) { $problems += 'no signature' }
-    elseif ($expectedThumbprint -and $sig.SignerCertificate.Thumbprint -ne $expectedThumbprint) {
-        $problems += "signer $($sig.SignerCertificate.Subject) ($($sig.SignerCertificate.Thumbprint)) differs from $expectedThumbprint"
+    $signer = $sig.SignerCertificate
+    if (-not $signer) { $problems += 'no signature' }
+    elseif ($expected) {
+        if ($Mode -eq 'release') {
+            if ($signer.Subject -ne $expected.Subject) { $problems += "signer subject '$($signer.Subject)' differs from '$($expected.Subject)'" }
+            elseif ($signer.Thumbprint -ne $expected.Thumbprint) {
+                Write-Host "  note: $(Split-Path $file -Leaf) has another certificate ($($signer.Thumbprint)) with the same subject (Trusted Signing renewal)"
+            }
+        } elseif ($signer.Thumbprint -ne $expected.Thumbprint) {
+            $problems += "signer $($signer.Subject) ($($signer.Thumbprint)) differs from $($expected.Thumbprint)"
+        }
     }
     if (-not $sig.TimeStamperCertificate) { $problems += 'no timestamp' }
     if ($Mode -eq 'release') {
@@ -144,8 +199,8 @@ function Test-Signed([string]$file, [string]$expectedThumbprint) {
         }
     }
     if ($problems.Count -gt 0) { throw "verification failed for ${file}: $($problems -join '; ')" }
-    Write-Host ("  verified {0}: {1}, signer {2} ({3}), timestamped by {4}" -f (Split-Path $file -Leaf), $sig.Status, $sig.SignerCertificate.Subject, $sig.SignerCertificate.Thumbprint, $sig.TimeStamperCertificate.Subject)
-    return $sig.SignerCertificate.Thumbprint
+    Write-Host ("  verified {0}: {1}, signer {2} ({3}), timestamped by {4}" -f (Split-Path $file -Leaf), $sig.Status, $signer.Subject, $signer.Thumbprint, $sig.TimeStamperCertificate.Subject)
+    return $signer
 }
 
 # --- inputs -------------------------------------------------------------------------------------
@@ -163,75 +218,60 @@ if ($missingFiles.Count -gt 0) { throw "files to sign not found: $($missingFiles
 if ($VerifyOnly) {
     $first = $null
     foreach ($file in $resolved) {
-        $t = Test-Signed $file $first
-        if (-not $first) { $first = $t }
+        $c = Test-Signed $file $first
+        if (-not $first) { $first = $c }
     }
-    Write-Host "all $($resolved.Count) files signed by $first"
+    Write-Host "all $($resolved.Count) files signed by $($first.Subject) (first certificate $($first.Thumbprint))"
     return
 }
 
-if ($Mode -eq 'release' -and $NoSignTool) { throw '-NoSignTool is for development only' }
-
-$before = Get-CertificateSnapshot
-$cert = $null
-$pfxPath = $null
-try {
-    if ($Mode -eq 'release') {
-        $missing = @()
-        foreach ($name in @('WINDOWS_CERTIFICATE_PFX', 'WINDOWS_CERTIFICATE_PASSWORD')) {
-            if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($name))) { $missing += $name }
-        }
-        if ($missing.Count -gt 0) {
-            throw "release signing needs these secrets, which are empty or missing: $($missing -join ', ')"
-        }
-        $signtool = Find-SignTool
-        if (-not $signtool) { throw 'release signing needs signtool.exe (Windows SDK); not found' }
-        $pfxBytes = [Convert]::FromBase64String(($env:WINDOWS_CERTIFICATE_PFX -replace '\s', ''))
-        $pfxPath = Join-Path ([IO.Path]::GetTempPath()) ("matrix-sign-{0}.pfx" -f [guid]::NewGuid())
-        [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
-        $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
-        $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password)
-        Remove-Item -LiteralPath $pfxPath -Force; $pfxPath = $null
-        # A .pfx may carry the chain too; sign with the one certificate that has a key and code-signing use.
-        $codeSigning = @($imported | Where-Object { $_.HasPrivateKey -and (Test-CodeSigningUsage $_) })
-        if ($codeSigning.Count -ne 1) {
-            throw "WINDOWS_CERTIFICATE_PFX must hold exactly one code-signing certificate with its private key; found $($codeSigning.Count)"
-        }
-        $cert = $codeSigning[0]
-        Write-Host "release signing with $($cert.Subject) (thumbprint $($cert.Thumbprint), expires $($cert.NotAfter.ToString('yyyy-MM-dd')))"
-    } else {
-        Write-Banner 'DEVELOPMENT SIGNING: throwaway self-signed certificate. NOT FOR DISTRIBUTION.'
-        if ($env:GITHUB_STEP_SUMMARY) {
-            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "> **Windows files are development-signed (self-signed, untrusted). Not for distribution.**"
-        }
-        $devPassword = ConvertTo-SecureString -String $DevPfxPassword -AsPlainText -Force
-        if ($DevCertificatePfx -and (Test-Path -LiteralPath $DevCertificatePfx)) {
-            $cert = @(Import-PfxCertificate -FilePath $DevCertificatePfx -CertStoreLocation Cert:\CurrentUser\My -Password $devPassword) |
-                Where-Object { $_.HasPrivateKey } | Select-Object -First 1
-            Write-Host "development signing with the build's certificate from $DevCertificatePfx"
-        } else {
-            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Matrix Development Signing (not for distribution)' `
-                -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 `
-                -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(7)
-            if ($DevCertificatePfx) {
-                Export-PfxCertificate -Cert $cert -FilePath $DevCertificatePfx -Password $devPassword | Out-Null
-            }
-        }
-        if (-not $cert) { throw 'no development certificate' }
-        Write-Host "development signing with $($cert.Subject) (thumbprint $($cert.Thumbprint))"
-        $signtool = $null
-        if (-not $NoSignTool) { $signtool = Find-SignTool }
+if ($Mode -eq 'release') {
+    if ($NoSignTool) { throw '-NoSignTool is for development only' }
+    $problems = @(Get-ReleaseSigningProblems)
+    if ($problems.Count -gt 0) {
+        throw "release signing (Azure Trusted Signing) is missing: $($problems -join '; ')"
     }
+    Invoke-AzureSign $resolved
+    $first = $null
+    foreach ($file in $resolved) {
+        $c = Test-Signed $file $first
+        if (-not $first) { $first = $c }
+    }
+    return
+}
 
+# --- development: a throwaway self-signed certificate, kept only in the build's stage directory ---
+Write-Banner 'DEVELOPMENT SIGNING: throwaway self-signed certificate. NOT FOR DISTRIBUTION.'
+if ($env:GITHUB_STEP_SUMMARY) {
+    Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "> **Windows files are development-signed (self-signed, untrusted). Not for distribution.**"
+}
+$before = Get-CertificateSnapshot
+try {
+    $devPassword = ConvertTo-SecureString -String $DevPfxPassword -AsPlainText -Force
+    if ($DevCertificatePfx -and (Test-Path -LiteralPath $DevCertificatePfx)) {
+        $cert = @(Import-PfxCertificate -FilePath $DevCertificatePfx -CertStoreLocation Cert:\CurrentUser\My -Password $devPassword) |
+            Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+        Write-Host "development signing with the build's certificate from $DevCertificatePfx"
+    } else {
+        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Matrix Development Signing (not for distribution)' `
+            -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 `
+            -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(7)
+        if ($DevCertificatePfx) {
+            Export-PfxCertificate -Cert $cert -FilePath $DevCertificatePfx -Password $devPassword | Out-Null
+        }
+    }
+    if (-not $cert) { throw 'no development certificate' }
+    Write-Host "development signing with $($cert.Subject) (thumbprint $($cert.Thumbprint))"
+    $signtool = $null
+    if (-not $NoSignTool) { $signtool = Find-SignTool }
     if ($signtool) { Write-Host "using $signtool" } else { Write-Host 'signtool.exe not found; using Set-AuthenticodeSignature (development only)' }
 
     foreach ($file in $resolved) {
         Write-Host "signing $file"
         Invoke-Sign $file $cert $signtool
-        [void](Test-Signed $file $cert.Thumbprint)
+        [void](Test-Signed $file $cert)
     }
 }
 finally {
-    if ($pfxPath -and (Test-Path -LiteralPath $pfxPath)) { Remove-Item -LiteralPath $pfxPath -Force }
     Remove-AddedCertificates $before
 }
