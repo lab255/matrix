@@ -7,7 +7,8 @@
 # Environment:
 #   MATRIX_SIGNING   development | release
 #   MATRIX_VERSION   X.Y.Z;  MATRIX_BUILD  build number
-#   MATRIX_RELEASES_REPO  (optional) where the app looks for updates, default lab255/matrix-releases
+#   MATRIX_UPDATE_FEED_BASE, MATRIX_RELEASES_REPO  (optional) where the app looks for updates; default is
+#                 release/update-feed-base (lab255/matrix's latest release). See scripts/bundle.
 #   release:      SIGN_IDENTITY "Developer ID Application: …" in the keychain, and notarisation credentials:
 #                 APPSTORE_CONNECT_API_KEY_PATH + APPSTORE_CONNECT_KEY_ID + APPSTORE_CONNECT_ISSUER_ID, or
 #                 APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID

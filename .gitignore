@@ -22,3 +22,11 @@ spikes/MatrixSpike.app/
 firmware/avr/obj/
 *.dSYM/
 .DS_Store
+# Key material never enters the tree. The one exception is the development update key, which is
+# public on purpose (release/keys/README.md). The gate job of release.yml enforces the same list.
+*.key
+!release/keys/update-dev.key
+*.p12
+*.pfx
+*.p8
+*.pem

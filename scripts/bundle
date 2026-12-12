@@ -12,19 +12,29 @@
 #   MATRIX_SIGNING                 development | release: write the update settings into Info.plist,
 #                                  trusting release/keys/update-dev.pub or update-release.pub. Unset:
 #                                  a local build, which does not update itself.
-#   MATRIX_RELEASES_REPO           where the update feed is (default lab255/matrix-releases)
+#   MATRIX_UPDATE_FEED_BASE        address the update feed is under; the app fetches
+#                                  <base>/update-macos.json. Default: the one line of
+#                                  release/update-feed-base (the single place to change the feed).
+#   MATRIX_RELEASES_REPO           shorthand override: owner/name of a GitHub repository whose latest
+#                                  release is the feed (default lab255/matrix, via release/update-feed-base)
 #   MATRIX_UNIVERSAL=1             arm64 and x86_64 in one executable
 set -e
 root="$(cd "$(dirname "$0")/.." && pwd)"
 version="${MATRIX_VERSION:-0.1}"
 build="${MATRIX_BUILD:-1}"
 signing="${MATRIX_SIGNING:-}"
-repo="${MATRIX_RELEASES_REPO:-lab255/matrix-releases}"
+feed_base="${MATRIX_UPDATE_FEED_BASE:-}"
+if [[ -z "$feed_base" && -n "${MATRIX_RELEASES_REPO:-}" ]]; then
+  feed_base="https://github.com/$MATRIX_RELEASES_REPO/releases/latest/download"
+fi
+[[ -n "$feed_base" ]] || feed_base="$(tr -d '[:space:]' < "$(cd "$(dirname "$0")/.." && pwd)/release/update-feed-base")"
+feed_base="${feed_base%/}"
 entitlements="$root/release/macos/Matrix.entitlements"
 fail() { echo "bundle: $*" >&2; exit 1; }
 
 [[ "$version" =~ '^[0-9]+\.[0-9]+(\.[0-9]+)?$' ]] || fail "MATRIX_VERSION must be X.Y.Z, not '$version'"
 [[ "$build" =~ '^[0-9]+$' ]] || fail "MATRIX_BUILD must be a number, not '$build'"
+[[ "$feed_base" == https://* ]] || fail "the update feed base must be an https address, not '$feed_base'"
 update_key=""
 case "$signing" in
   "") ;;
@@ -81,7 +91,7 @@ cp "$bin/MatrixViewer" "$app/Contents/MacOS/Matrix"
 cp "$bin/matrix-mcp" "$app/Contents/MacOS/matrix-mcp"
 update_plist=""
 if [[ -n "$update_key" ]]; then
-  update_plist="<key>MatrixUpdateFeedURL</key><string>https://github.com/$repo/releases/latest/download/update-macos.json</string>
+  update_plist="<key>MatrixUpdateFeedURL</key><string>$feed_base/update-macos.json</string>
 <key>MatrixUpdatePublicKey</key><string>$pubkey</string>
 <key>MatrixUpdateKeyKind</key><string>$signing</string>"
 fi
