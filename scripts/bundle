@@ -6,10 +6,64 @@
 # macOS ties permissions to the signature. An ad-hoc signature changes with every build, so macOS
 # asks again after each one; a stable identity keeps them. Uses SIGN_IDENTITY if set, otherwise
 # "Matrix Local Signing" when present (scripts/make-signing-identity creates it), otherwise ad hoc.
+#
+# Environment (all optional; scripts/release-macos sets them):
+#   MATRIX_VERSION, MATRIX_BUILD   CFBundleShortVersionString and CFBundleVersion (default 0.1 and 1)
+#   MATRIX_SIGNING                 development | release: write the update settings into Info.plist,
+#                                  trusting release/keys/update-dev.pub or update-release.pub. Unset:
+#                                  a local build, which does not update itself.
+#   MATRIX_RELEASES_REPO           where the update feed is (default lab255/matrix-releases)
+#   MATRIX_UNIVERSAL=1             arm64 and x86_64 in one executable
 set -e
 root="$(cd "$(dirname "$0")/.." && pwd)"
-"$root/scripts/spm" build -c release 2>&1 | grep -E "error|Build complete" || true
-bin="$("$root/scripts/spm" build -c release --show-bin-path 2>/dev/null | tail -1)"
+version="${MATRIX_VERSION:-0.1}"
+build="${MATRIX_BUILD:-1}"
+signing="${MATRIX_SIGNING:-}"
+repo="${MATRIX_RELEASES_REPO:-lab255/matrix-releases}"
+entitlements="$root/release/macos/Matrix.entitlements"
+fail() { echo "bundle: $*" >&2; exit 1; }
+
+[[ "$version" =~ '^[0-9]+\.[0-9]+(\.[0-9]+)?$' ]] || fail "MATRIX_VERSION must be X.Y.Z, not '$version'"
+[[ "$build" =~ '^[0-9]+$' ]] || fail "MATRIX_BUILD must be a number, not '$build'"
+update_key=""
+case "$signing" in
+  "") ;;
+  development) update_key="$root/release/keys/update-dev.pub" ;;
+  release)     update_key="$root/release/keys/update-release.pub"
+               [[ -n "$SIGN_IDENTITY" ]] || fail "MATRIX_SIGNING=release needs SIGN_IDENTITY (a Developer ID Application identity)" ;;
+  *) fail "MATRIX_SIGNING must be development or release, not '$signing'" ;;
+esac
+if [[ -n "$update_key" ]]; then
+  [[ -f "$update_key" ]] || fail "the update public key $update_key is missing (MATRIX_SIGNING=$signing); a $signing build cannot be made without it"
+  pubkey="$(tr -d ' \r\n' < "$update_key")"
+  [[ -n "$pubkey" ]] || fail "$update_key is empty"
+  [[ "$(print -rn -- "$pubkey" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" == 2592 ]] || fail "$update_key is not a base64 ML-DSA-87 public key"
+  # A release build must never trust the committed development key, whatever the file is called.
+  if [[ "$signing" == release && -f "$root/release/keys/update-dev.pub" ]]; then
+    dev_digest="$(tr -d ' \r\n' < "$root/release/keys/update-dev.pub" | base64 -d | shasum -a 384)"
+    [[ "$(print -rn -- "$pubkey" | base64 -d | shasum -a 384)" != "$dev_digest" ]] || fail "$update_key is the development key; a release build cannot trust it"
+  fi
+fi
+
+if [[ "$MATRIX_UNIVERSAL" == 1 ]]; then
+  spm_args=(-c release --arch arm64 --arch x86_64 --product MatrixViewer --scratch-path "$root/.build/universal")
+else
+  spm_args=(-c release)
+fi
+# The build's own exit status decides; its output is shown in full only when it fails.
+build_log="$(mktemp)"
+if ! "$root/scripts/spm" build "${spm_args[@]}" > "$build_log" 2>&1; then
+  grep -E "error" "$build_log" | head -40 >&2 || tail -40 "$build_log" >&2
+  rm -f "$build_log"; fail "the Swift build failed"
+fi
+grep -E "Build complete" "$build_log" || true
+rm -f "$build_log"
+bin="$("$root/scripts/spm" build "${spm_args[@]}" --show-bin-path 2>/dev/null | tail -1)"
+[[ -x "$bin/MatrixViewer" ]] || fail "the build did not produce $bin/MatrixViewer"
+if [[ "$MATRIX_UNIVERSAL" == 1 ]]; then
+  archs="$(lipo -archs "$bin/MatrixViewer")"
+  [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]] || fail "expected a universal executable, lipo says: $archs"
+fi
 dist="$root/dist"; mkdir -p "$dist"
 # Default: the local identity from scripts/make-signing-identity, if this Mac has one; else ad hoc.
 if [[ -z "$SIGN_IDENTITY" ]] && security find-identity -p codesigning 2>/dev/null | grep -q '"Matrix Local Signing"'; then
@@ -21,6 +75,12 @@ app="$dist/Matrix.app"
 rm -rf "$app" "$dist/Matrix Server.app" "$dist/Matrix Viewer.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/MatrixViewer" "$app/Contents/MacOS/Matrix"
+update_plist=""
+if [[ -n "$update_key" ]]; then
+  update_plist="<key>MatrixUpdateFeedURL</key><string>https://github.com/$repo/releases/latest/download/update-macos.json</string>
+<key>MatrixUpdatePublicKey</key><string>$pubkey</string>
+<key>MatrixUpdateKeyKind</key><string>$signing</string>"
+fi
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -30,20 +90,35 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleDisplayName</key><string>Matrix</string>
 <key>CFBundleExecutable</key><string>Matrix</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>$build</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSUIElement</key><true/>
 <key>NSCameraUsageDescription</key><string>Matrix captures the HDMI output of the machines it controls through your capture card.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Matrix finds and connects to Matrix servers on your network, and lets viewers find this Mac when it shares its screen.</string>
 <key>NSBonjourServices</key><array><string>_matrix._tcp</string></array>
 <key>NSMicrophoneUsageDescription</key><string>Matrix captures the HDMI audio of the machines it controls through your capture card.</string>
+$update_plist
 </dict></plist>
 PLIST
+plutil -lint -s "$app/Contents/Info.plist" || fail "Info.plist is not valid"
 cp -R "$root/web" "$app/Contents/Resources/web"
 rm -rf "$app/Contents/Resources/web/test"
 # The installer, so the app can turn on sharing by itself (Share This Mac…).
 cp "$root/scripts/install-host" "$root/scripts/make-cert" "$app/Contents/Resources/"
-codesign --force --sign "$sign" "$app" 2>&1 | grep -v "replacing existing signature" || true
-echo "built: $app (signature: ${sign/#-/ad-hoc})"
+
+# Sign inside out, never --deep: any nested code first (none today besides the main executable,
+# which the bundle signature covers), then the bundle with the hardened runtime and entitlements.
+# Release builds get a secure timestamp (notarisation requires one).
+timestamp=(--timestamp=none); [[ "$signing" == release ]] && timestamp=(--timestamp)
+sign_opts=(--force --sign "$sign" --options runtime "${timestamp[@]}")
+for nested in "$app"/Contents/{Frameworks,PlugIns,Helpers,XPCServices}/*(N) "$app"/Contents/MacOS/*(N); do
+  [[ "$nested" == "$app/Contents/MacOS/Matrix" ]] && continue
+  if [[ -d "$nested" ]] || file -b "$nested" | grep -q Mach-O; then
+    out="$(codesign "${sign_opts[@]}" "$nested" 2>&1)" || { print -u2 -r -- "$out"; fail "signing $nested failed"; }
+  fi
+done
+out="$(codesign "${sign_opts[@]}" --entitlements "$entitlements" "$app" 2>&1)" || { print -u2 -r -- "$out"; fail "signing the app failed"; }
+codesign --verify --strict "$app" || fail "the signature does not verify"
+echo "built: $app $version ($build) (signature: ${sign/#-/ad-hoc}${signing:+, update key: $signing})"

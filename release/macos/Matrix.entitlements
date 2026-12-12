@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Matrix.app under the hardened runtime (scripts/bundle signs with these). Not sandboxed.
+  Not needed, so not here: screen recording (ScreenCaptureKit) and input injection (CGEvent,
+  Accessibility) are TCC permissions the person grants, not entitlements; the serial link to the
+  HID bridge opens /dev/cu.* as any unsandboxed process may; the private CoreGraphics call for
+  system shortcuts (Keyboard.swift) is dlopen of a system framework, which library validation
+  allows; nothing sends Apple Events, uses JIT or loads unsigned code.
+-->
+<plist version="1.0">
+<dict>
+  <!-- Capture cards are UVC cameras (MatrixMedia/UVCSource.swift). -->
+  <key>com.apple.security.device.camera</key><true/>
+  <!-- The capture card's HDMI audio is an audio input (MatrixMedia/Audio.swift). -->
+  <key>com.apple.security.device.audio-input</key><true/>
+</dict>
+</plist>
