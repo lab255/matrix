@@ -482,6 +482,27 @@ work either way.
   the selection is up.
 
 
+### Pictures out of sight
+
+A picture nobody can see is not streamed. When an open Mac is not the one on show in its window,
+or its window is minimised, hidden or wholly covered, or this Mac's screens are asleep, the viewer
+gives up its video stream after three seconds and asks for it again the moment the picture can be
+seen; the last picture stays up meanwhile. The server stops capturing and encoding a display once
+nobody is watching it, so a Mac left open in the background costs neither end anything. Control and
+sound are kept. The browser client does the same for a tab in the background.
+(`--keep-streaming`, and the `--exit-after` test hook, keep every picture running.)
+
+### Fewer frames for a picture only looked at
+
+A picture that is on show but not being worked in (another app or window has the keyboard) is
+asked for at 30 frames a second, and gets every frame again as soon as its window is in front. In
+this Mac's Low Power Mode the viewer asks for 30 in front and 15 behind. The browser client asks
+for 30 while its window does not have focus, and agents (`matrix-mcp`) ask for 15, as they only take
+stills. The server encodes each stream at the most any of its viewers wants (a recording wants
+every frame) and slows capture to match where the source allows it (screen sharing does). In the
+server's own Low Power Mode nobody gets more than 30. Clients only ask servers that offer
+`view.rate` in their welcome, so old servers and new clients work together.
+
 ## Probe
 
 ```
@@ -492,6 +513,48 @@ matrix-probe --link '<pair link>' [--codec hevc422,hevc,h264] [--seconds 5] [--t
 Connects, decodes, and prints frame rate, bitrate and capture-to-decode latency. `--audio` also
 checks the sound, and `--snapshot` saves the picture as it stands about a second in. Latency figures
 are only meaningful when the probe runs on the same machine as the server.
+
+## Agents (MCP)
+
+`matrix-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on standard input
+and output. It lets an AI agent (Claude Code, Claude Desktop, or any MCP client) pair with Matrix
+servers and use the machines behind them as a person at a viewer would: look at the screen, move
+and click the pointer, type and press keys. It is a client like the viewer, so nothing changes on
+the server or the target.
+
+```
+claude mcp add matrix -- /Applications/Matrix.app/Contents/MacOS/matrix-mcp     # or .build/…/matrix-mcp
+matrix-mcp [--state-dir ~/.matrix/agent] [--name "name the servers show"]
+```
+
+**Authentication.** The agent has its own key, kept with the servers it has paired with in
+`~/.matrix/agent` (mode 0700; whoever can read it can drive every machine paired with it). It pairs
+the way a viewer does, once per server, either:
+
+- with a pairing link the person gives it (Status window, or the server's `pair:` line), through
+  `pair_machine` with `link`; or
+- by address (`discover_machines` finds servers on the network): `pair_machine` with `host`, after
+  which the server shows a six-digit code on its screen, which the person reads out to the agent for
+  `submit_pairing_code`. The code exchange also proves the agent reached the right machine.
+
+Servers list the agent among their clients with the kind `agent`, and `--unpair` (or Forget in the
+Status window) takes its access away like any other client's.
+
+**Tools.** `list_machines`, `discover_machines`, `pair_machine`, `submit_pairing_code`, `screenshot`,
+`click`, `move_pointer`, `drag`, `scroll`, `type_text` (typed by the server in the target's keyboard
+layout), `press_keys` (`"ctrl+alt+delete"`, `"cmd+space"`, `"ctrl+a backspace"`), `wake_machine` and
+`release_machine`. Each action takes `screenshot: true` to return the screen once it has settled.
+
+**Coordinates.** Screenshots are sent at the size Claude reads them at without shrinking them (at
+most 1568 pixels on the long edge and 1568 visual tokens: 1920×1080 becomes 1456×819), and x and y
+in the pointer tools are pixels of the latest screenshot of that target and display.
+`resolution: "high"` (2576 pixels, 4784 tokens) suits models that read high-resolution images, and
+`"full"` sends the screen's own size.
+
+**Sharing.** The agent does not take the keyboard and pointer from someone using them unless the
+call says `take_control: true`. It gives them back after two minutes without use, and gives up the
+video stream after twenty seconds without one, so that an agent that is thinking costs the server
+no capture or encoding.
 
 ## HID bridge
 

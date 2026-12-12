@@ -28,6 +28,12 @@ Working and tested end to end with a synthetic video source and a simulated HID 
   relative pointer, special key combinations, clipboard in both directions, sound, and the
   target's power and reset buttons.
 - **Audio:** the target's sound as Opus, from a capture card's HDMI audio or a test tone.
+- **Agents:** `matrix-mcp`, an MCP server through which an AI agent pairs with Matrix servers and
+  takes screenshots, clicks, types and presses keys on their targets (see docs/running.md, "Agents").
+- **Energy:** pictures nobody can see (a Mac in the background, a minimised window or hidden tab,
+  a sleeping screen) stop streaming, so the server stops capturing; an idle server wakes about
+  once a second. A picture that is shown but not in front gets 30 frames a second, agents 15,
+  and Low Power Mode on either end lowers the rate again.
 - **Relay:** a Cloudflare Worker and a local equivalent; the relay only sees ciphertext.
 - **Firmware and daemon:** HID bridge protocol core in portable C, checked byte for byte against
   the Swift implementation; AVR shell and Rust clipboard daemon written around them.
@@ -68,6 +74,7 @@ wiring the HID bridge.
 | `Sources/MatrixHID` | Serial protocol, HID reports, keyboard layouts, typing engine, controller, simulator |
 | `Sources/MatrixServerCore`, `Sources/matrix-server` | The server |
 | `Sources/MatrixClient`, `Sources/MatrixViewer`, `Sources/matrix-probe` | Client library, macOS viewer, headless test client |
+| `Sources/MatrixAgent`, `Sources/matrix-mcp` | MCP server that lets an AI agent pair with servers and use their targets' screens, keyboards and pointers |
 | `web/` | Browser client (plain ES modules, no build step) |
 | `firmware/` | HID bridge firmware: portable core, AVR shell, conformance vectors |
 | `daemon/` | Target-side clipboard daemon (Rust) |
