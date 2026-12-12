@@ -1,0 +1,253 @@
+# Releasing Matrix
+
+Two workflows do everything: `.github/workflows/release.yml` builds, signs and publishes;
+`.github/workflows/rollout.yml` changes what the update feed offers after a release.
+
+**Current state: the `release` environment, its secrets, the repository rules below and
+`release/keys/update-release.pub` do not exist yet.** Until they do, only development dry runs work.
+A release-mode run stops in `gate` or `preflight` with the list of what is missing.
+
+## Cutting a release
+
+```
+git tag v1.2.3 origin/main && git push origin v1.2.3
+```
+
+A tag `vX.Y.Z` always means release signing and publishing. The run goes:
+
+1. `gate`: no secrets. Resolves mode, version and build number (the run number), and checks that
+   the tagged commit is on `main`, that `release/keys/update-release.pub` exists and is not the
+   development key.
+2. `preflight`: in the `release` environment. Checks every secret, picks the notarisation method,
+   checks the version is higher than the latest published one, and checks that `UPDATE_SIGNING_KEY`
+   belongs to the public key (signs a probe manifest and verifies it).
+3. `macos` and `windows` in parallel, then `manifests`, then `publish`.
+
+`publish` holds the feed lock shared with `rollout.yml`, re-checks that the latest release and its
+manifests are still exactly what `manifests` built on (otherwise it stops: re-run the workflow),
+creates the GitHub Release as a draft, uploads the DMG, the zip, the MSI, both manifests with their
+`.sig` files and `SHA384SUMS`, checks the asset names, and only then publishes it. Drafts are
+invisible to `releases/latest`, so the feed never points at a half-uploaded release. Afterwards it
+downloads the manifests from the public feed URL and verifies them. A failed attempt leaves a draft;
+the next attempt replaces it but never touches a published release.
+
+## Dry run
+
+```
+gh workflow run release.yml -f signing=development                 # version 0.0.0
+gh workflow run release.yml -f signing=development -f version=1.2.3 -f rollout=25
+```
+
+Runs everything except `publish`. The files are attached to the run as the workflow artefact
+`release-files-development`. A dispatch never publishes, also with `-f signing=release` (which needs
+the `release` environment, a commit on `main`, and checks real signing end to end).
+
+## Signing modes
+
+| | development | release |
+|---|---|---|
+| macOS app | `SIGN_IDENTITY` if set, else a local self-signed identity; not notarised | Developer ID Application, hardened runtime, notarised and stapled |
+| Windows files | one throwaway self-signed certificate per build, timestamped | the certificate in `WINDOWS_CERTIFICATE_PFX`, signtool, RFC 3161 timestamp |
+| Update manifests | `release/keys/update-dev.key` (committed on purpose) | `UPDATE_SIGNING_KEY` |
+| Key compiled into builds | `release/keys/update-dev.pub` | `release/keys/update-release.pub` |
+| Published | never | on tags |
+
+Nothing from a development run is distributable: builds trust a key whose private half is in the
+repository. Development output cannot reach `publish`: only a tag push sets `publish`, a tag push
+always signs for release, the job repeats both conditions, and it downloads only the artefact
+`release-files-release`. In release mode any missing credential fails the run and names every
+missing item; it never falls back to development signing, and the development public key is refused
+wherever a release key is expected. (On Windows 11 with Smart App Control on, development-signed
+executables are blocked from running; that was seen on the test machine.)
+
+## Repository settings (to be applied by the owner)
+
+The workflows check what they can, but who may start a release is decided by repository settings.
+Apply all of these before adding any secret:
+
+1. **Tag ruleset** (Settings → Rules → Rulesets → New tag ruleset): target tags matching `v*`,
+   enforcement Active; rules "Restrict creations", "Restrict updates", "Restrict deletions", and
+   "Block force pushes"; bypass list: only the people allowed to release (or a release team).
+   Without this, anyone who can push to the repository can create a `v*` tag.
+2. **Branch protection for `main`** (ruleset on the default branch): require a pull request with at
+   least one approving review, block force pushes and deletions. The `gate` job refuses tags whose
+   commit is not on `main`, so this is what makes "on main" mean "reviewed".
+3. **Environment `release`** (Settings → Environments → New environment):
+   - Deployment branches and tags: "Selected branches and tags", add the tag pattern `v*` and the
+     branch `main` (main is needed for `rollout.yml` and for release-mode dry runs). Together with
+     the tag ruleset, only protected tags and `main` reach the secrets.
+   - Required reviewers: at least one person other than whoever tags. They are asked once per job
+     that uses the environment (`preflight`, `macos`, `windows`, `manifests`, `publish`).
+   - "Prevent self-review" on.
+   - Add the secrets below to this environment only, never as repository secrets.
+4. Actions are pinned to commit SHAs in the workflows; update them deliberately (the comment after
+   each SHA names the version).
+
+## Secrets and variables
+
+Set a secret from a file with `gh secret set NAME --env release < file`.
+
+| Secret | What it is | How to produce it |
+|---|---|---|
+| `MACOS_CERTIFICATE_P12` | Base64 of the Developer ID Application certificate with its private key | Keychain Access → My Certificates → "Developer ID Application: …" → Export as .p12 with a password; `base64 -i DeveloperID.p12 \| gh secret set MACOS_CERTIFICATE_P12 --env release` |
+| `MACOS_CERTIFICATE_PASSWORD` | Password of that .p12 | chosen when exporting |
+| `APPSTORE_CONNECT_API_KEY_P8` | Base64 of an App Store Connect API key (.p8), for notarisation | App Store Connect → Users and Access → Integrations → App Store Connect API → Team Keys → generate (role Developer); the .p8 downloads once; `base64 -i AuthKey_XXXX.p8 \| gh secret set …` |
+| `APPSTORE_CONNECT_KEY_ID` | That key's ID | shown next to the key |
+| `APPSTORE_CONNECT_ISSUER_ID` | The team's issuer ID | shown above the key list |
+| `APPLE_ID` | Alternative to the three above: Apple Account email | — |
+| `APPLE_APP_SPECIFIC_PASSWORD` | App-specific password for that account | account.apple.com → Sign-In and Security → App-Specific Passwords |
+| `APPLE_TEAM_ID` | Ten-character team ID | developer.apple.com → Membership |
+| `WINDOWS_CERTIFICATE_PFX` | Base64 of the Authenticode code-signing certificate with its private key (.pfx) | `[Convert]::ToBase64String([IO.File]::ReadAllBytes('codesign.pfx'))`, see the note below |
+| `WINDOWS_CERTIFICATE_PASSWORD` | Password of that .pfx | chosen when exporting |
+| `UPDATE_SIGNING_KEY` | ML-DSA-87 update signing key: base64 of the 32-byte seed | see "Update key" below |
+| `RELEASES_REPO_TOKEN` | Token that can create releases in the releases repository | fine-grained personal access token, resource owner lab255, only repository `matrix-releases`, permission Contents: read and write; note its expiry |
+
+Exactly one notarisation set must be complete: the three `APPSTORE_CONNECT_*` or the three `APPLE_*`.
+Both complete is an error; an incomplete second set is ignored with a warning. `preflight` decides,
+and the macOS job passes only the chosen set to `scripts/release-macos`.
+
+Windows certificate note: publicly trusted code-signing certificates issued since June 2023 keep
+their private key in hardware (token or cloud HSM) and cannot be exported as a .pfx. `sign.ps1`
+needs an exportable key. With a hardware-backed certificate, the signing part of
+`release/windows/sign.ps1` has to be changed to the provider's tool (for example Azure Artifact
+Signing or a cloud HSM's signtool plug-in); the verification part stays the same.
+
+Repository variables (Settings → Secrets and variables → Actions → Variables), all optional:
+
+| Variable | Default | What |
+|---|---|---|
+| `RELEASES_REPO` | `lab255/matrix-releases` | where releases are published and where the feed is |
+| `INITIAL_ROLLOUT` | `100` | rollout percentage of a new tag's manifests |
+| `MACOS_RUNNER` | `macos-26` | runner label for the macOS job |
+| `MACOS_XCODE` | runner default | path of an Xcode to select, e.g. `/Applications/Xcode_26.2.app` |
+| `UPDATE_SIGNING_PUBLIC_KEY_FILE` | `release/keys/update-release.pub` | public half of `UPDATE_SIGNING_KEY`: what newly signed manifests are verified with. Only changed during key rotation |
+| `UPDATE_FEED_PUBLIC_KEY_FILE` | same as the previous | what the manifests currently live in the feed are verified with. Only changed during key rotation |
+
+### Update key
+
+```
+cargo run --release --manifest-path update/Cargo.toml --bin matrix-release -- \
+  keygen --private ~/update-release.key --public release/keys/update-release.pub
+gh secret set UPDATE_SIGNING_KEY --env release < ~/update-release.key
+git add release/keys/update-release.pub && git commit -m "Release update public key"
+```
+
+Run it from the repository root. Keep an offline copy of the private key (it cannot be recovered, and
+every installed release trusts only its public half), then delete `~/update-release.key`.
+
+## Releases repository
+
+The source repository is private, and private release assets cannot be downloaded without a token.
+Updaters must download anonymously, so releases go to a separate public repository holding nothing
+but releases: `lab255/matrix-releases` (variable `RELEASES_REPO`). Create it public with one commit
+(a README), because a release's tag is created on its default branch. Do not turn on immutable
+releases there: rollouts replace the manifest assets of the latest release. The feed is GitHub's
+stable address for the newest release's assets:
+
+```
+https://github.com/lab255/matrix-releases/releases/latest/download/update-macos.json        (+ .sig)
+https://github.com/lab255/matrix-releases/releases/latest/download/update-windows-x64.json  (+ .sig)
+```
+
+The manifests point at the versioned download URLs (`…/releases/download/vX.Y.Z/…`). `SHA384SUMS`
+lists the three installers only; the manifests carry their own signatures and change with every
+rollout.
+
+## Staged rollout, halt, rollback
+
+Every manifest has `release.rollout` (0–100). An installation is in the rollout when its bucket,
+derived from its random install id and the version, is below that number; a user's manual check
+ignores it. Everyone else is offered `previous`, the release before.
+
+1. Release with a small rollout: set the variable `INITIAL_ROLLOUT` to e.g. `5`, then push the tag.
+2. Widen: `gh workflow run rollout.yml --ref main -f action=set-percent -f percent=25`, later `-f percent=100`.
+3. Halt: `gh workflow run rollout.yml --ref main -f action=halt` (rollout 0: nobody new is offered it).
+4. Roll back: `gh workflow run rollout.yml --ref main -f action=rollback`. The manifest's `release`
+   becomes the previous version and the bad version is listed in `revoked`, so installations that
+   already have it are moved back down to the previous version. Needs a `previous` (the first release
+   cannot be rolled back). Then fix and release a higher version; `revoked` is carried forward.
+
+Add `-f platform=macos` or `-f platform=windows-x64` to change one feed only. The workflow runs only
+from `main`. It downloads the latest release's manifests, verifies them, rewrites them with
+`matrix-release`, re-signs, and replaces them on the same release. A client fetches a manifest and
+its `.sig` as two requests and GitHub cannot replace two assets at once, so both new files are first
+uploaded under staging names (`*.next`) and then swapped in with a few API calls. During those calls
+a client can see a missing file or a mismatched pair; it fails verification and tries again at its
+next check, which is acceptable. If a run is interrupted, the next run (for the same feed) first
+makes live whichever combination of live and staged files verifies, preferring the staged one, and
+removes the leftovers. `rollout.yml` and the `publish` job share one concurrency group, and `publish`
+re-checks the feed under it, so a rollout or rollback is never undone by a release built before it.
+
+## How updates are verified
+
+Both platforms implement the same decision procedure, tested against the shared vectors in
+`update/vectors/v1.json`: verify the ML-DSA-87 signature (context `matrix-update/1`) over the exact
+manifest bytes with the public key built into the app; reject a wrong format, product, platform or
+channel, a sequence lower than the highest one accepted before, or an expired manifest; then apply
+rollout, minimum system version, version comparison and `revoked`.
+
+### macOS client
+
+The app reads the feed URL, the public key and the key kind from its Info.plist (`MatrixUpdateFeedURL`,
+`MatrixUpdatePublicKey`, `MatrixUpdateKeyKind`, written by `scripts/bundle`; absent keys mean updating
+is off). Before installing, the downloaded zip must match the manifest's `size` and `sha384`, and the
+app inside must satisfy the running app's designated requirement (same Developer ID team and bundle
+identifier).
+
+### Windows
+
+`matrix-updater.exe apply` runs daily as SYSTEM from the scheduled task "Matrix Update" (random delay
+up to four hours after 03:00). Its feed URL, public key and key kind are compiled in
+(`MATRIX_UPDATE_FEED_URL`, `MATRIX_UPDATE_PUBLIC_KEY`, `MATRIX_UPDATE_KEY_KIND`; absent means updating
+is off). Before installing, the downloaded MSI must match `size` and `sha384`, carry a valid
+Authenticode chain whose signer certificate subject equals that of the running updater, and have the
+product's UpgradeCode (`0C193F80-ADFB-4A75-8D1B-FAF46E7C8441`) and a ProductVersion equal to the
+manifest's version. The MSI allows downgrades, which is what a rollback installs.
+
+What the MSI (`release/windows/Matrix.wxs`) does so a silent update by SYSTEM works:
+
+- The task copies `matrix-updater.exe` to `%ProgramFiles%\Matrix\run\` and runs the copy, so the MSI
+  it starts can replace the installed updater without a file in use.
+- The updater keeps its state, log and downloads in `%ProgramFiles%\Matrix\state\`, which it creates
+  itself (admin-only, like the rest of Program Files). `run\` and `state\` survive upgrades and
+  downgrades and are removed on a full uninstall.
+- The old version is removed in the same transaction as the new one is installed, so a failed
+  upgrade or downgrade leaves the old version installed.
+- The running `matrix-clipd.exe` is terminated before files are replaced; afterwards the on-demand task
+  "Matrix Clipboard" (principal: the Users group) is run once to start it again. Which logged-on
+  sessions that reaches has not been verified; at the latest, the HKLM Run value "Matrix Clipboard"
+  starts it at the next logon.
+- Both tasks are registered on a fresh install only and deleted only on a full uninstall (and
+  registered again if that uninstall rolls back), so an update never re-registers or deletes the task
+  that is running it. Changing a task definition therefore needs an uninstall and reinstall (or a
+  custom action written for it).
+
+## Key rotation
+
+Installed copies trust only the update public key they were built with, so a new key reaches them
+through a release signed with the old one, and the workflows verify incoming and outgoing manifests
+with separate keys during the change:
+
+1. Generate the new pair. Copy the old public key to `release/keys/update-release-old.pub`, commit the
+   new public half as `release/keys/update-release.pub`, set `UPDATE_SIGNING_PUBLIC_KEY_FILE` to
+   `release/keys/update-release-old.pub`, keep `UPDATE_SIGNING_KEY` on the old key. Release: builds
+   now trust the new key, manifests are still signed with the old one.
+2. Once enough installations run that release: set `UPDATE_SIGNING_KEY` to the new key, delete
+   `UPDATE_SIGNING_PUBLIC_KEY_FILE`, set `UPDATE_FEED_PUBLIC_KEY_FILE` to
+   `release/keys/update-release-old.pub` (the live feed is still old-signed), and re-sign the feed
+   with `rollout.yml -f action=set-percent -f percent=<current>` or release.
+3. Delete `UPDATE_FEED_PUBLIC_KEY_FILE` and `release/keys/update-release-old.pub`.
+
+Installations that never got the step 1 release stop receiving updates after step 2. For the
+code-signing certificates nothing like this is needed on macOS (the designated requirement names the
+team, not the certificate); on Windows the updater compares the signer subject, so a renewed
+certificate must keep the same subject.
+
+## Not covered
+
+- No Windows client yet; the MSI holds the clipboard daemon and the updater. `Matrix.wxs` and
+  `build.ps1` mark where a client executable goes.
+- No Linux packages.
+- No build-provenance attestations: they would be issued for the private source repository and
+  could not be checked by anyone without access to it.
+- No release notes beyond a fixed text; edit the release on GitHub if needed.
