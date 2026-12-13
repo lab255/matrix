@@ -8,6 +8,10 @@ public final class StaticHTTPServer {
     private let queue = DispatchQueue(label: "matrix.http")
     private var listener: NWListener?
 
+    /// Sent with every file: only the page's own scripts and styles run, it connects only to its own
+    /// origin or a WebSocket (the server's port differs from this one), and no other site can frame
+    /// it. web/index.html carries the same policy, less frame-ancestors, for relays that do not send it.
+    static let contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss: ws:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     static let types = ["html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "mjs": "text/javascript; charset=utf-8",
                         "css": "text/css; charset=utf-8", "json": "application/json", "svg": "image/svg+xml", "png": "image/png", "ico": "image/x-icon"]
 
@@ -68,7 +72,8 @@ public final class StaticHTTPServer {
         let request = head.split(separator: "\r\n").first?.split(separator: " ") ?? []
         func send(_ status: String, _ type: String, _ body: Data, headOnly: Bool = false) {
             var h = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n"
-            h += "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+            h += "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+            h += "Content-Security-Policy: \(StaticHTTPServer.contentSecurityPolicy)\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n"
             var out = Data(h.utf8); if !headOnly { out.append(body) }
             c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
         }

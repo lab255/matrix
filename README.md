@@ -34,7 +34,7 @@ Working and tested end to end with a synthetic video source and a simulated HID 
   a sleeping screen) stop streaming, so the server stops capturing; an idle server wakes about
   once a second. A picture that is shown but not in front gets 30 frames a second, agents 15,
   and Low Power Mode on either end lowers the rate again.
-- **Relay:** a Cloudflare Worker and a local equivalent; the relay only sees ciphertext.
+- **Relay:** a Cloudflare Worker and a local equivalent; the relay only sees ciphertext (but it serves the browser client's code to those who use it there: see relay/README.md).
 - **Firmware and daemon:** HID bridge protocol core in portable C, checked byte for byte against
   the Swift implementation; AVR shell and Rust clipboard daemon written around them.
 

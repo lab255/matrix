@@ -112,7 +112,12 @@ matrix://HOST:PORT?pk=<server key ID, 96 hex digits>&token=<32 hex digits>
   on: it has to commit to each bit before the server reveals it, and a wrong guess ends the attempt
   and takes the code down. Whether the client opens or stops still tells it one bit per attempt,
   so its chance per code is at most 21/2^20 (about 1 in 50,000). Each failure is visible to the
-  person (the viewer reports possible interception) and counts towards the server's back-off.
+  person (the viewer reports possible interception) and counts towards the server's back-off,
+  which applies to every client: keys and addresses cost an attacker nothing. A request that ends
+  before any bit was revealed (withdrawn, cancelled on the server, or left to expire) taught its
+  sender nothing about any code, so it only makes further requests from the same source wait;
+  otherwise anyone could shut pairing off for everyone by asking and walking away. The person at
+  the server can also ignore requests for 15 minutes from the prompt.
   Typing the same code into a second attempt would leak more, so a client refuses any code it has
   already been given in the last half hour; an honest server never shows the same code twice. A
   server allows 30 seconds for all 20 rounds once they start. The exchange uses SHA-384 alone, so
@@ -193,7 +198,7 @@ the life of the connection.
 | `control` | `tid`, `holder`?, `you` | Who holds control now. Sent to every client that can see the target. |
 | `paste.result` | `tid`, `typed`, `unmappable`, `dryRun`, `cancelled` | Outcome of a paste. |
 | `leds` | `tid`, `leds` | Target keyboard LEDs: 1 Num Lock, 2 Caps Lock, 4 Scroll Lock. |
-| `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. Sent only to a client that held control of the target continuously from the text's first byte to its end; otherwise (nobody in control, or any change of controller during the text, including release and retake) the whole text is discarded and never sent later. |
+| `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. Sent only to a client that held control of the target continuously from the text's first byte to its end; otherwise (nobody in control, or any change of controller during the text, including release and retake) the whole text is discarded and never sent later. Clients offer it (with a preview) rather than writing it to their own clipboard: software on the target is not trusted to change what the person copied on their own computer. |
 | `pong` | `id`, `ts` (echo), `st` | `st` is the server clock in microseconds, the clock used by video timestamps. |
 | `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `rate_limited`, `bad_code`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `no_wake`, `confirm`, `no_display`, `no_recording`, `recording_stopped`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
 

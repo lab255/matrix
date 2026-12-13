@@ -38,14 +38,15 @@ enum SharingService {
 
     /// Ask the running server for a fresh pairing link (it prints one to its log on SIGUSR1).
     static func newPairingLink(_ completion: @escaping (String?) -> Void) {
-        let log = stateDir.appendingPathComponent("server.log")
-        let before = (try? FileManager.default.attributesOfItem(atPath: log.path)[.size] as? UInt64) ?? 0
+        // The service writes fresh links to this file (replacing it) rather than to its log.
+        let file = stateDir.appendingPathComponent("server/pairing-links")
+        func stamp() -> Date? { (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date }
+        func inode() -> Int? { (try? FileManager.default.attributesOfItem(atPath: file.path))?[.systemFileNumber] as? Int }
+        let before = (stamp(), inode())
         run("/bin/launchctl", ["kill", "SIGUSR1", "gui/\(getuid())/\(label)"])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-            guard let h = try? FileHandle(forReadingFrom: log) else { completion(nil); return }
-            defer { try? h.close() }
-            try? h.seek(toOffset: before)
-            let text = String(decoding: h.readDataToEndOfFile(), as: UTF8.self)
+            guard (stamp(), inode()) != before, let data = try? Data(contentsOf: file) else { completion(nil); return }
+            let text = String(decoding: data, as: UTF8.self)
             completion(text.split(separator: "\n").last { $0.hasPrefix("pair:") }.map { String($0.dropFirst(5)).trimmingCharacters(in: .whitespaces) })
         }
     }

@@ -211,22 +211,24 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(s2.first(errorInfo)?.code == "rate_limited")
         #expect(h.server.status().pairingBlockedUntil != nil && h.server.status().failedPairings == 1)
 
-        // After the wait, requests are taken again; walking away from one counts as a failure too.
+        // After the wait, requests are taken again. Walking away before any of the code was revealed
+        // taught nothing about it: it slows down requests from the same place, but is not a failed
+        // guess, so it does not shut pairing off for everyone.
         try await Task.sleep(nanoseconds: 1_700_000_000)
         let (c3, s3) = request()
         #expect(await waitUntil { s3.first(prompted) != nil })
         c3.close()
-        #expect(await waitUntil { h.server.status().failedPairings == 2 })
         let (c4, s4) = request()
         #expect(await waitUntil { s4.closed != nil })
-        #expect(s4.first(errorInfo)?.message.contains("seconds") == true)
+        #expect(s4.first(errorInfo)?.code == "rate_limited" && s4.first(errorInfo)?.message.contains("seconds") == true)
+        #expect(h.server.status().failedPairings == 1)
         #expect(h.server.store.allClients.isEmpty)
         withExtendedLifetime([c1, c2, c3, c4]) {}
     }
 
     @Test func pairingWithACodeShownOnTheServer() async throws {
         let h = try Harness(); defer { h.tearDown() }
-        h.server.pairingBackoff = [0]                       // the back-off has its own test
+        h.server.pairingBackoff = [0]; h.server.unansweredPairingBackoff = [0]                       // the back-off has its own test
         final class Shown: @unchecked Sendable {
             let lock = NSLock(); var codes = [String](); var dismiss = [() -> Void](); var closed = 0
         }
@@ -300,7 +302,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
     /// commitment is refused, and one that starts over part-way spends the code.
     @Test func pairingCodeIsProvedOverTheSession() async throws {
         let h = try Harness(); defer { h.tearDown() }
-        h.server.pairingBackoff = [0]
+        h.server.pairingBackoff = [0]; h.server.unansweredPairingBackoff = [0]
         h.server.approvePairing = { _, _, _ in {} }
         func request(_ identity: DeviceIdentity) -> (MatrixClient, Seen) {
             var o = MatrixClient.Options(host: "127.0.0.1", port: h.port, name: "x", kind: "probe", identity: identity, pinnedServerKey: h.server.store.identity.keyID)
@@ -376,7 +378,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
     /// the code is refused by the viewer.
     @Test func untrustedServerKeysAreProvedByTheCode() async throws {
         let h = try Harness(); defer { h.tearDown() }
-        h.server.pairingBackoff = [0]
+        h.server.pairingBackoff = [0]; h.server.unansweredPairingBackoff = [0]
         final class Shown: @unchecked Sendable { let lock = NSLock(); var codes = [String]() }
         let shown = Shown()
         h.server.approvePairing = { _, code, _ in shown.lock.lock(); shown.codes.append(code); shown.lock.unlock(); return {} }
