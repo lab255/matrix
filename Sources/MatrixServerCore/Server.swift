@@ -252,6 +252,8 @@ public struct ServerStatus: Codable, Equatable, Sendable {
     /// What the app rules decided lately, newest first; and why they could not be read, if so.
     public var appEvents: [AppRuleEvent]?
     public var appRulesProblem: String?
+    /// The release of Matrix this server is, for the app to tell whether it is the same one.
+    public var version: String?, build: String?
 }
 
 public struct ServerStats: Sendable {
@@ -312,6 +314,8 @@ public final class MatrixServer {
     private let handshakeQueue = DispatchQueue(label: "matrix.handshake", qos: .userInitiated, attributes: .concurrent)
     /// Host name or address clients should use, published with the Bonjour advertisement. Set before `start`.
     public var advertisedHost: String?
+    /// Told in `status`.
+    public var release: (version: String, build: String)?
     /// Advertise the server on the local network as `_matrix._tcp`, so viewers can find it.
     public var advertise = true
     /// The pairing request on show: whose, which session waits, the code, and how to take it down.
@@ -598,7 +602,8 @@ public final class MatrixServer {
                                 advertised: isAdvertised, startedAt: startedAt, updatedAt: Date(), targets: ts, viewers: viewers,
                                 pairingPending: approvalPending, pairedClients: store.allClients.count,
                                 failedPairings: throttle.failures, pairingBlockedUntil: throttle.blockedUntil.flatMap { $0 > Date() ? $0 : nil },
-                                appEvents: appEvents.isEmpty ? nil : appEvents, appRulesProblem: policyProblem)
+                                appEvents: appEvents.isEmpty ? nil : appEvents, appRulesProblem: policyProblem,
+                                version: release?.version, build: release?.build)
         }
     }
 

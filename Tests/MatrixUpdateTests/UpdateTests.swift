@@ -682,3 +682,52 @@ enum HandZip {
         #expect(throws: CodeCheckError.self) { try CodeCheck.checkBundle(app: app, identifier: "dev.other", version: "1.2.3", build: "45") }
     }
 }
+
+@Suite struct ServiceCopyTests {
+    static func copy(_ path: String, _ v: String, _ b: UInt64 = 1) -> AppCopy { AppCopy(path: path, version: Version(v)!, build: b) }
+    static let main = "/Applications/Matrix.app"
+    static let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Matrix.app").path
+    func act(_ mine: AppCopy, _ path: String, _ there: AppCopy?, _ running: (String, String)? = nil, alive: Bool = true) -> ServiceCopy.Action {
+        ServiceCopy.action(mine: mine, service: (path, there), running: running.map { (version: $0.0, build: $0.1) }, alive: alive)
+    }
+
+    @Test func aNewerCopyTakesTheServiceOver() {
+        // Matrix 0.1.0 dragged to /Applications, with the service on 0.1 in ~/Applications.
+        #expect(act(Self.copy(Self.main, "0.1.0", 8), Self.home, Self.copy(Self.home, "0.1", 1)) == .takeOver)
+        #expect(act(Self.copy(Self.main, "0.2.0"), Self.home, nil) == .takeOver)                    // its copy is gone
+        #expect(act(Self.copy(Self.home, "0.1.0", 8), Self.main, Self.copy(Self.main, "0.2.0", 9)) == .handOver(Self.main))
+        #expect(act(Self.copy(Self.main, "0.2.0"), Self.home, Self.copy(Self.home, "0.2.0")) == .nothing)
+    }
+    @Test func aServiceFromBeforeTheAppWasReplacedIsRestarted() {
+        let mine = Self.copy(Self.main, "0.2.0", 9)
+        #expect(act(mine, Self.main, mine, ("0.1.0", "8")) == .restart)
+        #expect(act(mine, Self.main, mine, nil) == .restart)                                        // too old to say
+        #expect(act(mine, Self.main, mine, ("0.2.0", "9")) == .nothing)
+        #expect(act(mine, Self.main, mine, nil, alive: false) == .nothing)
+    }
+    @Test func aBuildBeingTriedOutLeavesTheServiceAlone() {
+        #expect(act(Self.copy("/tmp/dist/Matrix.app", "9.0"), Self.home, Self.copy(Self.home, "0.1")) == .nothing)
+        #expect(act(Self.copy("/Volumes/Matrix/Matrix.app", "9.0"), Self.home, nil) == .nothing)
+    }
+    @Test func onlyAWholeReplacementCounts() {
+        let old = Self.copy(Self.main, "0.1.0", 8), new = Self.copy(Self.main, "0.2.0", 9)
+        var r = ReplacedApp(started: old)
+        #expect(!r.look(now: old) { true })
+        #expect(!r.look(now: new) { true })                 // it may still be being copied
+        #expect(!r.look(now: new) { false })                // and is not whole
+        #expect(r.look(now: new) { true })
+        #expect(!r.look(now: nil) { true })                 // removed: carry on
+        #expect(!r.look(now: new) { true })
+    }
+    @Test func anAgentIsPointedElsewhereAndOtherwiseKept() throws {
+        let f = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".plist")
+        defer { try? FileManager.default.removeItem(at: f) }
+        let before: [String: Any] = ["Label": "x", "KeepAlive": true, "ProgramArguments": [Self.home + "/Contents/MacOS/Matrix", "--serve", "--host", "a.local"]]
+        try PropertyListSerialization.data(fromPropertyList: before, format: .xml, options: 0).write(to: f)
+        #expect(ServiceCopy.app(ofAgent: f) == Self.home)
+        try ServiceCopy.point(agent: f, at: Self.copy(Self.main, "1.0"))
+        let after = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: f), format: nil) as? [String: Any])
+        #expect(after["ProgramArguments"] as? [String] == [Self.main + "/Contents/MacOS/Matrix", "--serve", "--host", "a.local"])
+        #expect(after["KeepAlive"] as? Bool == true && after["Label"] as? String == "x")
+    }
+}

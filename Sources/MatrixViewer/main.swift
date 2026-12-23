@@ -562,8 +562,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if opt("exit-after") == nil, !args.contains("--setup"),
            let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "dev.matrix")
             .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated && $0.activationPolicy != .prohibited }), Bundle.main.bundleIdentifier != nil {
-            other.activate()
-            exit(0)
+            // Unless that one is out of date: Matrix was replaced, or a newer copy opened, while it ran.
+            guard let url = other.bundleURL, let mine = AppCopy(at: Bundle.main.bundleURL), mine.installed, isOutdated(other, at: url, mine: mine) else {
+                other.activate()
+                exit(0)
+            }
+            other.terminate()
+            let until = Date().addingTimeInterval(5)
+            while !other.isTerminated && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            guard other.isTerminated else { other.activate(); exit(0) }          // it is asking something
+        }
+        if opt("exit-after") == nil, opt("snapshot") == nil, !args.contains("--setup") {
+            openNewerCopy()
+            SharingService.followThisApp { [weak self] in
+                // Another signature may mean that macOS asks for its permissions again.
+                DispatchQueue.global().async { if SetupWizard.needsAttention() { DispatchQueue.main.async { self?.bringForward(); self?.setup.show() } } }
+            }
         }
         // Test hook: `--appearance light|dark`, whatever the system is set to.
         if let name = opt("appearance") { NSApp.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua) }
@@ -744,8 +758,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Opening Matrix again (Finder, Dock, `open`) while it runs: show what a fresh launch would.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        openNewerCopy()
         if !hasVisibleWindows || NSApp.activationPolicy() == .accessory { openMain() }
         return true
+    }
+
+    /// `other` runs an older release than this one: from an older copy, or from this one before it was replaced.
+    private func isOutdated(_ other: NSRunningApplication, at url: URL, mine: AppCopy) -> Bool {
+        if url.standardizedFileURL.path != mine.path { return AppCopy(at: url).map { mine.newer(than: $0) } ?? true }
+        guard let began = other.launchDate, let placed = try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]).addedToDirectoryDate else { return false }
+        return began < placed
+    }
+
+    /// The service runs a newer copy of Matrix than this: have that one opened instead, so that the
+    /// two are the same. Only one signed by the same people.
+    private func openNewerCopy() {
+        guard sessions.isEmpty, let mine = AppCopy(at: Bundle.main.bundleURL), let path = ServiceCopy.app(ofAgent: SharingService.agentPlist),
+              case .handOver = ServiceCopy.action(mine: mine, service: (path, AppCopy(at: URL(fileURLWithPath: path))), running: nil, alive: false),
+              let requirement = try? CodeCheck.runningRequirement(),
+              (try? CodeCheck.validate(app: URL(fileURLWithPath: path), requirement: requirement)) != nil else { return }
+        let c = NSWorkspace.OpenConfiguration(); c.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: c) { _, error in if error == nil { exit(0) } }
     }
 
     /// What a launch without arguments shows: the main window, with the Macs already open (or, at
