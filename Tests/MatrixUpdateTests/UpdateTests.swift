@@ -691,6 +691,21 @@ enum HandZip {
         ServiceCopy.action(mine: mine, service: (path, there), running: running.map { (version: $0.0, build: $0.1) }, alive: alive)
     }
 
+    @Test func theServiceIsKnownByItsArguments() throws {
+        func windowless(_ args: [String]) throws -> (Bool, [String]) {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", "read x", "Matrix"] + args; p.standardInput = Pipe()
+            try p.run(); defer { p.terminate() }
+            usleep(100_000)
+            return (MatrixProcess.windowless(p.processIdentifier), MatrixProcess.arguments(of: p.processIdentifier))
+        }
+        let (service, all) = try windowless(["--serve", "", "--host", "a b"])
+        #expect(service && Array(all.suffix(4)) == ["--serve", "", "--host", "a b"], "\(all)")
+        #expect(try windowless([UpdateHelper.flag, "{}"]).0)
+        #expect(try !windowless(["--tray"]).0 && !windowless([]).0)
+        #expect(MatrixProcess.arguments(of: 99_999_999).isEmpty)
+    }
+
     @Test func aNewerCopyTakesTheServiceOver() {
         // Matrix 0.1.0 dragged to /Applications, with the service on 0.1 in ~/Applications.
         #expect(act(Self.copy(Self.main, "0.1.0", 8), Self.home, Self.copy(Self.home, "0.1", 1)) == .takeOver)

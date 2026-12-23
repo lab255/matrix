@@ -88,6 +88,32 @@ public enum ServiceCopy {
     }
 }
 
+/// Matrix's processes all look like the same app to macOS. What each one is for is in its arguments.
+public enum MatrixProcess {
+    /// Posted by a Matrix that was opened while another runs, for that one to show its window.
+    public static let open = Notification.Name("dev.matrix.open")
+
+    /// The sharing service or an update helper: it has no windows. Not judged by its activation
+    /// policy: macOS makes a menu bar app of the service whenever somebody opens Matrix.
+    public static func windowless(_ pid: pid_t) -> Bool {
+        let a = arguments(of: pid)
+        return a.contains("--serve") || a.contains(UpdateHelper.flag)
+    }
+
+    /// The arguments a process of this user was started with; empty if it has gone.
+    public static func arguments(of pid: pid_t) -> [String] {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > 4 else { return [] }
+        // The number of arguments, the path of the executable, padding, then the arguments (and the environment).
+        let count = buf.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
+        let path = buf[4..<size].prefix { $0 != 0 }
+        let rest = buf[path.endIndex..<size].drop { $0 == 0 }
+        return rest.split(separator: 0, maxSplits: max(count, 1), omittingEmptySubsequences: false).prefix(count).map { String(decoding: $0, as: UTF8.self) }
+    }
+}
+
 /// Lets a running process notice that the app it was started from has been replaced.
 public struct ReplacedApp: Sendable {
     public let started: AppCopy
