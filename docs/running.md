@@ -71,7 +71,7 @@ only). A display plugged in later is offered after the server restarts.
 
 ```
 scripts/bundle
-scripts/install-host            # copies Matrix.app to ~/Applications, starts it at login, prints pairing links
+scripts/install-host            # puts Matrix.app in Applications, starts it at login, prints pairing links
 scripts/install-host pair       # fresh links later
 ```
 
@@ -93,6 +93,14 @@ button at the foot of the window's sidebar). Sharing is about this Mac as others
 
 The permissions checklist (**Share This Mac…**) opens from Overview, and by itself while something
 is missing. The server writes what the Sharing window shows to `~/.matrix/server/status.json` every second.
+
+The window, the menu bar icon and the sharing service are one app, and Matrix keeps them on the same
+copy and the same release. If Matrix is in `/Applications`, the service runs it from there; without
+one, `install-host` puts it in `~/Applications`. When Matrix is replaced (by an update, or by a newer one
+dragged over it), the service starts again as the new release, as soon as nobody is watching this
+Mac. Opening a newer copy than the service runs moves the service to it, and the older copy goes to
+the Trash; opening an older copy opens the newer one. A copy signed by someone else (your own
+build, then a release) is a different app to macOS, which asks for the permissions once more.
 
 ### Capture cards
 

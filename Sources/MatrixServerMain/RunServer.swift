@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import AVFoundation
 import MatrixProtocol
@@ -5,6 +6,7 @@ import MatrixCrypto
 import MatrixMedia
 import MatrixServerCore
 import MatrixHID
+import MatrixUpdate
 
 /// matrix-server [--config file.json] [--state-dir dir] [--port n] [--host name] [--web-dir dir] [--tls-p12 file --tls-password pw]
 ///               [--relay wss://relay.example [--relay-secret s]]
@@ -140,6 +142,8 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         server.log = { print("[server] \($0)") }
         let host = opt("host") ?? ProcessInfo.processInfo.hostName
         server.advertisedHost = host
+        let copy = AppCopy(at: Bundle.main.bundleURL)       // as it is now: it may be replaced while this runs
+        server.release = copy.map { ($0.version.text, String($0.build)) }
         server.advertise = !args.contains("--no-advertise")
         // Viewers that found this server on the network ask to pair; a person at this Mac answers.
         if !args.contains("--no-pairing-prompt") {
@@ -222,12 +226,40 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         sigint.setEventHandler { server.stop(); exit(0) }
         sigint.resume()
+        if Bundle.main.bundleIdentifier != nil {
+            let t = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in MainActor.assumeIsolated { stayInBackground() } }
+            t.tolerance = 1
+        }
+        // The app was replaced (an update, or a newer one dragged over it): launchd starts this
+        // service again, as the new release. Not while someone is watching.
+        let watch = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "matrix.replaced"))
+        if let copy, copy.installed, getppid() == 1 {
+            var replaced = ReplacedApp(started: copy)
+            watch.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(5))
+            watch.setEventHandler {
+                let app = URL(fileURLWithPath: copy.path)
+                guard replaced.look(now: AppCopy(at: app), valid: { (try? CodeCheck.validate(app: app, requirement: nil)) != nil }),
+                      server.status().viewers.allSatisfy(\.viewing.isEmpty) else { return }
+                print("Matrix \(copy.version) has been replaced; starting again as the new one")
+                server.stop(); exit(0)
+            }
+            watch.resume()
+        }
         // A run loop, not `dispatchMain`: macOS tells of a switched keyboard layout through it.
         while true { RunLoop.main.run(mode: .default, before: .distantFuture) }
     } catch {
         print("failed to start: \(error)")
         exit(1)
     }
+}
+
+/// The server is no app to macOS (see the start of the viewer's main.swift), or a click on Matrix is
+/// sent to it, which has no windows: "Matrix is not running anymore". Being refused a permission can
+/// make it one again, so this is looked at now and then, and put right.
+@MainActor private func stayInBackground() {
+    guard NSApplication.shared.activationPolicy() != .prohibited else { return }
+    print("macOS took the server for an app; back to the background")
+    NSApplication.shared.setActivationPolicy(.prohibited)
 }
 
 /// Asks the person at this Mac whether a client may use an app that needs approval. Return, Esc

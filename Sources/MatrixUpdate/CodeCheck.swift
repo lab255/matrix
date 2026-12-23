@@ -52,8 +52,8 @@ public enum CodeCheck {
     }
 
     /// The bundle at `app` is validly signed, all of it (strict, nested code, every architecture),
-    /// and satisfies `requirement`.
-    public static func validate(app: URL, requirement: SecRequirement) throws {
+    /// and satisfies `requirement`, if there is one.
+    public static func validate(app: URL, requirement: SecRequirement?) throws {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else { throw CodeCheckError.invalid("cannot read \(app.lastPathComponent)") }
         let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode | kSecCSCheckAllArchitectures)

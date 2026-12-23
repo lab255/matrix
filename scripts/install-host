@@ -10,13 +10,16 @@
 #              MATRIX_PORT  port for the native viewer (default 7341; the browser client uses the next one)
 #              MATRIX_NO_TRAY=1  no menu bar icon at login
 #
-# The same Matrix.app is also the viewer: open it from ~/Applications to connect to other Macs.
+# The same Matrix.app is also the viewer: open it from Applications to connect to other Macs.
 #
 # The first start asks for two permissions on this Mac's screen: Screen & System Audio Recording, and
 # Accessibility (to control it). The server keeps running and picks them up once they are granted.
 set -e
 label=dev.matrix.server
+# One copy only: the app in /Applications, if there is one (dragged there from the disk image), and
+# otherwise ~/Applications. A second would be another app to macOS, with permissions of its own.
 app_dest="$HOME/Applications/Matrix.app"
+[[ -d /Applications/Matrix.app && -w /Applications/Matrix.app ]] && app_dest=/Applications/Matrix.app
 exe="$app_dest/Contents/MacOS/Matrix"
 state="$HOME/.matrix"
 agent="$HOME/Library/LaunchAgents/$label.plist"
@@ -76,6 +79,7 @@ fi
 if [[ "$(cd "$src" && pwd -P)" != "$(cd "$app_dest" 2>/dev/null && pwd -P)" ]]; then
   rm -rf "$app_dest"; ditto "$src" "$app_dest"
 fi
+[[ "$app_dest" == /Applications/Matrix.app ]] && rm -rf "$HOME/Applications/Matrix.app"          # an earlier install's copy
 rm -rf "$HOME/Applications/Matrix Server.app" "$HOME/Applications/Matrix Viewer.app"     # the earlier two-app layout
 xattr -dr com.apple.quarantine "$app_dest" 2>/dev/null || true
 

@@ -5,6 +5,7 @@ import ApplicationServices
 import MatrixCrypto
 import MatrixProtocol
 import MatrixServerCore
+import MatrixUpdate
 
 /// Paths and commands for the sharing service that `install-host` sets up (a LaunchAgent running this
 /// same app with --serve). The viewer and the server are one signed app, so permissions granted here
@@ -94,6 +95,37 @@ enum SharingService {
             guard (stamp(), inode()) != before, let data = try? Data(contentsOf: file) else { completion(nil); return }
             let text = String(decoding: data, as: UTF8.self)
             completion(text.split(separator: "\n").last { $0.hasPrefix("pair:") }.map { String($0.dropFirst(5)).trimmingCharacters(in: .whitespaces) })
+        }
+    }
+
+    static let trayAgent = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(Installer.trayLabel).plist")
+
+    /// Keep the service on the same copy of Matrix as this process (see `ServiceCopy`). Someone
+    /// watching this Mac is not cut off for it: it is tried again each minute until nobody is.
+    /// - Parameter changed: called on the main queue when the service moved to this copy.
+    static func followThisApp(changed: @escaping () -> Void) {
+        guard testDir == nil, installed, let mine = AppCopy(at: Bundle.main.bundleURL), mine.installed else { return }
+        DispatchQueue.global(qos: .utility).async {
+            guard let path = ServiceCopy.app(ofAgent: agentPlist) else { return }
+            let s = status()
+            let running = s.flatMap { s in s.version.map { ($0, s.build ?? "0") } }
+            let action = ServiceCopy.action(mine: mine, service: (path, AppCopy(at: URL(fileURLWithPath: path))), running: running, alive: s != nil)
+            guard action == .takeOver || action == .restart else { return }
+            guard s?.viewers.allSatisfy(\.viewing.isEmpty) ?? true else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 60) { followThisApp(changed: changed) }
+                return
+            }
+            if action == .restart { restart(); return }
+            do {
+                try ServiceCopy.point(agent: agentPlist, at: mine)
+                let ok = ServiceCopy.reload(label, agent: agentPlist)
+                print("sharing now runs \(mine.path)\(ok ? "" : ", but could not be started")")
+                if ServiceCopy.app(ofAgent: trayAgent) != nil { try ServiceCopy.point(agent: trayAgent, at: mine); ServiceCopy.reload(Installer.trayLabel, agent: trayAgent) }
+                // The copy left behind would be found by Spotlight, and opened by mistake. It can be had back from the Trash.
+                let old = URL(fileURLWithPath: path)
+                if AppCopy(at: old)?.installed == true { try? FileManager.default.trashItem(at: old, resultingItemURL: nil) }
+                DispatchQueue.main.async(execute: changed)
+            } catch { print("could not move sharing to \(mine.path): \(error)") }
         }
     }
 
