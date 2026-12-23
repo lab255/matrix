@@ -9,16 +9,17 @@ config="${1:-$root/examples/hd60.json}"
 log="$HOME/.matrix/server.log"; mkdir -p "$HOME/.matrix"
 pkill -f "Matrix.app/Contents/MacOS/Matrix --serve" 2>/dev/null && sleep 0.5
 : > "$log"
+links="$HOME/.matrix/server/pairing-links"; rm -f "$links"   # run with --log, the server writes its links here
 if [[ "$config" == none ]]; then
   open -n "$root/dist/Matrix.app" --args --serve --log "$log" --host 127.0.0.1
 else
   open -n "$root/dist/Matrix.app" --args --serve --config "$config" --log "$log" --host 127.0.0.1
 fi
-for i in {1..100}; do grep -q '^pair:' "$log" && break; sleep 0.1; done
-link="$(grep '^pair:' "$log" | tail -1 | awk '{print $2}')"
+for i in {1..100}; do grep -q '^pair:' "$links" 2>/dev/null && break; sleep 0.1; done
+link="$(grep '^pair:' "$links" 2>/dev/null | tail -1 | awk '{print $2}')"
 [[ -n "$link" ]] || { echo "the server did not start; see $log"; tail -5 "$log"; exit 1; }
 grep -q "waiting for camera access" "$log" && echo "If macOS asks, allow camera access for Matrix (needed for the capture card)."
 echo "server log: $log"
-grep '^web:' "$log" | tail -1 | sed 's/^web:  /browser client: /'
+grep '^web:' "$links" | tail -1 | sed 's/^web:  /browser client: /'
 # The viewer remembers a server it has paired with; the link is only needed the first time.
 open -n "$root/dist/Matrix.app" --args --link "$link"

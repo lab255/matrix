@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Wherever this page is served from (the server, a relay): only its own scripts run. frame-ancestors only works as a header; the servers send it. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss: ws:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'">
 <title>Matrix</title>
 <link rel="stylesheet" href="style.css">
 </head>

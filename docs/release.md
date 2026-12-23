@@ -7,17 +7,26 @@ Two workflows do everything: `.github/workflows/release.yml` builds, signs and p
 
 - Environment `release` exists. Deployment policy: `v*` tags only. No required reviewers (the
   repository's plan rejects them with HTTP 422).
-- Releases repository `lab255/matrix-releases` exists and is public; the environment variable
-  `RELEASES_REPO` is set to it.
 - Environment secrets present: `MACOS_CERTIFICATE_P12` (Developer ID Application: Lab255 Private
   Limited (CPSYSMAZTA)), `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`,
-  `APPLE_TEAM_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`.
-- Environment variables present: `RELEASES_REPO`, `AZURE_SIGNING_ENDPOINT`
+  `APPLE_TEAM_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `UPDATE_SIGNING_KEY`.
+- Environment variables present: `AZURE_SIGNING_ENDPOINT`
   (`https://eus.codesigning.azure.net`), `AZURE_SIGNING_ACCOUNT` (`Lab255`), `AZURE_SIGNING_PROFILE`
   (`Lab255`).
 - `release/keys/update-release.pub` is committed.
-- **Still missing:** the secrets `UPDATE_SIGNING_KEY` (every release-mode run stops in `preflight`
-  until it is set) and `RELEASES_REPO_TOKEN` (needed only by tag pushes, which publish).
+- Releases are published in this repository with the workflow's own `GITHUB_TOKEN`. There is no
+  releases repository and no cross-repository credential. The secrets `RELEASES_REPO_TOKEN` and
+  `RELEASES_DEPLOY_KEY` and the variable `RELEASES_REPO` are not used; delete them if they exist.
+- This repository is public, so the feed and the installers are readable without credentials.
+  Secret scanning (with non-provider patterns) and push protection are on: a push containing
+  something that looks like a credential is rejected, which is the first thing to check when a push
+  fails.
+- Only `release/keys/update-release.pub` is committed; its private seed exists only as the secret
+  `UPDATE_SIGNING_KEY` (and wherever the owner keeps the backup). `.gitignore` ignores `*.key`,
+  `*.p12`, `*.pfx`, `*.p8`, `*.pem`, `dist/` and `.build/`, and the `gate` job fails any run in which
+  such a file is tracked. The one exception is `release/keys/update-dev.key`, the development key,
+  public on purpose.
+- No workflow run has completed yet.
 
 A release-mode run that lacks something stops in `gate` or `preflight` and names every missing item.
 
@@ -42,13 +51,18 @@ A tag `vX.Y.Z` always means release signing and publishing. The run goes:
    `UPDATE_SIGNING_KEY` belongs to the public key (signs a probe manifest and verifies it).
 3. `macos` and `windows` in parallel, then `manifests`, then `publish`.
 
-`publish` holds the feed lock shared with `rollout.yml`, re-checks that the latest release and its
-manifests are still exactly what `manifests` built on (otherwise it stops: re-run the workflow),
-creates the GitHub Release as a draft, uploads the DMG, the zip, the MSI, both manifests with their
-`.sig` files and `SHA384SUMS`, checks the asset names, and only then publishes it. Drafts are
-invisible to `releases/latest`, so the feed never points at a half-uploaded release. Afterwards it
-downloads the manifests from the public feed URL and verifies them. A failed attempt leaves a draft;
-the next attempt replaces it but never touches a published release.
+`publish` is the only job that can write (`permissions: contents: write`); it uses the workflow's
+own `GITHUB_TOKEN` and reads no secret. It holds the feed lock shared with `rollout.yml`, verifies
+`SHA384SUMS`, the MSI checksum file and the signatures of both manifests, and re-checks that the
+latest release and its manifests are still exactly what `manifests` built on and that the version
+is strictly higher (otherwise it stops: re-run the workflow). Then it creates the GitHub Release on
+the pushed tag as a draft, uploads every file the build produced in `dist/release` (the DMG, the zip,
+the MSI and its `.sha384`, both manifests with their `.sig` files, `SHA384SUMS`), checks that the
+draft holds exactly those names, and only then publishes it as latest. Drafts are invisible to
+`releases/latest`, so the feed never points at a half-uploaded release. Afterwards it downloads the
+manifests from the latest release and verifies them, and fetches the feed address without
+credentials, failing if it does not serve them. A failed attempt leaves a draft; the next attempt replaces it but never
+touches a published release.
 
 ## Dry run
 
@@ -126,7 +140,6 @@ Required in release mode (`preflight` lists every one that is missing):
 - one complete notarisation set (below);
 - secrets `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `UPDATE_SIGNING_KEY`;
 - variables `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`;
-- secret `RELEASES_REPO_TOKEN`, only when publishing (tag pushes; `rollout.yml` always).
 
 | Secret | What it is | How to produce it |
 |---|---|---|
@@ -142,7 +155,6 @@ Required in release mode (`preflight` lists every one that is missing):
 | `AZURE_CLIENT_ID` | Application (client) ID of that service principal | same page |
 | `AZURE_CLIENT_SECRET` | A client secret of that app | the app → Certificates & secrets; note its expiry. The app needs the role "Trusted Signing Certificate Profile Signer" on the signing account or profile |
 | `UPDATE_SIGNING_KEY` | ML-DSA-87 update signing key: base64 of the 32-byte seed | see "Update key" below |
-| `RELEASES_REPO_TOKEN` | Token that can create releases in the releases repository | fine-grained personal access token, resource owner lab255, only repository `matrix-releases`, permission Contents: read and write; note its expiry |
 
 Exactly one notarisation set must be complete: the three `APPSTORE_CONNECT_*` or the three `APPLE_*`.
 Both complete is an error; an incomplete second set is ignored with a warning. `preflight` decides,
@@ -175,7 +187,6 @@ apply to release-mode runs and `rollout.yml` only.
 
 | Variable | Default | What |
 |---|---|---|
-| `RELEASES_REPO` | `lab255/matrix-releases` | where releases are published and where the feed is (set on the environment) |
 | `INITIAL_ROLLOUT` | `100` | rollout percentage of a new tag's manifests |
 | `MACOS_RUNNER` | `macos-26` | runner label for the macOS job |
 | `MACOS_XCODE` | runner default | path of an Xcode to select, e.g. `/Applications/Xcode_26.2.app` |
@@ -194,23 +205,30 @@ git add release/keys/update-release.pub && git commit -m "Release update public 
 Run it from the repository root. Keep an offline copy of the private key (it cannot be recovered, and
 every installed release trusts only its public half), then delete `~/update-release.key`.
 
-## Releases repository
+## Where the feed is
 
-The source repository is private, and private release assets cannot be downloaded without a token.
-Updaters must download anonymously, so releases go to a separate public repository holding nothing
-but releases: `lab255/matrix-releases` (variable `RELEASES_REPO`). Create it public with one commit
-(a README), because a release's tag is created on its default branch. Do not turn on immutable
-releases there: rollouts replace the manifest assets of the latest release. The feed is GitHub's
-stable address for the newest release's assets:
+Releases are GitHub Releases of this repository. The feed is the latest release's manifests:
 
 ```
-https://github.com/lab255/matrix-releases/releases/latest/download/update-macos.json        (+ .sig)
-https://github.com/lab255/matrix-releases/releases/latest/download/update-windows-x64.json  (+ .sig)
+https://github.com/lab255/matrix/releases/latest/download/update-macos.json        (+ .sig)
+https://github.com/lab255/matrix/releases/latest/download/update-windows-x64.json  (+ .sig)
 ```
 
-The manifests point at the versioned download URLs (`…/releases/download/vX.Y.Z/…`). `SHA384SUMS`
-lists the three installers only; the manifests carry their own signatures and change with every
-rollout.
+The address is set in one place: the single line of `release/update-feed-base`. `scripts/bundle`
+writes `<base>/update-macos.json` into the app's Info.plist, and the Windows job compiles
+`<base>/update-windows-x64.json` into `matrix-updater`. For one build it can be overridden with
+`MATRIX_UPDATE_FEED_BASE=<address>` or `MATRIX_RELEASES_REPO=<owner>/<name>`.
+
+The updaters fetch without credentials, so this works only while the repository is public (it is).
+`publish` and `rollout.yml` fetch the feed address without credentials at the end of every run and
+fail if it does not serve the new manifests. If the repository is ever made private again, mirror the
+release files to a public address, change `release/update-feed-base` to it, and change the `download`
+address in the `manifests` job of `release.yml` to where the installers are mirrored. Apps already
+installed keep the address they were built with.
+
+`SHA384SUMS` lists the three installers only; the manifests carry their own signatures and change
+with every rollout. Do not turn on immutable releases: rollouts replace the manifest assets of the
+latest release.
 
 ## Staged rollout, halt, rollback
 
@@ -231,17 +249,28 @@ Add `-f platform=macos` or `-f platform=windows-x64` to change one feed only.
 `rollout.yml` needs the `release` environment, which admits `v*` tags only, so it is dispatched on a
 tag ref, normally the latest release tag (`v1.2.3` above). The ref only selects which version of
 `rollout.yml` runs and lets the job into the environment; what is rewritten is always the latest
-release in the releases repository, whichever tag is given. A secretless `gate` job first refuses
-any ref that is not a `v*` tag or whose commit is not on `main`. A change to `rollout.yml` therefore
-takes effect with the next release tag (or a `v*` tag made on `main` for the purpose). It downloads the latest release's manifests, verifies them, rewrites them with
-`matrix-release`, re-signs, and replaces them on the same release. A client fetches a manifest and
-its `.sig` as two requests and GitHub cannot replace two assets at once, so both new files are first
-uploaded under staging names (`*.next`) and then swapped in with a few API calls. During those calls
-a client can see a missing file or a mismatched pair; it fails verification and tries again at its
-next check, which is acceptable. If a run is interrupted, the next run (for the same feed) first
-makes live whichever combination of live and staged files verifies, preferring the staged one, and
-removes the leftovers. `rollout.yml` and the `publish` job share one concurrency group, and `publish`
-re-checks the feed under it, so a rollout or rollback is never undone by a release built before it.
+release, whichever tag is given. A secretless `gate` job first refuses any ref that is not a `v*`
+tag or whose commit is not on `main`. A change to `rollout.yml` therefore takes effect with the next
+release tag (or a `v*` tag made on `main` for the purpose).
+
+It downloads the latest release's manifests, verifies them, rewrites them with `matrix-release`,
+re-signs, replaces them on the same release with the workflow's own `GITHUB_TOKEN`
+(`gh release upload --clobber`), then downloads them again and compares. A client fetches a manifest
+and its `.sig` as two requests, and GitHub replaces assets one at a time (delete, then upload), so
+during the replacement a client can see a missing file or a mismatched pair; it fails verification
+and tries again at its next check.
+
+If a run stops in the middle of the replacement, the feed can be left with a missing file or a
+mismatched pair, and later rollout and release runs refuse to build on it. The run keeps the new,
+already signed manifests as the artefact `rollout-next`; finish by hand (needs no secret):
+
+```
+gh run download <run id> -n rollout-next -D next
+gh release upload vX.Y.Z next/update-macos.json next/update-macos.json.sig --clobber      # and/or windows-x64
+```
+
+`rollout.yml` and the `publish` job share one concurrency group, and `publish` re-checks the feed
+under it, so a rollout or rollback is never undone by a release built before it.
 
 ## How updates are verified
 
@@ -325,6 +354,6 @@ provider with a different subject would cut installed copies off from updates.
 - No Windows client yet; the MSI holds the clipboard daemon and the updater. `Matrix.wxs` and
   `build.ps1` mark where a client executable goes.
 - No Linux packages.
-- No build-provenance attestations: they would be issued for the private source repository and
-  could not be checked by anyone without access to it.
+- No build-provenance attestations. The repository is public now, so they could be added
+  (`actions/attest-build-provenance`); nothing issues them yet.
 - No release notes beyond a fixed text; edit the release on GitHub if needed.

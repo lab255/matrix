@@ -1,7 +1,8 @@
 # Matrix release pipeline. See docs/release.md.
 #
 #   tag vX.Y.Z   release signing, notarisation, signed update manifests, published as a GitHub Release
-#                in the public releases repository (vars.RELEASES_REPO, default lab255/matrix-releases).
+#                in this repository with the workflow's own GITHUB_TOKEN. No other credential reaches
+#                GitHub: there is no releases repository, token or deploy key.
 #   dispatch     dry run: builds, signs (development by default), makes and verifies manifests, and
 #                keeps everything as workflow artefacts. A dispatch never publishes. With
 #                -f signing=release it must be dispatched on a v* tag ref (--ref), because the
@@ -57,6 +58,20 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0   # all branches, for the "commit is on main" check
+
+      # The repository is public. Only release/keys/update-release.pub is committed; its seed lives
+      # in the secret UPDATE_SIGNING_KEY. The development update key is public on purpose.
+      - name: No key material in the tree
+        run: |
+          set -euo pipefail
+          found="$(git ls-files | grep -iE '\.(key|p12|pfx|p8|pem)$' | grep -vxF 'release/keys/update-dev.key' || true)"
+          if [[ -n "$found" ]]; then
+            while read -r f; do echo "::error file=$f::$f looks like key material and is tracked; remove it from the repository and rotate the key"; done <<< "$found"
+            exit 1
+          fi
+          tracked="$(git ls-files -- dist .build | head -n 5)"
+          [[ -z "$tracked" ]] || { echo "::error::build output is tracked (dist/ or .build/): $tracked"; exit 1; }
+          echo "no key material or build output is tracked"
 
       - name: Resolve mode and check the commit
         id: resolve
@@ -138,7 +153,6 @@ jobs:
     outputs:
       notary: ${{ steps.check.outputs.notary }}
       rollout: ${{ steps.check.outputs.rollout }}
-      releases_repo: ${{ steps.check.outputs.releases_repo }}
     env:
       SIGNING: ${{ needs.gate.outputs.signing }}
       VERSION: ${{ needs.gate.outputs.version }}
@@ -147,7 +161,8 @@ jobs:
       COMMIT: ${{ github.sha }}
       IN_ROLLOUT: ${{ inputs.rollout }}
       INITIAL_ROLLOUT: ${{ vars.INITIAL_ROLLOUT }}
-      RELEASES_REPO: ${{ vars.RELEASES_REPO || 'lab255/matrix-releases' }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
       FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
     steps:
@@ -174,7 +189,6 @@ jobs:
           AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
         run: |
           set -euo pipefail
           problems=()
@@ -194,9 +208,6 @@ jobs:
             for name in AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE; do
               [[ -n "${!name:-}" ]] || problems+=("variable $name is empty or missing")
             done
-            if [[ "$PUBLISH" == true && -z "${RELEASES_REPO_TOKEN:-}" ]]; then
-              problems+=("secret RELEASES_REPO_TOKEN is empty or missing (needed to publish)")
-            fi
 
             # Notarisation: exactly one complete credential set; the macOS job uses what this decides.
             api=(APPSTORE_CONNECT_API_KEY_P8 APPSTORE_CONNECT_KEY_ID APPSTORE_CONNECT_ISSUER_ID)
@@ -231,32 +242,30 @@ jobs:
               fi
             done
 
-            # A tag must be higher than what the releases repository serves as latest (checked again under the publish lock).
+            # A tag must be higher than the latest published release (checked again under the publish lock).
             if [[ "$PUBLISH" == true ]]; then
-              body="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/latest-release.json"
-              auth=()
-              [[ -n "${RELEASES_REPO_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $RELEASES_REPO_TOKEN")
-              code="$(curl -sS -o "$body" -w '%{http_code}' ${auth[@]+"${auth[@]}"} \
-                -H 'Accept: application/vnd.github+json' \
-                "https://api.github.com/repos/$RELEASES_REPO/releases/latest" || true)"
-              if [[ "$code" == 200 ]]; then
-                latest="$(jq -r .tag_name "$body")"
+              if latest="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2> "$RUNNER_TEMP/latest.err")"; then
                 highest="$(printf '%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n 1)"
                 if [[ "${latest#v}" == "$VERSION" || "$highest" != "$VERSION" ]]; then
-                  problems+=("version $VERSION is not higher than the latest published release $latest in $RELEASES_REPO")
+                  problems+=("version $VERSION is not higher than the latest published release $latest")
                 else
-                  echo "latest published release in $RELEASES_REPO: $latest; $VERSION is higher"
+                  echo "latest published release: $latest; $VERSION is higher"
                 fi
-              elif [[ "$code" == 404 ]]; then
-                echo "::notice::$RELEASES_REPO has no published release yet (or the token cannot see it)"
+              elif grep -q 'HTTP 404' "$RUNNER_TEMP/latest.err"; then
+                echo "::notice::no published release yet; $VERSION will be the first"
               else
-                echo "::warning::$RELEASES_REPO not reachable (HTTP $code); version order checked again before publishing"
+                problems+=("cannot read the latest release of $REPO: $(tr '\n' ' ' < "$RUNNER_TEMP/latest.err")")
               fi
             fi
           else
             for f in release/keys/update-dev.pub release/keys/update-dev.key; do
               [[ -s "$f" ]] || problems+=("file $f is missing (the committed development update key pair)")
             done
+          fi
+
+          # The one place the feed address is set; both apps are built with it.
+          if ! [[ "$(tr -d '[:space:]' < release/update-feed-base 2>/dev/null)" =~ ^https://[^[:space:]]+[^/]$ ]]; then
+            problems+=("file release/update-feed-base must hold one https address without a trailing slash (the update feed base)")
           fi
 
           if (( ${#problems[@]} > 0 )); then
@@ -268,14 +277,13 @@ jobs:
           {
             echo "notary=$notary"
             echo "rollout=$rollout"
-            echo "releases_repo=$RELEASES_REPO"
           } >> "$GITHUB_OUTPUT"
-          echo "preflight complete ($SIGNING mode); notarisation: $notary; rollout $rollout; releases repository $RELEASES_REPO"
+          echo "preflight complete ($SIGNING mode); notarisation: $notary; rollout $rollout; feed $(cat release/update-feed-base)"
           {
             echo
-            echo "| signing | version | build | publish | rollout | releases repository | commit |"
-            echo "|---|---|---|---|---|---|---|"
-            echo "| $SIGNING | $VERSION | $BUILD | $PUBLISH | $rollout | $RELEASES_REPO | $COMMIT |"
+            echo "| signing | version | build | publish | rollout | commit |"
+            echo "|---|---|---|---|---|---|"
+            echo "| $SIGNING | $VERSION | $BUILD | $PUBLISH | $rollout | $COMMIT |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build matrix-release
@@ -310,7 +318,6 @@ jobs:
       MATRIX_VERSION: ${{ needs.gate.outputs.version }}
       MATRIX_BUILD: ${{ needs.gate.outputs.build }}
       MATRIX_SIGNING: ${{ needs.gate.outputs.signing }}
-      MATRIX_RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       NOTARY: ${{ needs.preflight.outputs.notary }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -421,7 +428,6 @@ jobs:
       MATRIX_VERSION: ${{ needs.gate.outputs.version }}
       MATRIX_BUILD: ${{ needs.gate.outputs.build }}
       MATRIX_SIGNING: ${{ needs.gate.outputs.signing }}
-      MATRIX_RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       WIX_VERSION: '5.0.2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -437,7 +443,7 @@ jobs:
           if (-not $key -or $key -match '\s') { throw "$pub must hold one line of base64" }
           Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MATRIX_UPDATE_PUBLIC_KEY=$key"
           Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MATRIX_UPDATE_KEY_KIND=$($env:MATRIX_SIGNING)"
-          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MATRIX_UPDATE_FEED_URL=https://github.com/$($env:MATRIX_RELEASES_REPO)/releases/latest/download/update-windows-x64.json"
+          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MATRIX_UPDATE_FEED_URL=$((Get-Content -Raw release/update-feed-base).Trim().TrimEnd('/'))/update-windows-x64.json"
           Write-Host "update key: $($env:MATRIX_SIGNING) ($pub)"
 
       - name: Build the daemon and the updater
@@ -546,8 +552,9 @@ jobs:
       SIGNING: ${{ needs.gate.outputs.signing }}
       PUBLISH: ${{ needs.gate.outputs.publish }}
       ROLLOUT: ${{ needs.preflight.outputs.rollout }}
-      RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
+      REPO: ${{ github.repository }}
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
+      FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -567,24 +574,24 @@ jobs:
 
       - name: Fetch the manifests of the currently latest release
         if: needs.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p previous
-          code="$(curl -sS -o previous/latest.json -w '%{http_code}' -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/$RELEASES_REPO/releases/latest" || true)"
-          if [[ "$code" == 404 ]]; then
-            echo "no published release in $RELEASES_REPO: this is the first release, no 'previous'"
+          if ! tag="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2> "$RUNNER_TEMP/latest.err")"; then
+            grep -q 'HTTP 404' "$RUNNER_TEMP/latest.err" \
+              || { echo "::error::cannot read the latest release of $REPO: $(tr '\n' ' ' < "$RUNNER_TEMP/latest.err")"; exit 1; }
+            echo "no published release: this is the first release, no 'previous'"
             : > previous/tag   # empty tag = first release; publish checks this is still so
             exit 0
           fi
-          [[ "$code" == 200 ]] || { echo "::error::cannot read the latest release of $RELEASES_REPO (HTTP $code)"; exit 1; }
-          tag="$(jq -r .tag_name previous/latest.json)"
           printf '%s' "$tag" > previous/tag
           # A published release must have both manifests; a missing one means a damaged feed, not a first release.
           for p in macos windows-x64; do
             for f in "update-$p.json" "update-$p.json.sig"; do
-              curl -fsSL -o "previous/$f" "https://github.com/$RELEASES_REPO/releases/download/$tag/$f" \
-                || { echo "::error::$tag in $RELEASES_REPO has no $f; the feed is damaged, repair it (rollout.yml recovers interrupted swaps) before releasing"; exit 1; }
+              gh release download "$tag" --repo "$REPO" --pattern "$f" --dir previous --clobber \
+                || { echo "::error::$tag has no $f; the feed is damaged, repair it (docs/release.md, 'Staged rollout') before releasing"; exit 1; }
             done
             matrix-release verify --public-key "$FEED_PUB" "previous/update-$p.json" \
               || { echo "::error::the current $p manifest on $tag does not verify with $FEED_PUB; refusing to carry it forward"; exit 1; }
@@ -603,8 +610,8 @@ jobs:
             sign=(--key-file "$root/release/keys/update-dev.key"); pub="$root/release/keys/update-dev.pub"
             unset UPDATE_SIGNING_KEY
           fi
-          download="https://github.com/$RELEASES_REPO/releases/download/v$VERSION"
-          notes="https://github.com/$RELEASES_REPO/releases/tag/v$VERSION"
+          download="https://github.com/$REPO/releases/download/v$VERSION"
+          notes="https://github.com/$REPO/releases/tag/v$VERSION"
           cd dist/release
 
           make_manifest() {  # platform artefact minimum-system
@@ -653,6 +660,7 @@ jobs:
             dist/release/update-macos.json.sig
             dist/release/update-windows-x64.json
             dist/release/update-windows-x64.json.sig
+            dist/release/Matrix-${{ needs.gate.outputs.version }}-windows-x64.msi.sha384
             dist/release/SHA384SUMS
           if-no-files-found: error
 
@@ -672,23 +680,27 @@ jobs:
           retention-days: 5
 
   publish:
-    name: publish to the releases repository
+    name: publish the GitHub Release
     needs: [gate, preflight, manifests]
     # Tag pushes only, and only release signing (the gate makes publish=true imply signing=release;
     # this condition and the artefact name repeat it).
     if: needs.gate.outputs.publish == 'true' && needs.gate.outputs.signing == 'release' && github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: release
+    # The only job of this workflow that can write: it creates the release in this repository with
+    # the workflow's own token. It reads no secret.
+    permissions:
+      contents: write
     # Shared with rollout.yml: the feed is rewritten by one run at a time.
     concurrency:
       group: matrix-releases-feed
       cancel-in-progress: false
     env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
       VERSION: ${{ needs.gate.outputs.version }}
       BUILD: ${{ needs.gate.outputs.build }}
-      RELEASES_REPO: ${{ needs.preflight.outputs.releases_repo }}
       SIGNING_PUB: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
-      FEED_PUB: ${{ vars.UPDATE_FEED_PUBLIC_KEY_FILE || vars.UPDATE_SIGNING_PUBLIC_KEY_FILE || 'release/keys/update-release.pub' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -710,12 +722,18 @@ jobs:
           path: bin
 
       - name: Check the files and that the feed has not changed since the manifests were made
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
         run: |
           set -euo pipefail
           chmod +x bin/matrix-release
-          (cd dist/release && sha384sum -c SHA384SUMS)
+          # What is published is exactly what the build produced: every file of dist/release.
+          # These must be among them; anything else the build adds is published too.
+          for f in "Matrix-$VERSION-macos.dmg" "Matrix-$VERSION-macos.zip" "Matrix-$VERSION-windows-x64.msi" \
+                   "Matrix-$VERSION-windows-x64.msi.sha384" SHA384SUMS \
+                   update-macos.json update-macos.json.sig update-windows-x64.json update-windows-x64.json.sig; do
+            [[ -s "dist/release/$f" ]] || { echo "::error::the build did not produce $f"; exit 1; }
+          done
+          [[ -z "$(find dist/release -mindepth 1 ! -type f)" ]] || { echo "::error::dist/release holds something that is not a plain file"; exit 1; }
+          (cd dist/release && sha384sum -c SHA384SUMS && sha384sum -c "Matrix-$VERSION-windows-x64.msi.sha384")
           for p in macos windows-x64; do
             bin/matrix-release verify --public-key "$SIGNING_PUB" "dist/release/update-$p.json"
           done
@@ -723,9 +741,12 @@ jobs:
           # Under the feed lock: the latest release and its manifests must still be exactly what the
           # manifests job built on (another release, a rollout or a rollback in between would be undone).
           recorded="$(cat previous/tag)"
-          latest="$(gh api "repos/$RELEASES_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if ! latest="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2> latest.err)"; then
+            grep -q 'HTTP 404' latest.err || { echo "::error::cannot read the latest release: $(tr '\n' ' ' < latest.err)"; exit 1; }
+            latest=""
+          fi
           if [[ "$latest" != "$recorded" ]]; then
-            echo "::error::the latest release in $RELEASES_REPO is now '${latest:-none}', the manifests were built on '${recorded:-none}'; re-run the workflow"
+            echo "::error::the latest release is now '${latest:-none}', the manifests were built on '${recorded:-none}'; re-run the workflow"
             exit 1
           fi
           if [[ -n "$latest" ]]; then
@@ -736,7 +757,7 @@ jobs:
             mkdir -p live
             for p in macos windows-x64; do
               for f in "update-$p.json" "update-$p.json.sig"; do
-                gh release download "$latest" --repo "$RELEASES_REPO" --pattern "$f" --dir live --clobber
+                gh release download "$latest" --repo "$REPO" --pattern "$f" --dir live --clobber
                 cmp -s "live/$f" "previous/$f" || {
                   echo "::error::$f on $latest changed since the manifests were made (rollout or rollback in between); re-run the workflow"
                   exit 1
@@ -747,20 +768,18 @@ jobs:
           echo "feed unchanged since the manifests were made (latest: ${latest:-none})"
 
       - name: Create a draft release, upload everything, then publish it
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
         run: |
           set -euo pipefail
           tag="v$VERSION"
           cd dist/release
-          assets=("Matrix-$VERSION-macos.dmg" "Matrix-$VERSION-macos.zip" "Matrix-$VERSION-windows-x64.msi"
-                  update-macos.json update-macos.json.sig update-windows-x64.json update-windows-x64.json.sig SHA384SUMS)
+          mapfile -t assets < <(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          echo "publishing ${#assets[@]} files:"; printf '  %s\n' "${assets[@]}"
 
           # A draft left behind by an earlier failed attempt is replaced; a published one is never touched.
-          state="$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft 2>/dev/null || echo missing)"
+          state="$(gh release view "$tag" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || echo missing)"
           case "$state" in
-            true)    echo "removing the leftover draft $tag"; gh release delete "$tag" --repo "$RELEASES_REPO" --yes ;;
-            false)   echo "::error::$tag is already published in $RELEASES_REPO"; exit 1 ;;
+            true)    echo "removing the leftover draft $tag"; gh release delete "$tag" --repo "$REPO" --yes ;;
+            false)   echo "::error::$tag is already published"; exit 1 ;;
             missing) ;;
           esac
 
@@ -770,34 +789,55 @@ jobs:
           - Windows x64: Matrix-$VERSION-windows-x64.msi (Authenticode signed).
           - SHA384SUMS lists the SHA-384 of the installers. update-*.json are the signed update manifests (ML-DSA-87, .sig); they change when the rollout changes."
           # The draft is invisible to releases/latest, so the feed never points at a half-uploaded release.
-          gh release create "$tag" --repo "$RELEASES_REPO" --draft --title "Matrix $VERSION" --notes "$notes"
-          gh release upload "$tag" --repo "$RELEASES_REPO" "${assets[@]}"
+          # --verify-tag: the release is attached to the pushed tag, never to a tag made here.
+          gh release create "$tag" --repo "$REPO" --verify-tag --draft --title "Matrix $VERSION" --notes "$notes"
+          gh release upload "$tag" --repo "$REPO" "${assets[@]}"
           expected="$(printf '%s\n' "${assets[@]}" | sort)"
-          actual="$(gh release view "$tag" --repo "$RELEASES_REPO" --json assets --jq '.assets[].name' | sort)"
+          actual="$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' | sort)"
           if [[ "$actual" != "$expected" ]]; then
-            echo "::error::draft $tag does not hold exactly the expected assets; left as a draft"
+            echo "::error::draft $tag does not hold exactly the files that were built; left as a draft"
             diff <(echo "$expected") <(echo "$actual") || true
             exit 1
           fi
-          gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest
+          gh release edit "$tag" --repo "$REPO" --draft=false --latest
 
-      - name: Verify the public feed
+      - name: Verify the feed
         run: |
           set -euo pipefail
           tag="v$VERSION"
+          # With the token: the latest release is this one and serves exactly these manifests.
+          ok=false
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            rm -rf check && mkdir check
+            if [[ "$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null)" == "$tag" ]] \
+               && gh release download "$tag" --repo "$REPO" --pattern 'update-*.json*' --dir check \
+               && cmp -s check/update-macos.json dist/release/update-macos.json \
+               && cmp -s check/update-macos.json.sig dist/release/update-macos.json.sig \
+               && cmp -s check/update-windows-x64.json dist/release/update-windows-x64.json \
+               && cmp -s check/update-windows-x64.json.sig dist/release/update-windows-x64.json.sig \
+               && bin/matrix-release verify --public-key "$SIGNING_PUB" check/update-macos.json \
+               && bin/matrix-release verify --public-key "$SIGNING_PUB" check/update-windows-x64.json; then
+              ok=true; break
+            fi
+            echo "attempt $attempt: $tag is not the latest release with these manifests yet"; sleep 15
+          done
+          $ok || { echo "::error::the latest release does not serve the new, valid manifests"; exit 1; }
+          echo "Published [$tag]($GITHUB_SERVER_URL/$REPO/releases/tag/$tag); manifests verified." >> "$GITHUB_STEP_SUMMARY"
+
+          # What installed apps do: fetch the feed address built into them, with no credentials.
+          base="$(tr -d '[:space:]' < release/update-feed-base)"
           for p in macos windows-x64; do
-            url="https://github.com/$RELEASES_REPO/releases/latest/download/update-$p.json"
             ok=false
             for attempt in 1 2 3 4 5 6 7 8 9 10; do
-              rm -rf check && mkdir check
-              if curl -fsSL -o "check/update-$p.json" "$url" && curl -fsSL -o "check/update-$p.json.sig" "$url.sig" \
-                 && cmp -s "check/update-$p.json" "dist/release/update-$p.json" \
-                 && bin/matrix-release verify --public-key "$SIGNING_PUB" "check/update-$p.json"; then
+              if curl -fsSL --max-time 30 -o "check/anon-$p.json" "$base/update-$p.json" \
+                 && curl -fsSL --max-time 30 -o "check/anon-$p.json.sig" "$base/update-$p.json.sig" \
+                 && cmp -s "check/anon-$p.json" "dist/release/update-$p.json" \
+                 && cmp -s "check/anon-$p.json.sig" "dist/release/update-$p.json.sig"; then
                 ok=true; break
               fi
-              echo "attempt $attempt: feed for $p not serving $tag yet"; sleep 15
+              echo "attempt $attempt: $base/update-$p.json is not serving $tag without credentials yet"; sleep 15
             done
-            $ok || { echo "::error::$url does not serve the new, valid $p manifest"; exit 1; }
-            echo "$url: serves $tag and verifies"
+            $ok || { echo "::error::$base/update-$p.json does not serve the new manifest without credentials; installed apps cannot update (is the repository still public? docs/release.md, 'Where the feed is')"; exit 1; }
+            echo "$base/update-$p.json: readable without credentials and current"
           done
-          echo "Published [$tag](https://github.com/$RELEASES_REPO/releases/tag/$tag); feed verified." >> "$GITHUB_STEP_SUMMARY"
+          echo "Feed readable without credentials at $base." >> "$GITHUB_STEP_SUMMARY"

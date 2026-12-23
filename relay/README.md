@@ -4,9 +4,21 @@ Lets clients reach a Matrix server that accepts no inbound connections (behind N
 network). The server dials out to the relay and parks idle WebSocket connections there; the relay
 joins each arriving client to one of them and forwards messages verbatim in both directions.
 
-The relay cannot read or alter anything: client and server run their usual Noise session through
-it, and the client still pins the server's key from the pairing link. A relay operator can see who
-connects and how much they send, and can disconnect them, but nothing else.
+The relay cannot read or alter the traffic it forwards: client and server run their usual
+encrypted session through it, and the client still pins the server's key from the pairing link. A
+relay operator can see who connects and how much they send, and can disconnect them.
+
+**The browser client is different.** A relay with the `ASSETS` binding also serves the browser
+client, and whoever serves a web page decides what code it runs: the operator of the relay (or
+anyone who controls its Cloudflare account or deploys) could serve a page that reads the picture
+and the keyboard, or takes the browser's identity key. The native viewer and agents are not
+affected. Use the browser client through a relay only if you run the relay yourself, or serve the
+client from the Matrix server (its `web:` link). The page sends a Content-Security-Policy that
+lets only its own scripts run and keeps other sites from framing it.
+
+Only the server a room belongs to can park in it: with every connection it parks, the server sends
+its public key and a signature by it (see `host-proof.mjs`), and the relay checks that the room is
+named after that key. Others cannot take a server's clients by parking in its room.
 
 | File | What |
 |---|---|
@@ -16,7 +28,8 @@ connects and how much they send, and can disconnect them, but nothing else.
 ## Protocol
 
 ```
-wss://RELAY/v1/host/<room>      server; optional "Authorization: Bearer <secret>"
+wss://RELAY/v1/host/<room>      server; Matrix-Host-Key and Matrix-Host-Proof headers (host-proof.mjs),
+                                and "Authorization: Bearer <secret>" if the relay has a secret
 wss://RELAY/v1/client/<room>    client
 ```
 
@@ -31,7 +44,7 @@ parked and replaces each as soon as it is used; clients retry briefly if refused
 cd relay
 npm install
 npx wrangler deploy
-npx wrangler secret put HOST_SECRET        # optional: only servers that know it may park
+npx wrangler secret put HOST_SECRET        # optional: only your servers may use the relay at all
 ```
 
 Then start the server with the relay's address:

@@ -49,15 +49,35 @@ fn parse_args() -> Result<Options, String> {
     Ok(o)
 }
 
+/// The product name the bridge firmware reports (firmware/avr/Descriptors.c).
+const BRIDGE_PRODUCT: &str = "Matrix HID Bridge";
+
 /// Open the bridge's vendor interface. The bridge has three HID interfaces; pick the one with the vendor usage page.
+///
+/// The bridge uses a shared test vendor and product ID, so those alone do not say a device is a
+/// Matrix bridge, and whatever is picked hears every clipboard change. So it must also call itself
+/// one, and when two devices do, neither is used: one of them is not the bridge, and there is no
+/// telling which. (A device plugged into this machine can already act as a keyboard; this keeps the
+/// clipboard from going to one that merely shares the IDs.)
 fn open_bridge(api: &HidApi, o: &Options) -> Option<HidDevice> {
-    let candidates: Vec<_> = api.device_list().filter(|d| d.vendor_id() == o.vid && d.product_id() == o.pid).collect();
-    let chosen = candidates
-        .iter()
-        .find(|d| d.usage_page() == USAGE_PAGE_VENDOR)
+    let candidates: Vec<_> = api
+        .device_list()
+        .filter(|d| d.vendor_id() == o.vid && d.product_id() == o.pid)
+        .filter(|d| d.product_string() == Some(BRIDGE_PRODUCT))
+        .collect();
+    let vendor: Vec<_> = {
+        let by_page: Vec<_> = candidates.iter().filter(|d| d.usage_page() == USAGE_PAGE_VENDOR).collect();
         // Some platforms do not report usage pages; the vendor interface is the third one.
-        .or_else(|| candidates.iter().find(|d| d.interface_number() == 2))?;
-    chosen.open_device(api).ok()
+        if by_page.is_empty() { candidates.iter().filter(|d| d.interface_number() == 2).collect() } else { by_page }
+    };
+    match vendor.as_slice() {
+        [one] => one.open_device(api).ok(),
+        [] => None,
+        many => {
+            eprintln!("matrix-clipd: {} devices call themselves a Matrix HID bridge; using none of them", many.len());
+            None
+        }
+    }
 }
 
 /// A report carrying only the reset byte: "the daemon is here, and nothing is half sent".

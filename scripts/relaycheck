@@ -42,6 +42,13 @@ link2="$(grep '^relay pair:' "$state/server.log" | tail -1 | awk '{print $3}')"
 node --no-warnings "$root/web/test/interop.mjs" "$link2" 2>&1 | tail -1 | sed 's/^/js via relay: /'
 [[ ${pipestatus[1]} == 0 ]] || { echo "FAIL js via relay"; fail=1; }
 
+# A host with the secret but without proof of the room's key must be refused (relayed clients
+# reaching the server above shows a proof that is accepted).
+node --no-warnings -e "
+const ws = new WebSocket('ws://127.0.0.1:$rport/v1/host/' + '0'.repeat(32), { headers: { Authorization: 'Bearer s3cret' } });
+ws.onerror = () => { console.log('ok - host without proof of the room key is refused'); process.exit(0); };
+ws.onopen = () => { console.log('FAIL host accepted without proof'); process.exit(1); };" 2>/dev/null || fail=1
+
 # A host without the secret must be refused, and a client for an unknown room must be turned away.
 node --no-warnings -e "
 const bad = new WebSocket('ws://127.0.0.1:$rport/v1/host/' + '0'.repeat(32));

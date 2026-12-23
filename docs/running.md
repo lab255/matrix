@@ -38,6 +38,9 @@ On start it prints two one-time links, valid for ten minutes:
 
 Each link pairs one client. For more links without restarting, send the server `SIGUSR1`
 (`kill -USR1 <pid>`; the pid is printed at start). `--host` only changes the name printed in the links.
+Started with `--log` (as `scripts/install-host` and the app do), the server does not put the links
+in its log, which gets read and shared: it writes them to `pairing-links` in its state directory,
+readable only by you, and replaces that file each time.
 
 Paired clients are remembered in `clients.json` in the state directory, next to the server's
 identity key:
@@ -293,7 +296,9 @@ pairing link.
 To reach a server that cannot accept inbound connections, run a relay (see [relay/README.md](../relay/README.md))
 and start the server with `--relay wss://… [--relay-secret …]`, or the `relay` block in the
 configuration file: `"relay": { "url": "wss://…", "secret": "…" }`. The server prints additional
-`relay pair:` and `relay web:` links. The relay only forwards ciphertext. The secret is only sent
+`relay pair:` and `relay web:` links. The relay only forwards ciphertext, and the server proves
+to it that it holds the room's key, so no one else can park there. The `relay web:` page is served
+by the relay, though, which trusts its operator with the browser client (see relay/README.md). The secret is only sent
 to a `wss://` relay (or one on this machine); over plain `ws://` the server leaves it out and says so in its log.
 
 ### Keyboard layouts

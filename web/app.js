@@ -19,7 +19,17 @@ let framesShown = 0, latencySum = 0, latencyCount = 0, pendingPaste = null, noVi
 const held = new Set();
 let holder = null, me = null;                      // clientId of whoever has control of the target, and our own
 
-function show(html) { message.innerHTML = html; message.hidden = false; canvas.hidden = true; }
+/** Show a message instead of the picture. Text only, never parsed as HTML: `body` may hold text from
+ *  a server (an error's reason), and a server is not trusted with this page. Spans in backticks are
+ *  shown as code. */
+function show(title, body) {
+  const h = document.createElement('h1'); h.textContent = title;
+  const p = document.createElement('p');
+  String(body).split('`').forEach((part, i) => {
+    if (i % 2) { const c = document.createElement('code'); c.textContent = part; p.append(c); } else p.append(part);
+  });
+  message.replaceChildren(h, p); message.hidden = false; canvas.hidden = true;
+}
 function setStatus(text) { statusEl.textContent = text; }
 function toast(text, actionLabel, action) {
   const t = $('toast'); t.textContent = text; t.hidden = false;
@@ -58,8 +68,12 @@ function loadServer() {
   if (hash.get('pk')) {
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     // Through a relay, the page and the WebSocket share the relay's origin and the room names the server.
-    const url = hash.get('relay') ? `${scheme}://${location.host}/v1/client/${hash.get('relay')}`
-      : `${scheme}://${location.hostname}:${hash.get('ws') || location.port}/`;
+    // Both come from a link anyone can send, and end up in the URL this page connects to: a room is a
+    // hex hash and a port is a number, and anything else is refused rather than passed on.
+    const relay = hash.get('relay'), port = hash.get('ws');
+    if ((relay !== null && !/^[0-9a-f]{32}$/.test(relay)) || (port !== null && !/^[0-9]{1,5}$/.test(port))) return { server: null, token: null, invalid: true };
+    const url = relay ? `${scheme}://${location.host}/v1/client/${relay}`
+      : `${scheme}://${location.hostname}:${port || location.port}/`;
     const server = { url, serverKey: hash.get('pk') };
     history.replaceState(null, '', location.pathname);       // keep the token out of the address bar and history
     // Until pairing has succeeded, keep the link's details for this tab so a retry or reload can still pair.
@@ -76,19 +90,23 @@ function loadServer() {
 
 async function start() {
   if (!window.isSecureContext || !crypto.subtle) {
-    show('<h1>This page needs a secure connection</h1><p>Browsers only allow the cryptography and video decoding Matrix uses on <code>https://</code> pages or on <code>localhost</code>. Start the server with a TLS certificate and open the <code>https://</code> link it prints.</p>');
+    show('This page needs a secure connection', 'Browsers only allow the cryptography and video decoding Matrix uses on `https://` pages or on `localhost`. Start the server with a TLS certificate and open the `https://` link it prints.');
     setStatus('Not available'); return;
   }
-  const { server, token } = loadServer();
+  const { server, token, invalid } = loadServer();
+  if (invalid) {
+    show('That pairing link is not valid', 'Open the pairing link from `matrix-server` again.');
+    setStatus('Not paired'); return;
+  }
   if (!server) {
-    show('<h1>Not paired yet</h1><p>Open the pairing link printed by <code>matrix-server</code>. It carries the server\'s key and a one-time token; after the first visit this page remembers the server.</p>');
+    show('Not paired yet', 'Open the pairing link printed by `matrix-server`. It carries the server\'s key and a one-time token; after the first visit this page remembers the server.');
     setStatus('Not paired'); return;
   }
   const codecs = await supportedCodecs();
   let identity;
   try { identity = await loadIdentity(); } catch (e) {
     console.error(e);
-    show('<h1>Cannot load this browser\'s identity</h1><p>The key Matrix keeps in this browser\'s storage could not be read. Clear this site\'s data to make a new one, then pair again.</p>');
+    show('Cannot load this browser\'s identity', 'The key Matrix keeps in this browser\'s storage could not be read. Clear this site\'s data to make a new one, then pair again.');
     setStatus('Identity unreadable'); return;
   }
   connect(server, token, identity, codecs);
@@ -100,7 +118,7 @@ function connect(server, token, identity, codecs) {
     session = new MatrixSession({ url: server.url, identity, serverKey: server.serverKey, pairToken: token, name: navigator.platform || 'browser', kind: 'web' });
   } catch (e) {
     sessionStorage.removeItem('matrix.pending');
-    show('<h1>That pairing link is not valid</h1><p>Open the pairing link from <code>matrix-server</code> again: it must carry the server\'s key.</p>');
+    show('That pairing link is not valid', 'Open the pairing link from `matrix-server` again: it must carry the server\'s key.');
     setStatus('Not paired'); return;
   }
   session.onControl = onControl;
@@ -112,7 +130,7 @@ function connect(server, token, identity, codecs) {
     if (audioCtx) { try { audioDecoder?.close(); } catch { /* closed */ } audioCtx.close(); audioCtx = null; audioDecoder = null; audioStream = null; $('audio').classList.remove('active'); }
     if (/unauthorized|pinned/.test(reason)) {
       sessionStorage.removeItem('matrix.pending');
-      show(`<h1>Cannot connect</h1><p>${reason}. Ask for a new pairing link.</p>`); return;
+      show('Cannot connect', `${reason.replaceAll('`', "'")}. Ask for a new pairing link.`); return;
     }
     // The token is only spent once the server has welcomed us; until then a retry still needs it.
     setTimeout(() => connect(server, paired ? null : token, identity, codecs), 2000);
@@ -132,7 +150,7 @@ function connect(server, token, identity, codecs) {
     sel.replaceChildren(...targets.map((t) => new Option(t.name, t.tid)));
     sel.hidden = targets.length < 2;
     sel.onchange = () => select(targets.find((t) => t.tid === Number(sel.value)), codecs);
-    if (!targets.length) { show('<h1>No targets</h1><p>The server has no targets configured for this client.</p>'); return; }
+    if (!targets.length) { show('No targets', 'The server has no targets configured for this client.'); return; }
     // After a reconnect, stay on the target that was being worked on.
     const previous = target && targets.find((t) => t.id === target.id);
     if (previous) sel.value = previous.tid;
@@ -401,11 +419,13 @@ function onControl(m) {
       onPasteResult(m); break;
     case 'clipboard': {
       if (!controlling || !target || m.tid !== target.tid) break;   // never overwrite the local clipboard from a target we are only watching
+      // Offered, not written: the target is not trusted with this computer's clipboard (software on
+      // it could swap a command or an address copied here). Copy puts it there.
       const epoch = controlEpoch;
-      navigator.clipboard?.writeText(m.text).then(() => toast('Copied from the target'),
-        () => toast('The target copied some text', 'Copy', () => {      // clicked later: control may have moved on since
-          if (controlling && epoch === controlEpoch) navigator.clipboard.writeText(m.text); else setTimeout(() => toast('Not copied: control of that target was lost'));   // after the click hides this toast
-        }));
+      const preview = m.text.replaceAll('\n', ' ⏎ ').slice(0, 80) + (m.text.length > 80 ? '…' : '');
+      toast(`The target copied ${m.text.length} characters: ${preview}`, 'Copy', () => {      // clicked later: control may have moved on since
+        if (controlling && epoch === controlEpoch) navigator.clipboard?.writeText(m.text); else setTimeout(() => toast('Not copied: control of that target was lost'));   // after the click hides this toast
+      });
       break;
     }
     case 'audio':
@@ -427,6 +447,7 @@ function onControl(m) {
 
 /** Replace the decoder. After an error a VideoDecoder is closed for good, so recovery always starts a new one. */
 function newDecoder() {
+  decoding = 0;
   if (decoder && decoder.state !== 'closed') decoder.close();
   needKeyframe = true;
   const mine = new VideoDecoder({
@@ -435,14 +456,22 @@ function newDecoder() {
       if (decoder !== mine) return;                 // an old decoder failing late is of no interest
       console.warn('video decoder failed', e);
       newDecoder();
-      if (target) session?.sendControl({ t: 'keyframe', tid: target.tid });
+      askKeyframe();
     },
   });
   decoder = mine;
   if (stream) decoder.configure({ codec: CODECS[stream.codec], optimizeForLatency: true });
 }
 
+let decoding = 0;                                  // when the decoder produced its first picture since it was last set up; 0 before
+let keyframeAskedAt = 0;
+function askKeyframe() {
+  keyframeAskedAt = performance.now();
+  if (target) session?.sendControl({ t: 'keyframe', tid: target.tid });
+}
+
 function resetDecoder() {
+  decoding = 0;
   if (!decoder || decoder.state === 'closed') { newDecoder(); return; }
   if (!stream) return;
   if (decoder.state === 'configured') decoder.reset();
@@ -451,14 +480,21 @@ function resetDecoder() {
 
 function onVideo(f) {
   if (!decoder || !stream || f.stream !== stream.stream || decoder.state !== 'configured') return;
-  if (needKeyframe && !f.keyframe) return;
+  if (needKeyframe && !f.keyframe) {
+    // Asked for one already, but older servers ignore a request that comes too soon after another.
+    if (performance.now() - keyframeAskedAt > 1000) askKeyframe();
+    return;
+  }
   needKeyframe = false;
   // If decoding falls behind, skip ahead: drop what is queued and restart from a fresh keyframe.
-  if (decoder.decodeQueueSize > 4) { needKeyframe = true; resetDecoder(); session.sendControl({ t: 'keyframe', tid: target.tid }); return; }
+  // One that has yet to produce its first picture is only starting: on a busy computer that takes a
+  // moment, and starting it again would take as long again. Then it gets a second to catch up.
+  if (decoder.decodeQueueSize > (decoding && performance.now() - decoding > 1000 ? 4 : 60)) { needKeyframe = true; resetDecoder(); askKeyframe(); return; }
   decoder.decode(new EncodedVideoChunk({ type: f.keyframe ? 'key' : 'delta', timestamp: f.ptsMicros, data: f.data }));
 }
 
 function paint(frame) {
+  decoding ||= performance.now();
   noSignal = false;                                  // a picture is the best evidence there is
   ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
   if (clockOffset !== null) { latencySum += (performance.now() * 1000 + clockOffset - frame.timestamp) / 1000; latencyCount++; }
