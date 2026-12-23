@@ -30,7 +30,8 @@ if CommandLine.arguments.contains("--serve") {
     // The server shares this app's bundle and touches AppKit (display names), which checks it in
     // with LaunchServices. Info.plist's LSUIElement would make it a menu bar app, and then opening
     // Matrix.app is sent to it (it has no windows: "Matrix is not open anymore") and the viewer's
-    // one-Matrix-per-user check hands over to it and quits. Background-only, it is neither.
+    // one-Matrix-per-user check hands over to it and quits. Background-only keeps it out of the
+    // way, but does not stop macOS from sending it the click: see `ServiceApp`.
     NSApplication.shared.setActivationPolicy(.prohibited)
     runMatrixServer(arguments: CommandLine.arguments.filter { $0 != "--serve" })
 }
@@ -558,19 +559,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationDidFinishLaunching(_ note: Notification) {
         // One Matrix per user: a second launch (from a terminal, say) hands over to the running one.
-        // The background server (no windows: a "prohibited" activation policy) does not count.
+        // The sharing service does not count, whatever kind of app macOS has it down as.
         if opt("exit-after") == nil, !args.contains("--setup"),
            let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "dev.matrix")
-            .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated && $0.activationPolicy != .prohibited }), Bundle.main.bundleIdentifier != nil {
+            .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated && !MatrixProcess.windowless($0.processIdentifier) }), Bundle.main.bundleIdentifier != nil {
             // Unless that one is out of date: Matrix was replaced, or a newer copy opened, while it ran.
             guard let url = other.bundleURL, let mine = AppCopy(at: Bundle.main.bundleURL), mine.installed, isOutdated(other, at: url, mine: mine) else {
-                other.activate()
+                if !trayMode { showWindow(of: other) }
                 exit(0)
             }
             other.terminate()
             let until = Date().addingTimeInterval(5)
             while !other.isTerminated && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
             guard other.isTerminated else { other.activate(); exit(0) }          // it is asking something
+        }
+        if opt("exit-after") == nil {
+            DistributedNotificationCenter.default().addObserver(forName: MatrixProcess.open, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reopen() }
+            }
         }
         if opt("exit-after") == nil, opt("snapshot") == nil, !args.contains("--setup") {
             openNewerCopy()
@@ -758,9 +764,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Opening Matrix again (Finder, Dock, `open`) while it runs: show what a fresh launch would.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        openNewerCopy()
-        if !hasVisibleWindows || NSApp.activationPolicy() == .accessory { openMain() }
+        reopen()
         return true
+    }
+
+    private func reopen() {
+        openNewerCopy()
+        let visible = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
+        if !visible || NSApp.activationPolicy() == .accessory { openMain() } else { bringForward() }
+    }
+
+    /// Have the Matrix that is running already come forward with its window; from the menu bar it has none open.
+    private func showWindow(of other: NSRunningApplication) {
+        NSApp.yieldActivation(to: other)
+        DistributedNotificationCenter.default().postNotificationName(MatrixProcess.open, object: nil, userInfo: nil, deliverImmediately: true)
+        other.activate()
     }
 
     /// `other` runs an older release than this one: from an older copy, or from this one before it was replaced.

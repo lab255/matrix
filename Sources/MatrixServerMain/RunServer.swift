@@ -245,6 +245,7 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
             }
             watch.resume()
         }
+        if Bundle.main.bundleIdentifier != nil { MainActor.assumeIsolated { ServiceApp.run { server.stop() } } }
         // A run loop, not `dispatchMain`: macOS tells of a switched keyboard layout through it.
         while true { RunLoop.main.run(mode: .default, before: .distantFuture) }
     } catch {
@@ -253,12 +254,43 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
     }
 }
 
-/// The server is no app to macOS (see the start of the viewer's main.swift), or a click on Matrix is
-/// sent to it, which has no windows: "Matrix is not running anymore". Being refused a permission can
-/// make it one again, so this is looked at now and then, and put right.
+/// Answers for Matrix when macOS takes this process for it. Opening Matrix.app (Finder, the Dock,
+/// Spotlight) goes to whichever of its processes macOS picks, and that can be the service: also when
+/// it is background-only, and also when the menu bar app is running. macOS then makes a menu bar app
+/// of it and sends it a "reopen" event; without an answer the person is told "The application Matrix
+/// is not open anymore". So it runs as an application that takes the event, and starts a Matrix that
+/// has windows (which hands over to the one in the menu bar, if there is one).
+@MainActor private final class ServiceApp: NSObject, NSApplicationDelegate {
+    private static var shared: ServiceApp?
+    private let stop: () -> Void
+    private var opening = false
+    private init(stop: @escaping () -> Void) { self.stop = stop }
+
+    static func run(stop: @escaping () -> Void) {
+        let d = ServiceApp(stop: stop); shared = d
+        NSApplication.shared.delegate = d
+        NSApplication.shared.run()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        guard !opening else { return false }             // an impatient second click
+        opening = true
+        print("Matrix was opened; showing its window")
+        let c = NSWorkspace.OpenConfiguration(); c.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: c) { _, error in
+            if let error { print("could not open Matrix: \(error.localizedDescription)") }
+            DispatchQueue.main.async { MainActor.assumeIsolated { ServiceApp.shared?.opening = false; stayInBackground() } }
+        }
+        return false
+    }
+
+    func applicationWillTerminate(_ note: Notification) { stop() }
+}
+
+/// Being opened makes this a menu bar app to macOS (see `ServiceApp`), and being refused a permission
+/// can too. That is looked at now and then, and put right.
 @MainActor private func stayInBackground() {
     guard NSApplication.shared.activationPolicy() != .prohibited else { return }
-    print("macOS took the server for an app; back to the background")
     NSApplication.shared.setActivationPolicy(.prohibited)
 }
 
