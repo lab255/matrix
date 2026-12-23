@@ -22,14 +22,19 @@ Working and tested end to end with a synthetic video source and a simulated HID 
   server-run power cycle, and recording of sessions to MP4 with retention limits.
 - **Video behaviour:** about 6 ms from capture to decoded frame on a local connection at 1080p60;
   nothing is sent while the screen is still; bitrate and frame rate follow what each path can
-  carry; a viewer far slower than the others gets its own stream; lost signal and resolution
+  carry, and so does the size, and all three come back when the path does; each viewer can choose
+  its picture's quality, resolution and data rate; a viewer far slower than the others gets its own stream; lost signal and resolution
   changes recover by themselves.
 - **Clients:** native macOS viewer and browser client (WebCodecs), both with keyboard, absolute and
   relative pointer, special key combinations, clipboard in both directions, sound, and the
-  target's power and reset buttons.
+  target's power and reset buttons; the shared Mac's display can be set to match the window.
 - **Audio:** the target's sound as Opus, from a capture card's HDMI audio or a test tone.
 - **Agents:** `matrix-mcp`, an MCP server through which an AI agent pairs with Matrix servers and
   takes screenshots, clicks, types and presses keys on their targets (see docs/running.md, "Agents").
+- **App rules:** on a Mac that shares its own screen, the server checks which app is in use and
+  allows, asks or blocks, separately for agents and people (docs/running.md, "App rules").
+- **Keyboards that differ:** what the person's keyboard types is what the target gets, whichever
+  layouts the two are set to.
 - **Energy:** pictures nobody can see (a Mac in the background, a minimised window or hidden tab,
   a sleeping screen) stop streaming, so the server stops capturing; an idle server wakes about
   once a second. A picture that is shown but not in front gets 30 frames a second, agents 15,
@@ -96,7 +101,7 @@ scripts/interop        # JavaScript client against the Swift server
 scripts/webcheck       # web server and TLS
 scripts/browsercheck   # the web page in headless Chromium (needs `npm install` in web/test)
 scripts/relaycheck     # relay path with the local relay; `scripts/relaycheck worker` uses the real Worker locally
-scripts/slowcheck      # congestion control over a throttled path
+scripts/slowcheck      # congestion control over a throttled path; RECOVER=12 lifts the limit after 12 s
 scripts/vectors        # regenerate serial-protocol vectors and replay them against the C firmware core
 firmware/avr/syntax-check.sh && python3 firmware/avr/check_descriptors.py   # AVR shell, without an AVR compiler
 (cd daemon && cargo test)

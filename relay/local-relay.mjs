@@ -12,7 +12,11 @@ const opt = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 ? arg
 const port = Number(args[0] && !args[0].startsWith('--') ? args[0] : 0);
 const secret = opt('secret'), webDir = opt('web');
 // --throttle-mbps n: limit server-to-client forwarding, to imitate a slow path when testing.
+// --throttle-seconds n: only for so long, counted from the first client, to see quality come back.
 const throttle = Number(opt('throttle-mbps') ?? 0) * 1e6 / 8;      // bytes per second, 0 = unlimited
+const throttleFor = Number(opt('throttle-seconds') ?? Infinity) * 1000;
+let throttleSince = null;
+const speed = () => (throttleSince !== null && Date.now() - throttleSince > throttleFor ? 1e9 : throttle);
 const ROUTE = /^\/v1\/(host|client)\/([0-9a-f]{32})$/;
 // The same headers the Matrix server and the Worker send with the browser client.
 const PAGE_HEADERS = { 'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss: ws:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
@@ -56,7 +60,7 @@ http.on('upgrade', async (req, socket, head) => {
       if (!parked.has(room)) parked.set(room, []);
       parked.get(room).push(ws);
     } else {
-      stats.clients++;
+      stats.clients++; throttleSince ??= Date.now();
       ws.peer = host; host.peer = ws;
       host.send('paired');           // lets the server start its handshake deadline and park a replacement
     }
@@ -71,7 +75,7 @@ http.on('upgrade', async (req, socket, head) => {
       // Token bucket. While the queue is long, stop reading from the server so TCP pushes back on it.
       const queue = []; let queued = 0, tokens = throttle / 10, last = Date.now();
       const timer = setInterval(() => {
-        const now = Date.now(); tokens = Math.min(Math.max(throttle / 5, 70_000), tokens + throttle * (now - last) / 1000); last = now;
+        const now = Date.now(); tokens = Math.min(Math.max(speed() / 5, 70_000), tokens + speed() * (now - last) / 1000); last = now;
         while (queue.length && queue[0][0].length <= tokens) { const [d, b] = queue.shift(); tokens -= d.length; queued -= d.length; forward(d, b); }
         if (queued < 32_000) ws._socket?.resume();
       }, 5);

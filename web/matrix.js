@@ -198,6 +198,8 @@ export const Input = {
   wheel: (tid, dy, dx) => ev(6, tid, 4, (v) => { v.setInt16(3, dy); v.setInt16(5, dx); }),
   consumer: (tid, usage, down) => ev(7, tid, 3, (v) => { v.setUint16(3, usage); v.setUint8(5, down ? 1 : 0); }),
   releaseAll: (tid) => ev(8, tid, 0),
+  /** A key going down and the characters it stands for here (code points; 0 for none). Only for servers with the feature `input.keychar`. */
+  keyChar: (tid, usage, char, base, dead) => ev(9, tid, 11, (v) => { v.setUint16(3, usage); v.setUint32(5, char); v.setUint32(9, base); v.setUint8(13, dead ? 1 : 0); }),
 };
 
 // ---- session ----

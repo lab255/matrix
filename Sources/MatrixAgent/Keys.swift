@@ -1,4 +1,5 @@
 import Foundation
+import MatrixHID
 
 /// Key combinations named the way people and models write them ("cmd+shift+t", "ctrl+alt+delete",
 /// "Return", "F5"), turned into USB HID keyboard usages. Names are case-insensitive; "+" joins the
@@ -30,6 +31,16 @@ public enum KeyChord {
         for n in 13...24 { k["f\(n)"] = 0x68 + UInt16(n - 13) }
         for n in 1...9 { k["kp_\(n)"] = 0x59 + UInt16(n - 1) }
         return k
+    }()
+
+    /// What each key named here stands for, alone and with Shift: the names are those of a US keyboard.
+    static let characters: [UInt16: (plain: UInt32, shifted: UInt32)] = {
+        var out = [UInt16: (plain: UInt32, shifted: UInt32)]()
+        for (c, chords) in Layouts.us.direct where chords.count == 1 && c.unicodeScalars.first!.value > 0x20 {
+            let u = UInt16(chords[0].usage), v = c.unicodeScalars.first!.value
+            if chords[0].modifiers.isEmpty { out[u, default: (0, 0)].plain = v } else { out[u, default: (0, 0)].shifted = v }
+        }
+        return out
     }()
 
     /// One chord: modifiers first (in the order given), then the other keys.

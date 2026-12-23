@@ -35,8 +35,15 @@ public struct DisplayInfo: Codable, Equatable, Sendable {
     public var video: VideoInfo?
     /// This display is being recorded on the server.
     public var recording: Bool?
-    public init(id: String, name: String, video: VideoInfo?, recording: Bool? = nil) {
+    /// The resolutions this display can be set to with `display.mode`, largest first, for a client
+    /// that may do so; absent where it cannot be set (a capture card shows what it is given).
+    public var modes: [DisplayMode]?
+    /// The one it has now, and whether that is a client's choice, to be undone when the client leaves.
+    public var mode: DisplayMode?
+    public var modeChosen: Bool?
+    public init(id: String, name: String, video: VideoInfo?, recording: Bool? = nil, modes: [DisplayMode]? = nil, mode: DisplayMode? = nil, modeChosen: Bool? = nil) {
         self.id = id; self.name = name; self.video = video; self.recording = recording
+        self.modes = modes; self.mode = mode; self.modeChosen = modeChosen
     }
 }
 
@@ -82,14 +89,64 @@ public struct TargetInfo: Codable, Equatable, Sendable {
     /// arrived or the controller used the keyboard or pointer) and is waiting for their picture to
     /// come back. Absent once it has, or after a few seconds if it does not.
     public var waking: Bool?
+    /// How the server knows `layout`: "detected" (read from the target's own system), "configured",
+    /// "chosen" (by a client, with `layout.set`) or "assumed" (nobody said; keys go by position).
+    public var layoutSource: String?
+    /// The app on the target's screen, while someone the server's app rules restrict is in control.
+    public var app: AppOnScreen?
     public init(tid: Int, id: String, name: String, video: VideoInfo?, hid: Bool, hidReady: Bool, controller: String?, layout: String,
                 daemon: Bool = false, audio: Bool = false, power: Bool = false, wake: Bool? = nil, powerStep: String? = nil,
-                displays: [DisplayInfo]? = nil, canRecord: Bool? = nil, recording: Bool? = nil, viewOnly: Bool? = nil, waking: Bool? = nil) {
+                displays: [DisplayInfo]? = nil, canRecord: Bool? = nil, recording: Bool? = nil, viewOnly: Bool? = nil, waking: Bool? = nil,
+                layoutSource: String? = nil, app: AppOnScreen? = nil) {
         self.tid = tid; self.id = id; self.name = name; self.video = video; self.hid = hid
         self.hidReady = hidReady; self.controller = controller; self.layout = layout; self.daemon = daemon; self.audio = audio; self.power = power
         self.wake = wake; self.powerStep = powerStep; self.displays = displays; self.canRecord = canRecord; self.recording = recording
-        self.viewOnly = viewOnly; self.waking = waking
+        self.viewOnly = viewOnly; self.waking = waking; self.layoutSource = layoutSource; self.app = app
     }
+}
+
+/// The app on a target's screen, and what the client being told may do with it.
+public struct AppOnScreen: Codable, Equatable, Sendable {
+    /// Bundle identifier, if it has one.
+    public var id: String?
+    public var name: String
+    /// "allow", "ask" (a person at the server has to agree first) or "block".
+    public var rule: String
+    public init(id: String?, name: String, rule: String) { self.id = id; self.name = name; self.rule = rule }
+}
+
+/// Client to server: may I type (without `x` and `y`), or click there, now? If the answer needs a
+/// person, asking this is what asks them. Only for servers whose `welcome` lists `AccessCheck.feature`.
+/// The server applies its rules to the input itself in any case; this lets a client that acts by
+/// itself know beforehand.
+public struct AccessCheck: Codable, Equatable, Sendable {
+    public static let feature = "app.rules"
+    public var tid: Int
+    /// A pointer position as in input events, on the display being watched.
+    public var x: Int?, y: Int?
+    public init(tid: Int, x: Int? = nil, y: Int? = nil) { self.tid = tid; self.x = x; self.y = y }
+}
+
+/// Server to client: the answer to `access.check`, and again once a person has answered.
+public struct AccessState: Codable, Equatable, Sendable {
+    public var tid: Int
+    /// "allow", "ask" (a person has been asked; another answer follows) or "block".
+    public var decision: String
+    /// The app it is about; nil if the server cannot tell.
+    public var app: String?
+    /// Why not, in words.
+    public var reason: String?
+    public init(tid: Int, decision: String, app: String? = nil, reason: String? = nil) { self.tid = tid; self.decision = decision; self.app = app; self.reason = reason }
+}
+
+/// Client to server: the keyboard layout the target's system is set to; nil goes back to what the
+/// server's configuration says. Only for servers whose `welcome` lists `LayoutChoice.feature`.
+public struct LayoutChoice: Codable, Equatable, Sendable {
+    public static let feature = "layout.set"
+    public var tid: Int
+    /// One of `Welcome.layouts`.
+    public var layout: String?
+    public init(tid: Int, layout: String?) { self.tid = tid; self.layout = layout }
 }
 
 public struct Welcome: Codable, Equatable, Sendable {
@@ -101,8 +158,10 @@ public struct Welcome: Codable, Equatable, Sendable {
     /// Optional messages this server understands, so that a client sends them only to one that
     /// does (an older server refuses a message it cannot decode). Absent from older servers.
     public var features: [String]?
-    public init(v: Int = MatrixVersion.proto, server: String, clientId: String, tenant: String, targets: [TargetInfo], features: [String]? = nil) {
-        self.v = v; self.server = server; self.clientId = clientId; self.tenant = tenant; self.targets = targets; self.features = features
+    /// Names `layout.set` takes.
+    public var layouts: [String]?
+    public init(v: Int = MatrixVersion.proto, server: String, clientId: String, tenant: String, targets: [TargetInfo], features: [String]? = nil, layouts: [String]? = nil) {
+        self.v = v; self.server = server; self.clientId = clientId; self.tenant = tenant; self.targets = targets; self.features = features; self.layouts = layouts
     }
     public func supports(_ feature: String) -> Bool { features?.contains(feature) == true }
 }
@@ -116,6 +175,45 @@ public struct ViewRate: Codable, Equatable, Sendable {
     public var tid: Int
     public var maxFps: Double?
     public init(tid: Int, maxFps: Double?) { self.tid = tid; self.maxFps = maxFps }
+}
+
+/// Client to server: how good a picture this client wants of a target, now and for its later
+/// subscriptions. Everything nil is automatic: the display's own size, reduced while the path is
+/// slow. A change is answered with a new `stream`; saying the same again has the server forget what
+/// it has learnt about the path and try the best quality at once. Only sent to servers whose
+/// `welcome` lists `ViewQuality.feature`.
+public struct ViewQuality: Codable, Equatable, Sendable {
+    public static let feature = "view.quality"
+    public var tid: Int
+    /// The largest picture wanted, in pixels: the display's is scaled down to fit, never up.
+    public var width: Int?, height: Int?
+    /// The most bits per second to spend.
+    public var bitrate: Int?
+    /// Keep the size on a slow path, and send fewer frames instead.
+    public var fixedSize: Bool?
+    public init(tid: Int, width: Int? = nil, height: Int? = nil, bitrate: Int? = nil, fixedSize: Bool? = nil) {
+        self.tid = tid; self.width = width; self.height = height; self.bitrate = bitrate; self.fixedSize = fixedSize
+    }
+}
+
+/// A resolution a display can be set to, as its system names it: in points, with `hidpi` if each is
+/// drawn with more than one pixel.
+public struct DisplayMode: Codable, Hashable, Sendable {
+    public var width: Int, height: Int
+    public var hidpi: Bool?
+    public init(width: Int, height: Int, hidpi: Bool? = nil) { self.width = width; self.height = height; self.hidpi = hidpi }
+}
+
+/// Client to server: set a display of the target to one of its `modes`; without `mode`, back to its
+/// own. The server also puts it back when the client that asked leaves. Only sent to servers whose
+/// `welcome` lists `DisplayModeRequest.feature`.
+public struct DisplayModeRequest: Codable, Equatable, Sendable {
+    public static let feature = "display.mode"
+    public var tid: Int
+    /// A `DisplayInfo.id`; nil is the first.
+    public var display: String?
+    public var mode: DisplayMode?
+    public init(tid: Int, display: String? = nil, mode: DisplayMode?) { self.tid = tid; self.display = display; self.mode = mode }
 }
 
 public struct ErrorInfo: Codable, Equatable, Sendable {
@@ -138,8 +236,11 @@ public struct StreamInfo: Codable, Equatable, Sendable {
     public var width: Int, height: Int, fps: Double
     /// The display this stream shows (a `DisplayInfo.id`).
     public var display: String?
-    public init(tid: Int, stream: Int, codec: VideoCodec, width: Int, height: Int, fps: Double, display: String? = nil) {
+    /// The picture is smaller than this client wants, because its path is slow.
+    public var reduced: Bool?
+    public init(tid: Int, stream: Int, codec: VideoCodec, width: Int, height: Int, fps: Double, display: String? = nil, reduced: Bool? = nil) {
         self.tid = tid; self.stream = stream; self.codec = codec; self.width = width; self.height = height; self.fps = fps; self.display = display
+        self.reduced = reduced
     }
 }
 
@@ -299,6 +400,10 @@ public enum ControlMessage: Equatable, Sendable {
     case power(PowerAction)
     case record(RecordRequest)
     case viewRate(ViewRate)
+    case accessCheck(AccessCheck)
+    case layoutSet(LayoutChoice)
+    case viewQuality(ViewQuality)
+    case displayMode(DisplayModeRequest)
     // server -> client
     case audio(AudioInfo)
     case audioEnd(TargetRef)
@@ -312,6 +417,7 @@ public enum ControlMessage: Equatable, Sendable {
     case target(TargetInfo)
     case leds(Leds)
     case clipboard(ClipboardText)
+    case accessState(AccessState)
     // both
     case error(ErrorInfo)
     case ping(Ping)
@@ -331,6 +437,8 @@ public enum ControlMessage: Equatable, Sendable {
         case .audioSubscribe: return "audio.subscribe"; case .audioUnsubscribe: return "audio.unsubscribe"
         case .audio: return "audio"; case .audioEnd: return "audio.end"
         case .power: return "power"; case .record: return "record"; case .viewRate: return "view.rate"
+        case .accessCheck: return "access.check"; case .accessState: return "access.state"; case .layoutSet: return "layout.set"
+        case .viewQuality: return "view.quality"; case .displayMode: return "display.mode"
         case .error: return "error"; case .ping: return "ping"; case .pong: return "pong"
         }
     }
@@ -360,6 +468,11 @@ extension ControlMessage: Codable {
         case .power(let p): try p.encode(to: encoder)
         case .record(let p): try p.encode(to: encoder)
         case .viewRate(let p): try p.encode(to: encoder)
+        case .accessCheck(let p): try p.encode(to: encoder)
+        case .accessState(let p): try p.encode(to: encoder)
+        case .layoutSet(let p): try p.encode(to: encoder)
+        case .viewQuality(let p): try p.encode(to: encoder)
+        case .displayMode(let p): try p.encode(to: encoder)
         case .controlRequest(let p): try p.encode(to: encoder)
         case .paste(let p): try p.encode(to: encoder)
         case .videoAck(let p): try p.encode(to: encoder)
@@ -409,6 +522,11 @@ extension ControlMessage: Codable {
         case "power": self = .power(try PowerAction(from: decoder))
         case "record": self = .record(try RecordRequest(from: decoder))
         case "view.rate": self = .viewRate(try ViewRate(from: decoder))
+        case "access.check": self = .accessCheck(try AccessCheck(from: decoder))
+        case "access.state": self = .accessState(try AccessState(from: decoder))
+        case "layout.set": self = .layoutSet(try LayoutChoice(from: decoder))
+        case "view.quality": self = .viewQuality(try ViewQuality(from: decoder))
+        case "display.mode": self = .displayMode(try DisplayModeRequest(from: decoder))
         case "error": self = .error(try ErrorInfo(from: decoder))
         case "ping": self = .ping(try Ping(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))

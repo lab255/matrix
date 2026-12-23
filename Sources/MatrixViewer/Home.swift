@@ -22,7 +22,6 @@ final class HomeView: NSView {
     /// How the latest attempt to connect to a Mac is going, shown on its row.
     enum Attempt: Equatable { case connecting, failed(String) }
     var onChoose: ((Choice) -> Void)?
-    var onShareThisMac: (() -> Void)?
     /// The person typed a pairing code.
     var onCode: ((String) -> Void)?
     /// Cancel was pressed on the connection being made (or on its code).
@@ -59,7 +58,7 @@ final class HomeView: NSView {
         subtitle.font = .preferredFont(forTextStyle: .body)
         subtitle.textColor = .secondaryLabelColor
 
-        addressField.placeholderString = "Address or pairing link — eliots-mac-mini, 100.76.99.111, matrix://…"
+        addressField.placeholderString = "Address or pairing link — mac-mini.local, 192.168.1.20, matrix://…"
         addressField.bezelStyle = .roundedBezel
         addressField.controlSize = .large
         addressField.font = .preferredFont(forTextStyle: .body)
@@ -73,13 +72,10 @@ final class HomeView: NSView {
         banner.onCode = { [weak self] in self?.onCode?($0) }
         banner.onCancel = { [weak self] in self?.onCancel?() }
 
-        let share = NSButton(title: "This Mac’s Sharing…", target: self, action: #selector(shareThisMac))
-        share.bezelStyle = .inline
-
         column.orientation = .vertical; column.alignment = .leading; column.spacing = 14
-        for v in [title, subtitle, addressRow, banner, favoritesSection, recentsSection, networkSection, share] as [NSView] {
+        for v in [title, subtitle, addressRow, banner, favoritesSection, recentsSection, networkSection] as [NSView] {
             column.addArrangedSubview(v)
-            if v !== title && v !== share { v.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true }
+            if v !== title { v.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true }
         }
         column.setCustomSpacing(4, after: title)
         column.setCustomSpacing(22, after: addressRow)
@@ -241,7 +237,7 @@ final class HomeView: NSView {
     func favorite(_ s: SavedServer, _ on: Bool) { setFavorite(key: s.serverKey, on); reload() }
 
     /// Taken off the list, with a moment to undo it. The Mac still knows this one, so connecting
-    /// by address later needs no code; to stop that, unpair it in that Mac's Matrix Status.
+    /// by address later needs no code; to stop that, remove it in that Mac's Matrix, under Sharing > Devices.
     func remove(_ s: SavedServer) {
         forgetServer(key: s.serverKey)
         attempts[s.serverKey] = nil
@@ -254,7 +250,6 @@ final class HomeView: NSView {
                              }]), for: 7)
     }
 
-    @objc private func shareThisMac() { onShareThisMac?() }
 
     @objc private func useAddress() {
         let link = addressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)

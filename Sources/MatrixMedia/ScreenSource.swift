@@ -8,7 +8,7 @@ import MatrixTransport
 
 /// The server Mac's own display, captured with ScreenCaptureKit. Lets a Mac share its own screen
 /// without a capture card. Needs the Screen Recording permission, which macOS grants per app bundle.
-public final class ScreenSource: NSObject, ChangeReportingSource, RateAdjustableSource, SCStreamOutput, SCStreamDelegate {
+public final class ScreenSource: NSObject, ChangeReportingSource, RateAdjustableSource, ResizingSource, SCStreamOutput, SCStreamDelegate {
     public let width: Int, height: Int, fps: Double
     public let displayID: CGDirectDisplayID
     private let display: SCDisplay
@@ -21,6 +21,9 @@ public final class ScreenSource: NSObject, ChangeReportingSource, RateAdjustable
     private var last: CVPixelBuffer?
     private var lastAt: UInt64 = 0
     private var repeater: DispatchSourceTimer?
+    public var onResize: (() -> Void)?
+    /// The display's size in pixels when this was built; nil where the configuration says what size to capture at.
+    private var displaySize: (Int, Int)?
     /// The capture's configuration as last applied, and the rate it was last asked for. Guarded by `queue`.
     private var configuration: SCStreamConfiguration?
     private var running: SCStream?
@@ -122,6 +125,7 @@ public final class ScreenSource: NSObject, ChangeReportingSource, RateAdjustable
         else if let height { w = w * height / max(1, h); h = height }
         else if w > maxWidth { h = h * maxWidth / w; w = maxWidth }
         self.width = w & ~1; self.height = h & ~1
+        if width == nil, height == nil, let mode { displaySize = (mode.pixelWidth, mode.pixelHeight) }
         let refresh = mode?.refreshRate ?? 0
         self.fps = fps ?? (refresh > 0 ? min(refresh, 60) : 60)
         self.pixelFormat = pixelFormat; self.showsCursor = showsCursor
@@ -160,7 +164,13 @@ public final class ScreenSource: NSObject, ChangeReportingSource, RateAdjustable
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.25, repeating: 0.25)
         t.setEventHandler { [weak self] in
-            guard let self, let pb = self.last, let h = self.handler else { return }
+            guard let self else { return }
+            // Someone chose another resolution (a display that is asleep has none).
+            if let size = self.displaySize, let mode = CGDisplayCopyDisplayMode(self.displayID), (mode.pixelWidth, mode.pixelHeight) != size {
+                self.displaySize = nil
+                self.onResize?()
+            }
+            guard let pb = self.last, let h = self.handler else { return }
             let now = hostMicros()
             if now - self.lastAt > 200_000 { self.lastAt = now; h(pb, now, 0) }
         }

@@ -75,6 +75,7 @@ import Foundation
         let events: [InputEvent] = [
             .keyDown(usage: 0x04), .keyUp(usage: 0xE1), .mouseAbs(x: 0, y: 32767), .mouseRel(dx: -5, dy: 300),
             .mouseButtons(mask: 0b101), .wheel(dy: -120, dx: 15), .consumer(usage: 0xE9, down: true), .releaseAll,
+            .keyChar(usage: 0x1C, char: 0x1F600, base: 0x7A), .keyChar(usage: 0x2F, char: 0x5E, base: 0, dead: true),
         ]
         for e in events {
             let (tid, back) = try InputEvent.decode(e.encode(tid: 7))
@@ -85,6 +86,7 @@ import Foundation
         #expect(InputEvent.keyDown(usage: 0x04).encode(tid: 1).hex == "01" + "0001" + "0004")
         #expect(InputEvent.mouseRel(dx: -1, dy: 2).encode(tid: 2).hex == "04" + "0002" + "ffff" + "0002")
         #expect(InputEvent.releaseAll.encode(tid: 0).hex == "080000")
+        #expect(InputEvent.keyChar(usage: 0x1C, char: 0x5A, base: 0x7A, dead: true).encode(tid: 3).hex == "09" + "0003" + "001c" + "0000005a" + "0000007a" + "01")
     }
     @Test func rejectsUnknownAndTruncated() {
         #expect(throws: ByteError.self) { try InputEvent.decode(Data([99, 0, 0])) }
@@ -115,6 +117,10 @@ import Foundation
             .error(ErrorInfo(code: "unauthorized", message: "not paired")),
             .ping(Ping(id: 1, ts: 12.5)), .pong(Pong(id: 1, ts: 12.5, st: 99)),
             .viewRate(ViewRate(tid: 1, maxFps: 30)),
+            .accessCheck(AccessCheck(tid: 1, x: 5, y: 6)), .accessState(AccessState(tid: 1, decision: "ask", app: "Terminal", reason: "asked")),
+            .layoutSet(LayoutChoice(tid: 1, layout: "de")),
+            .viewQuality(ViewQuality(tid: 1, width: 1920, height: 1080, bitrate: 5_000_000, fixedSize: true)),
+            .displayMode(DisplayModeRequest(tid: 1, display: "0", mode: DisplayMode(width: 1512, height: 982, hidpi: true))),
         ]
         var names = Set<String>()
         for m in all {

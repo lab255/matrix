@@ -183,6 +183,9 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         guard !pause.paused else { return }
         // A display is only named once one was chosen: without, the server shows the first.
         let display = t.displays?.first { $0.id == chosenDisplay[t.id] }?.id
+        // Quality and resolution first, so that the stream starts as it is wanted.
+        if takesQuality, quality != .automatic || askedQuality.contains(t.tid) { sendQuality(t) }
+        applyDisplayWish()
         client?.send(.subscribe(Subscribe(tid: t.tid, codecs: [.hevc422, .hevc, .h264], display: display)))
     }
 
@@ -217,11 +220,103 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
 
     /// Ask the server for as many frames a second as the picture is worth now (see `FrameRatePolicy`).
     func frameRateChanged(inFront: Bool, lowPower: Bool) {
-        guard ViewerSession.pausesHiddenVideo, serverTakesRate, isIn, let t = target else { return }
-        let wanted = FrameRatePolicy.wanted(inFront: inFront, lowPower: lowPower)
+        watching = (inFront, lowPower)
+        guard serverTakesRate, isIn, let t = target else { return }
+        // The test hooks that count frames get what was chosen, and nothing less.
+        let seen = ViewerSession.pausesHiddenVideo ? watching : (inFront: true, lowPower: false)
+        let wanted = FrameRatePolicy.wanted(inFront: seen.inFront, lowPower: seen.lowPower, atMost: quality.fps)
         guard askedRate != .some(wanted) else { return }
         askedRate = .some(wanted)
         client?.send(.viewRate(ViewRate(tid: t.tid, maxFps: wanted)))
+    }
+
+    private var watching = (inFront: true, lowPower: false)
+
+    // MARK: picture quality
+
+    /// How good a picture is asked of this Mac; kept with it.
+    private(set) var quality = PictureQuality.automatic
+    /// The targets this connection has asked a quality of.
+    private var askedQuality = Set<Int>()
+    var takesQuality: Bool { client?.welcome?.supports(ViewQuality.feature) == true }
+    /// The size of the screen on show, whatever size its picture is sent at.
+    var screenSize: (width: Int, height: Int)? { watchedVideo.map { ($0.width, $0.height) } }
+
+    private func sendQuality(_ t: TargetInfo) {
+        askedQuality.insert(t.tid)
+        client?.send(.viewQuality(quality.request(tid: t.tid)))
+    }
+
+    /// - Parameter new: the quality already in use has the server try the best of it again at once.
+    func setQuality(_ new: PictureQuality) {
+        guard let t = target, isIn, takesQuality else { return }
+        quality = new
+        if let key = serverKey?.hex { saveQuality(key: key, new) }
+        sendQuality(t)
+        frameRateChanged(inFront: watching.inFront, lowPower: watching.lowPower)
+        workspace?.sessionChanged(self)
+    }
+    @objc func pickQuality(_ sender: NSMenuItem) {
+        if let q = sender.representedObject as? PictureQuality { setQuality(q) }
+    }
+    @objc func retryQuality() { setQuality(quality) }
+
+    // MARK: the shared display's resolution
+
+    /// What was chosen for each display ("target/display"), for as long as this Mac stays open. The
+    /// server puts a display back when nobody watches it, so this is asked again with each subscription.
+    private var displayWishes = [String: DisplayWish]()
+    /// This Mac's displays follow the window; kept with it.
+    private var matchesWindow = false
+    private var matchWork: DispatchWorkItem?
+    private var displayKey: String? { target.map { "\($0.id)/\(currentDisplay?.id ?? "")" } }
+    var displayWish: DisplayWish? { displayKey.flatMap { displayWishes[$0] } ?? (matchesWindow ? .matchWindow : nil) }
+    /// The resolutions the display on show can be set to; empty if it cannot be set from here.
+    var displayModes: [DisplayMode] {
+        guard isIn, target?.viewOnly != true, client?.welcome?.supports(DisplayModeRequest.feature) == true else { return [] }
+        return currentDisplay?.modes ?? []
+    }
+
+    func setDisplayWish(_ wish: DisplayWish?) {
+        guard let t = target, let key = displayKey, !displayModes.isEmpty else { return }
+        displayWishes[key] = wish
+        matchesWindow = wish == .matchWindow
+        if let k = serverKey?.hex { saveMatchesWindow(key: k, matchesWindow) }
+        if otherInControl {
+            flash(HUDMessage(symbol: "display", tint: .systemOrange, text: "Someone else is in control", detail: "The resolution of \(watchedName) is theirs to choose."), for: 5)
+        } else if wish == nil {
+            client?.send(.displayMode(DisplayModeRequest(tid: t.tid, display: currentDisplay?.id, mode: nil)))
+        } else {
+            applyDisplayWish()
+            flash(HUDMessage(symbol: "display", text: wish == .matchWindow ? "Its display follows this window" : "Changing the resolution of \(watchedName)",
+                             detail: "It goes back to its own when you leave."), for: 4)
+        }
+        workspace?.sessionChanged(self)
+    }
+    @objc func pickDisplayWish(_ sender: NSMenuItem) { setDisplayWish(sender.representedObject as? DisplayWish) }
+
+    private func applyDisplayWish() {
+        // Someone else at work there must not have the screen change under them.
+        guard let t = target, let wish = displayWish, !otherInControl, !pause.paused, let d = currentDisplay, !displayModes.isEmpty else { return }
+        let mode: DisplayMode?
+        switch wish {
+        case .mode(let m): mode = m
+        case .matchWindow: mode = view.window == nil ? nil : DisplayWish.nearest(to: view.bounds.size, in: displayModes)
+        }
+        guard let mode, mode != d.mode else { return }
+        client?.send(.displayMode(DisplayModeRequest(tid: t.tid, display: d.id, mode: mode)))
+    }
+
+    /// The window has another size. A display takes a moment to change, so only once it has settled.
+    private func viewResized() {
+        matchWork?.cancel(); matchWork = nil
+        guard displayWish == .matchWindow else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.view.inLiveResize { self.viewResized() } else { self.applyDisplayWish() }
+        }
+        matchWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
     /// Show another display of the target on show.
@@ -375,7 +470,8 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         failure = nil; awaitingCode = false; reconnectAttempt = 0; retryAt = nil; pictureSeen = false
         view.setAccessibilityLabel("Screen of \(w.server)")
         // How this Mac's picture was last scaled.
-        if let key = serverKey?.hex, let saved = loadSavedServers().first(where: { $0.serverKey == key }) { view.scaling = saved.scaling ?? .fit }
+        if let key = serverKey?.hex, let saved = loadSavedServers().first(where: { $0.serverKey == key }) { view.scaling = saved.scaling ?? .fit; quality = saved.quality ?? .automatic; matchesWindow = saved.matchesWindow ?? false }
+        askedQuality = []
         app.sessionAdmitted(self)
         refreshStatus()
         justReconnected = reconnected
@@ -385,7 +481,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             // Asked for by name on the command line: that is the caller's mistake, and it should hear of it.
             if opt("target") != nil { fatal("The server offers no target.", "Targets: \(w.targets.map(\.id))") }
             // Otherwise it is the server's doing, and one server must not be able to take the other windows down.
-            fail(ConnectionFailure(title: "\(w.server.prefix(80)) has nothing to show", text: "It offers no screen or target to this Mac. Check what it shares in Matrix Status there."))
+            fail(ConnectionFailure(title: "\(w.server.prefix(80)) has nothing to show", text: "It offers no screen or target to this Mac. Check what it shares in Matrix there, under Sharing."))
             return
         }
         knownTargets = w.targets
@@ -574,6 +670,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             view.display.sampleBufferRenderer.flush()
             DispatchQueue.main.async {
                 self.view.videoSize = CGSize(width: s.width, height: s.height)
+                self.view.screenSize = self.watchedVideo.map { CGSize(width: $0.width, height: $0.height) }
                 // What the server shows is what counts: it may not have had the display asked for.
                 if let t = self.target, t.tid == s.tid, let d = s.display, d != self.currentDisplay?.id, t.displays?.contains(where: { $0.id == d }) == true {
                     self.chosenDisplay[t.id] = d
@@ -611,11 +708,13 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             heldByOther = takenByOther
             updateTitle()
             app.sessionsChanged()
+            if c.you { noteKeyboard(); applyDisplayWish() }
         case .target(let t):
             if let i = knownTargets.firstIndex(where: { $0.tid == t.tid }) { knownTargets[i] = t }
             if t.tid == target?.tid {
                 target = t
                 noSignal = watchedVideo == nil
+                view.screenSize = watchedVideo.map { CGSize(width: $0.width, height: $0.height) }
                 if noSignal { showStreamLine("No signal") }
                 // Its picture is back (a wake, say) while no subscription is in place: ask now rather
                 // than at the next retry, which, with the signal back, would not be made at all.
@@ -623,6 +722,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 refreshStatus()
                 noteRecording()
                 notePowerStep()
+                noteKeyboard()
                 workspace?.sessionChanged(self)
             }
         case .pasteResult(let r):
@@ -656,6 +756,18 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 workspace?.sessionChanged(self)
             case "no_wake":
                 flash(HUDMessage(symbol: "exclamationmark.triangle.fill", tint: .systemOrange, text: "\(target?.name ?? displayName) could not be woken", detail: e.message.capitalizingFirst))
+            case "app_blocked", "app_approval":
+                // The server's app rules (Sharing > App Rules there). Said over the picture, not in a
+                // sheet: the next click, in another app, is fine.
+                flash(HUDMessage(symbol: e.code == "app_blocked" ? "nosign" : "hand.raised", tint: .systemOrange,
+                                 text: e.code == "app_blocked" ? "Not allowed here" : "Waiting for approval", detail: e.message.capitalizingFirst), for: 6)
+            case "layout":
+                flash(HUDMessage(symbol: "keyboard", tint: .systemOrange, text: "The keyboard layout was not used", detail: e.message.capitalizingFirst), for: 6)
+                if PasteErrors.endsPaste(e.code) { pendingPaste = nil; if typing != nil { typing = nil; updateSticky() } }
+            case "display_mode":
+                // Not asked for again by itself: it would fail the same way with each reconnect.
+                if let key = displayKey, case .mode? = displayWishes[key] { displayWishes[key] = nil }
+                flash(HUDMessage(symbol: "display", tint: .systemOrange, text: "The resolution was not changed", detail: e.message.capitalizingFirst), for: 6)
             case "no_recording":
                 flash(HUDMessage(symbol: "record.circle", text: "The recording was not changed", detail: e.message.capitalizingFirst), for: 6)
             case "recording_stopped":
@@ -732,6 +844,10 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
 
     func wireInput() {
         view.onKey = { [weak self] usage, down in self?.send(down ? .keyDown(usage: usage) : .keyUp(usage: usage)) }
+        view.onKeyEvent = { [weak self] e in self?.send(e) }
+        view.keyEvent = { [weak self] e in self?.sendsCharacters == true ? ThisKeyboard.event(for: e) : nil }
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged), name: ThisKeyboard.changed, object: nil)
+        view.onResized = { [weak self] in self?.viewResized() }
         view.onPointer = { [weak self] x, y in self?.send(.mouseAbs(x: x, y: y)) }
         view.onButtons = { [weak self] mask in self?.send(.mouseButtons(mask: mask)) }
         view.onWheel = { [weak self] dy, dx in self?.send(.wheel(dy: dy, dx: dx)) }
@@ -743,6 +859,39 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         view.onClick = { [weak self] in
             guard let self, let t = self.target, !self.haveControl, t.viewOnly != true else { return }
             self.client?.send(.controlRequest(ControlRequest(tid: t.tid, force: false)))
+        }
+    }
+
+    // MARK: keyboard layouts
+
+    /// The server finds characters on the target's layout, and the person has not asked for positions.
+    var sendsCharacters: Bool { client?.welcome?.supports(InputEvent.keyCharFeature) == true && ViewerSettings.current.keys == .characters }
+    var canSetLayout: Bool { client?.welcome?.supports(LayoutChoice.feature) == true && target?.viewOnly != true }
+    var layoutsOffered: [String] { client?.welcome?.layouts ?? [] }
+
+    @objc func pickLayout(_ sender: NSMenuItem) {
+        guard let t = target, canSetLayout else { return }
+        client?.send(.layoutSet(LayoutChoice(tid: t.tid, layout: sender.representedObject as? String)))
+    }
+    @objc private func keyboardChanged() { noteKeyboard() }
+
+    /// Say once how this keyboard and the target's go together, where they differ: when control is
+    /// taken, and when either is switched to another layout.
+    func noteKeyboard() {
+        guard haveControl, let t = target, client?.welcome?.supports(InputEvent.keyCharFeature) == true else { return }
+        let match = KeyboardMatch.state(host: ThisKeyboard.layout, target: t.layout, source: t.layoutSource, translates: sendsCharacters)
+        let what = "\(t.id) \(t.layout) \(ThisKeyboard.layout?.name ?? "") \(match)"
+        guard what != notedKeyboard else { return }
+        notedKeyboard = what
+        let here = ThisKeyboard.layout?.name ?? "another", there = LayoutName.title(t.layout)
+        switch match {
+        case .same: break
+        case .translated:
+            flash(HUDMessage(symbol: "keyboard", text: "Typing matches this Mac’s keyboard", detail: "\(here) here, \(there) on \(t.name). You can change this in Settings."), for: 5)
+        case .positions:
+            flash(HUDMessage(symbol: "keyboard", tint: .systemOrange, text: "The keyboards differ", detail: "\(here) here, \(there) on \(t.name): keys type what \(t.name)’s keyboard has there."), for: 6)
+        case .unknown:
+            flash(HUDMessage(symbol: "keyboard", tint: .systemOrange, text: "\(t.name)’s keyboard layout is not known", detail: "If letters come out wrong, choose it under Target > Keyboard Layout."), for: 8)
         }
     }
 
@@ -769,6 +918,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
 
     // MARK: pointer capture
 
+    private var notedKeyboard = ""
     var pointerCaptured = false
     func setPointerCapture(_ on: Bool) {
         if !on { wantsCapture = false }
@@ -1397,6 +1547,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
             var stats = StreamStats()
             if let info {
                 stats.codec = info.codec.rawValue; stats.width = info.width; stats.height = info.height
+                stats.reduced = info.reduced == true
                 stats.fps = fps; stats.p50 = self.lastP50; stats.p95 = self.lastP95
                 stats.bitsPerSecond = self.bytesThisSecond * 8
                 stats.gaps = self.gaps; stats.recentGaps = self.gaps - (self.gapHistory.first ?? self.gaps)
@@ -1414,7 +1565,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
                 self.stats = stats
                 // The codec and the rest are a click away, behind the signal bars.
                 var parts = self.displays.count > 1 ? [self.currentDisplay?.name ?? ""] : []
-                if info != nil { parts += ["\(stats.width) × \(stats.height)", "\(fps) fps"] + (stats.p50.map { [StreamStats.milliseconds($0)] } ?? []) }
+                if info != nil { parts += ["\(stats.width) × \(stats.height)" + (stats.reduced ? " (reduced)" : ""), "\(fps) fps"] + (stats.p50.map { [StreamStats.milliseconds($0)] } ?? []) }
                 self.showStreamLine(parts.filter { !$0.isEmpty }.joined(separator: " · "))
             }
             self.ticks += 1

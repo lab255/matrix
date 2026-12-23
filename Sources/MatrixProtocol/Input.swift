@@ -16,11 +16,20 @@ public enum InputEvent: Equatable, Sendable {
     /// Consumer page (0x0C) usage, for example volume and media keys.
     case consumer(usage: UInt16, down: Bool)
     case releaseAll
+    /// A key down that also says what it stands for on the client's keyboard: `char` with the Shift
+    /// and Alt held, `base` with nothing held (Unicode scalars; 0 for none). `dead`: the key is an
+    /// accent waiting for its letter, and `char` is the accent. The server uses them to find the
+    /// same character on a target whose layout differs (`KeyTranslator`). The key goes up with
+    /// `keyUp` and the same usage. Only sent to servers whose `welcome` lists `keyCharFeature`.
+    case keyChar(usage: UInt16, char: UInt32, base: UInt32, dead: Bool = false)
+
+    public static let keyCharFeature = "input.keychar"
 
     var type: UInt8 {
         switch self {
         case .keyDown: return 1; case .keyUp: return 2; case .mouseAbs: return 3; case .mouseRel: return 4
         case .mouseButtons: return 5; case .wheel: return 6; case .consumer: return 7; case .releaseAll: return 8
+        case .keyChar: return 9
         }
     }
 
@@ -35,6 +44,7 @@ public enum InputEvent: Equatable, Sendable {
         case .wheel(let dy, let dx): w.i16(dy); w.i16(dx)
         case .consumer(let u, let down): w.u16(u); w.u8(down ? 1 : 0)
         case .releaseAll: break
+        case .keyChar(let u, let c, let b, let dead): w.u16(u); w.u32(c); w.u32(b); w.u8(dead ? 1 : 0)
         }
         return w.data
     }
@@ -52,6 +62,7 @@ public enum InputEvent: Equatable, Sendable {
         case 6: e = .wheel(dy: try r.i16(), dx: try r.i16())
         case 7: e = .consumer(usage: try r.u16(), down: try r.u8() != 0)
         case 8: e = .releaseAll
+        case 9: e = .keyChar(usage: try r.u16(), char: try r.u32(), base: try r.u32(), dead: try r.u8() & 1 != 0)
         default: throw ByteError.invalid("input type \(type)")
         }
         return (tid, e)

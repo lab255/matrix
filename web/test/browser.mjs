@@ -70,6 +70,38 @@ await page.mouse.wheel(0, 240);
 await page.click('#keys summary'); await page.click('#keys button[data-keys="ctrl,alt,del"]');
 ok('keyboard, pointer, wheel and key-combination menu run without errors');
 
+// The server is told what the keys stand for, and which layout the target has.
+const layout = page.locator('#layout');
+await page.click('#keys summary');
+await page.waitForSelector('#layout', { state: 'visible' });
+await layout.selectOption('de');
+await page.waitForFunction(() => document.getElementById('layout').value === 'de');
+await page.focus('#screen'); await page.keyboard.press('KeyZ');
+await page.click('#keys summary');
+assert.equal(await layout.inputValue(), 'de');
+await layout.selectOption('');
+ok("the target's keyboard layout can be chosen");
+
+// Picture quality: the simple choices, and each part by itself.
+await page.click('#picture summary');
+await page.waitForSelector('#preset', { state: 'visible' });
+assert.equal(await page.inputValue('#preset'), 'automatic');
+assert.match(await page.textContent('#height option'), /^Full size \(\d+ × \d+\)$/);
+await page.selectOption('#preset', 'low');
+assert.deepEqual(await page.evaluate(() => ['height', 'bitrate', 'fps'].map((id) => document.getElementById(id).value)), ['720', '4000000', '30']);
+if (Object.values(codecs).some(Boolean)) {
+  await page.waitForFunction(() => /1280×720,/.test(document.getElementById('status').textContent), null, { timeout: 10000 });
+  ok('low data: the server sends a smaller picture');
+}
+await page.selectOption('#bitrate', '10000000');
+assert.equal(await page.inputValue('#preset'), 'custom');
+assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('matrix.quality'))), { height: 720, bitrate: 10000000, fps: 30 });
+assert.ok(await page.isHidden('#mode'), 'a test pattern has no resolution to set');
+await page.selectOption('#preset', 'automatic');
+if (Object.values(codecs).some(Boolean)) await page.waitForFunction(() => /1920×1080,/.test(document.getElementById('status').textContent), null, { timeout: 10000 });
+await page.click('#picture summary');
+ok('picture quality: simple choices, each part by itself, and remembered');
+
 await page.evaluate(() => navigator.clipboard.writeText('typed from the browser ✓'));
 await page.click('#paste');
 await page.waitForSelector('#pasteDialog[open]');
@@ -95,9 +127,9 @@ ok('releases control');
 
 // Recording is the server's doing; the page starts and stops it, and shows it for as long as it runs.
 assert.ok(await page.isHidden('#rec'));
-await page.click('#keys summary'); await page.click('#record');
+await page.click('#machine summary'); await page.click('#record');
 await page.waitForSelector('#rec', { state: 'visible' });
-await page.click('#keys summary');
+await page.click('#machine summary');
 assert.equal(await page.textContent('#record'), 'Stop recording');
 await page.click('#record');
 await page.waitForSelector('#rec', { state: 'hidden' });

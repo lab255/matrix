@@ -21,6 +21,10 @@ public struct KeyboardLayout: Sendable {
     public private(set) var direct: [Character: [Chord]] = [:]
     /// Dead keys, by the Unicode combining mark they apply.
     public private(set) var dead: [Unicode.Scalar: DeadKey] = [:]
+    /// Dead keys, by the accent each shows on its own ("^", "´").
+    public private(set) var deadKeys: [Character: Chord] = [:]
+    /// Some characters are typed with Option held, as on a Mac, where Alt is not a shortcut key.
+    public private(set) var usesOption = false
 
     public init(name: String) {
         self.name = name
@@ -34,13 +38,33 @@ public struct KeyboardLayout: Sendable {
         for (u, c) in zip(usages, shifted) where c != "\0" { direct[c] = [Chord(u, .leftShift)] }
     }
 
-    public mutating func key(_ c: Character, _ usage: UInt8, _ mods: Modifiers = []) { direct[c] = [Chord(usage, mods)] }
+    public mutating func key(_ c: Character, _ usage: UInt8, _ mods: Modifiers = []) { sequence(c, [Chord(usage, mods)]) }
+
+    /// A character typed by several key presses in order.
+    public mutating func sequence(_ c: Character, _ chords: [Chord]) {
+        direct[c] = chords
+        if chords.contains(where: { $0.modifiers.contains(.leftAlt) }) { usesOption = true }
+    }
+
+    /// A dead key whose letters are all listed as sequences; on its own it types `accent` with Space.
+    public mutating func addDeadKey(_ accent: Character, _ chord: Chord) {
+        let name = KeyboardLayout.accent(accent)
+        if deadKeys[name] == nil { deadKeys[name] = chord }
+        if direct[accent] == nil { direct[accent] = [chord, Chord(0x2C)] }
+    }
 
     /// A dead key: `mark` is the combining scalar, `spacing` the standalone character it types with Space.
     public mutating func deadKey(mark: Unicode.Scalar, spacing: Character?, _ chord: Chord, bases: String) {
         dead[mark] = DeadKey(chord: chord, bases: Set(bases))
         if let spacing { direct[spacing] = [chord, Chord(0x2C)] }
+        if let accent = spacing ?? KeyboardLayout.accents[mark] { deadKeys[KeyboardLayout.accent(accent)] = chord }
     }
+
+    /// The accents of combining marks, for dead keys whose accent has a key of its own as well.
+    private static let accents: [Unicode.Scalar: Character] = ["\u{0300}": "`", "\u{0301}": "´", "\u{0302}": "^", "\u{0303}": "~", "\u{0308}": "¨"]
+
+    /// An accent as every layout here names it: some systems show the narrow forms ˆ and ˜.
+    static func accent(_ c: Character) -> Character { c == "ˆ" ? "^" : c == "˜" ? "~" : c }
 
     /// The chords that type `c`, or nil if this layout cannot produce it.
     public func chords(for c: Character) -> [Chord]? {
@@ -55,11 +79,16 @@ public struct KeyboardLayout: Sendable {
 
     public static func named(_ name: String) -> KeyboardLayout? { Layouts.all[name] }
 
-    /// A built-in layout by name, or a layout file when the value ends in `.json`.
+    /// A built-in layout by name, one of macOS's own ("mac:German"; on the main thread only), or a
+    /// layout file when the value ends in `.json`.
     public static func load(_ nameOrPath: String) throws -> KeyboardLayout {
         if nameOrPath.hasSuffix(".json") {
             let url = URL(fileURLWithPath: (nameOrPath as NSString).expandingTildeInPath)
             return try KeyboardLayout(json: try Data(contentsOf: url))
+        }
+        if nameOrPath.hasPrefix(MacLayout.prefix) {
+            guard let l = MacLayout.named(nameOrPath) else { throw LayoutError.unknown(nameOrPath) }
+            return l
         }
         guard let l = Layouts.all[nameOrPath] else { throw LayoutError.unknown(nameOrPath) }
         return l

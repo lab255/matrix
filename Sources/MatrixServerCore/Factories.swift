@@ -47,10 +47,26 @@ public enum Factories {
         if serial == "sim" { return SimulatedBridge() }
         if serial == "local" {
             // This Mac's own keyboard and pointer, on whichever of the target's displays is being shown.
-            return LocalInputLink(displays: t.sources.map { s in
-                { (s.kind == "screen" ? try? ScreenSource.resolveDisplay(s.device) : nil) ?? CGMainDisplayID() }
-            })
+            return LocalInputLink(displays: localDisplays(t))
         }
         do { return try SerialLink(path: serial) } catch { log("target \(t.id): \(error)"); return nil }
+    }
+
+    private static func localDisplays(_ t: TargetConfig) -> [() -> CGDirectDisplayID] {
+        t.sources.map { s in { (s.kind == "screen" ? try? ScreenSource.resolveDisplay(s.device) : nil) ?? CGMainDisplayID() } }
+    }
+
+    /// What changes the resolution of a target's display: possible on this Mac's own.
+    public static func modes(_ t: TargetConfig) -> DisplayModeSwitching? {
+        // With a capture size in the configuration, the display's own would make no difference.
+        guard t.serial == "local", t.source.kind == "screen", t.source.width == nil, t.source.height == nil else { return nil }
+        let device = t.source.device
+        return MacDisplayModes { try? ScreenSource.resolveDisplay(device) }
+    }
+
+    /// What tells the app on a target's screen: this Mac can say so of itself. Nothing is
+    /// installed on a machine behind a capture card, so there it is not known.
+    public static func apps(_ t: TargetConfig) -> AppDetector? {
+        t.serial == "local" ? MacAppDetector(displays: localDisplays(t)) : nil
     }
 }

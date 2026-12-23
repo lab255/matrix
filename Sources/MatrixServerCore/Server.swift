@@ -16,29 +16,31 @@ final class EncoderSlot {
     var seq: UInt32 = 0
     var subscribers = Set<Int>()            // session numbers
     var lastKeyframeRequest: UInt64 = 0
+    /// A client's request came too soon after the last keyframe, and is to be met once it may be.
+    var keyframeOwed = false
     var bitrate: BitrateController
     var droppedSinceUpdate = false
     var appliedBitrate = 0
     /// Output actually produced, for comparing with the bitrate asked for.
     var bytesSinceUpdate = 0, lastRateUpdate: UInt64 = 0, outputRate = 0.0
-    var lastDivisorChange: UInt64 = 0, clearSince: UInt64?
+    var lastDivisorChange: UInt64 = 0, clearForRate = ClearClock()
+    /// What its viewers asked for, all alike.
+    let quality: StreamQuality
     /// Session this encoder exists for alone, when a viewer was too slow to share one; nil for the shared encoder.
     let owner: Int?
-    /// Key in the target's slot table: the codec for a shared slot, codec plus owner for a private one.
-    var key: String { EncoderSlot.key(codec, owner: owner) }
-    static func key(_ codec: VideoCodec, owner: Int? = nil) -> String { owner.map { "\(codec.rawValue)#\($0)" } ?? codec.rawValue }
+    /// Key in the target's slot table: codec and quality, plus the owner for a private one.
+    var key: String { EncoderSlot.key(codec, quality, owner: owner) }
+    static func key(_ codec: VideoCodec, _ quality: StreamQuality = .automatic, owner: Int? = nil) -> String {
+        codec.rawValue + quality.key + (owner.map { "#\($0)" } ?? "")
+    }
     /// Which viewer has been holding everyone else back, and since when.
     var laggard: Int?, laggardSince: UInt64 = 0
-    /// 1 for the source's full size, 2 for half the width and height (for paths too slow for the full picture).
-    var scale = 1
-    var lowSince: UInt64?, scaledAt: UInt64 = 0, clearRunSince: UInt64?
+    /// The size it is sent at, and when that changes.
+    var resolution = ResolutionController()
+    /// For a private encoder: how long its viewer has kept up as well as it would need to on the shared one.
+    var keepingUp = ClearClock()
     /// When viewers of this stream were recently paused for falling behind.
     var recentPauses = [UInt64]()
-    /// Server ticks, since the last change of size, during which the stream was actually carrying data.
-    var loadedTicks = 0
-    /// How long a half-size stream waits on a clear path before trying the full size again; doubles each time that fails.
-    /// 0 means the server's `fullSizeProbeAfter`.
-    var probeAfter: UInt64 = 0
     /// When this stream last produced a keyframe: a recording is given one at regular intervals.
     var lastKeyframeAt: UInt64 = 0
     /// The subscriber number that stands for the display's recorder. Session numbers start at 1,
@@ -47,8 +49,8 @@ final class EncoderSlot {
     var recorded: Bool { subscribers.contains(EncoderSlot.recorder) }
     /// The recorder cannot write anything until this stream's next keyframe.
     var recorderWaiting = false
-    init(codec: VideoCodec, stream: UInt16, encoder: VideoEncoder, owner: Int? = nil, start: Int? = nil) {
-        self.codec = codec; self.stream = stream; self.encoder = encoder; self.owner = owner
+    init(codec: VideoCodec, stream: UInt16, encoder: VideoEncoder, quality: StreamQuality, owner: Int? = nil, start: Int? = nil) {
+        self.quality = quality; self.codec = codec; self.stream = stream; self.encoder = encoder; self.owner = owner
         lastKeyframeRequest = hostMicros()          // a new encoder opens with a keyframe of its own accord
         bitrate = start.map { BitrateController(maximum: encoder.config.bitrate, start: $0) } ?? BitrateController(maximum: encoder.config.bitrate)
     }
@@ -106,6 +108,11 @@ final class DisplayRuntime {
     /// differed from the one before. A repeated or idle frame does not count, so this tells a
     /// picture that came back after a wake from one that is only being repeated.
     var changedFrameAt: UInt64 = 0
+    /// Changes its resolution, where that is possible, and what it was last seen to offer and have.
+    var switcher: DisplayModeSwitching?
+    var modes = [DisplayMode](), mode: DisplayMode?
+    /// The viewer that chose the resolution it has, and since when that viewer has not been watching it.
+    var modeOwner: Int?, modeOwnerGone: UInt64?
     /// How log lines name it: by its target alone when that has only this display.
     var label: String { target.displays.count > 1 ? "target \(target.config.id) display \(id)" : "target \(target.config.id)" }
     init(target: TargetRuntime, index: Int) {
@@ -124,6 +131,18 @@ final class TargetRuntime {
     var controller: Int?                    // session number holding control
     var controlGeneration: UInt64 = 0       // bumped on every change of controller, so a hand-over in the middle of something can be noticed
     var daemonSeen = false
+    /// The keyboard layout of the target's system, and how the server knows it (`TargetInfo.layoutSource`).
+    var layout: KeyboardLayout?
+    var layoutSource = "assumed"
+    var translator = KeyTranslator()
+    /// What tells the app on its screen, the app when last looked, and where the pointer was sent.
+    var apps: AppDetector?
+    var app: ScreenApp?
+    var appCheckedAt: UInt64 = 0
+    var pointer: (x: UInt16, y: UInt16, display: Int)?
+    var buttons: UInt8 = 0
+    /// When scrolling was last found to be allowed.
+    var scrolledAt: UInt64 = 0
     /// A power cycle in progress: which step it is at ("off", "wait", "on"), and a number that
     /// tells its timers apart from those of a cycle that was cancelled.
     var powerCycle: (step: String, generation: UInt64)?
@@ -172,11 +191,21 @@ final class Session {
     var subscribeRequests = [Int: Int]()
     /// Frames a second this client has use for, by target (`view.rate`); absent: all of them.
     var maxFps = [Int: Double]()
+    /// How good a picture it wants, by target (`view.quality`), and the codecs it last subscribed with.
+    var quality = [Int: StreamQuality](), codecs = [Int: [VideoCodec]]()
+    /// How often it was too slow to share an encoder: it goes back to sharing more carefully each time.
+    var isolations = 0
     /// It has been sent `welcome`, and from then on hears what changes about its targets.
     var welcomed = false
     /// Asked to be paired; waiting for a person at the server to answer.
     var awaitingApproval = false
     var kind = ""
+    /// Which of the app rules hold for it. Saying it is an agent, or being known as one, is enough.
+    var audience: AppPolicy.Audience { kind == "agent" || client?.kind == "agent" ? .agents : .people }
+    /// The last refusal it was told of, and when: held keys and scrolling would repeat it endlessly.
+    var toldRefusal: (what: String, at: UInt64)?
+    /// An `access.check` waiting for a person's answer.
+    var waitingCheck: AccessCheck?
     var connectedAt = Date()
     /// Where the connection came from, for limits on strangers: an address (an IPv6 /64), or "relay".
     let source: String
@@ -200,6 +229,9 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         public var controller: String?
         /// At least one of its displays is being recorded.
         public var recording: Bool?
+        public var layout: String?, layoutSource: String?
+        /// The app on its screen, while someone the app rules restrict is in control.
+        public var app: String?
     }
     public var name: String
     public var pid: Int32
@@ -217,6 +249,9 @@ public struct ServerStatus: Codable, Equatable, Sendable {
     /// since the last one that did, and when requests are accepted again.
     public var failedPairings: Int?
     public var pairingBlockedUntil: Date?
+    /// What the app rules decided lately, newest first; and why they could not be read, if so.
+    public var appEvents: [AppRuleEvent]?
+    public var appRulesProblem: String?
 }
 
 public struct ServerStats: Sendable {
@@ -238,6 +273,22 @@ public final class MatrixServer {
     /// (links still work).
     public typealias PairingApproval = (_ clientName: String, _ code: String, _ dismissed: @escaping () -> Void) -> (() -> Void)
     public var approvePairing: PairingApproval?
+    /// Asks the person at the server whether a client may use an app. Calls `answered` once (any
+    /// thread); the server calls the returned closure to take the question down. Nil: nobody can be
+    /// asked, and what needs approval is refused.
+    public typealias AppApproval = (_ request: AppApprovalRequest, _ answered: @escaping (AppApprovalAnswer) -> Void) -> (() -> Void)
+    public var approveApp: AppApproval?
+    /// Tells the app on a target's screen. Replaceable for tests. Set before `start`.
+    public var appDetector: (TargetConfig) -> AppDetector? = Factories.apps
+    /// What changes a display's resolution; called with the target's configuration for that display alone. Replaceable for tests.
+    public var displayModes: (TargetConfig) -> DisplayModeSwitching? = Factories.modes
+    /// Reports the server Mac's own keyboard layout, now and whenever it changes (any thread). Set before `start`.
+    public var watchLayout: ((@escaping (KeyboardLayout) -> Void) -> Void)?
+    private var policy = AppPolicy.standard, policyProblem: String?
+    private var approvals = AppApprovals()
+    private var question: (key: AppApprovals.Key, session: Int, tid: Int, app: ScreenApp?, number: Int, close: () -> Void)?
+    private var questions = 0
+    private var appEvents = [AppRuleEvent]()
     /// Who vouches for a client, asked in turn at `hello` (see `ClientAuthenticator`). A client none
     /// of them knows can only pair. Change through `configure` once the server has started.
     public var authenticators: [ClientAuthenticator]
@@ -352,13 +403,22 @@ public final class MatrixServer {
     /// A paused viewer whose frames stay unacknowledged this long (seconds) has stopped acknowledging;
     /// it is judged by the server's own send backlog from then on, so it cannot stay paused for ever.
     public var ackTimeout = 3.0
-    /// A stream whose path limit stays under this many bits per second for `downscaleAfter`
-    /// microseconds is sent at half the width and height: its keyframes shrink to a quarter, which
-    /// is what makes a very slow path usable at all. 0 turns this off.
+    /// Encoders for viewers who chose a quality of their own (`view.quality`), per display. Beyond
+    /// these, such a viewer shares the automatic one.
+    public var maxChosenEncoders = 4
+    /// The bitrate a 1920×1080 picture needs to look right (other sizes in proportion). A stream whose
+    /// path allows less for `downscaleAfter` microseconds is sent smaller: its keyframes shrink with
+    /// it, which is what makes a very slow path usable at all. 0 turns this off.
     public var downscaleBelow = 2_800_000
     public var downscaleAfter: UInt64 = 2_500_000
-    /// How long a half-size stream's path must stay clear before the full size is tried again (microseconds).
-    public var fullSizeProbeAfter: UInt64 = 30_000_000
+    /// How long the path of a stream sent smaller must be clear before a larger size (microseconds).
+    /// Doubles, up to two minutes, each time a larger one does not hold.
+    public var fullSizeProbeAfter: UInt64 = 8_000_000
+    /// How long a viewer on an encoder of its own must keep up before it shares one again (microseconds).
+    public var rejoinAfter: UInt64 = 15_000_000
+    /// How long after the viewer that chose a display's resolution has left it is put back (microseconds):
+    /// long enough for a connection that dropped to be made again.
+    public var modeGrace: UInt64 = 10_000_000
     /// While a target has no signal, its source is rebuilt this often (microseconds). A source that
     /// cannot even be built (no such display, no such card) is tried less and less often, the wait
     /// doubling up to `restartIntervalLimit`: it is unlikely to be back within seconds, and each
@@ -451,10 +511,25 @@ public final class MatrixServer {
         port = l.port?.rawValue ?? 0
         recordings.warn = { [weak self] line in self?.log(line) }
         queue.sync {
+            loadPolicy()
             for t in targets {
+                t.apps = appDetector(t.config)
+                for d in t.displays { d.switcher = displayModes(d.config) }
+                loadLayout(t)
                 startHID(t)
                 // Targets recorded always are recorded from now on, with or without viewers.
                 if t.config.record { t.displays.forEach(startRecording) }
+            }
+        }
+        watchLayout? { [weak self] layout in
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                for t in self.targets where t.config.serial == "local" {
+                    guard t.layout?.name != layout.name || t.layoutSource != "detected" else { continue }
+                    t.layout = layout; t.layoutSource = "detected"
+                    self.log("target \(t.config.id): keyboard layout \(layout.name)")
+                    self.announce(t)
+                }
             }
         }
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -485,12 +560,14 @@ public final class MatrixServer {
             listener?.cancel(); listener = nil
             watchdog?.cancel(); watchdog = nil
             relayKeepAlive?.cancel(); relayKeepAlive = nil
+            question?.close(); question = nil
             let idle = relayIdle; relayIdle.removeAll(); idle.forEach { $0.close("server stopping") }
             web?.stop(); web = nil
             for s in sessions.values { s.link.close("server stopping") }
             sessions.removeAll()
             for t in targets {
                 t.powerCycle = nil; t.powerGeneration &+= 1
+                for d in t.displays where d.modeOwner != nil { d.modeOwner = nil; let s = d.switcher; d.work.async { try? s?.set(nil) } }
                 for d in t.displays { recorders += [d.recorder].compactMap { $0 }; d.recorder = nil; stopVideo(d) }
                 t.hid?.stop(); t.hid = nil; stopAudio(t)
             }
@@ -514,12 +591,14 @@ public final class MatrixServer {
                 return ServerStatus.Target(id: t.config.id, name: t.config.name, source: t.config.source.kind, video: i.video,
                                            problem: i.video == nil ? t.displays[0].lastStartError ?? (t.displays[0].slots.isEmpty ? nil : "no signal") : nil,
                                            input: i.hid, inputReady: i.hidReady,
-                                           controller: t.controller.flatMap { n in sessions[n]?.client?.name }, recording: i.recording)
+                                           controller: t.controller.flatMap { n in sessions[n]?.client?.name }, recording: i.recording,
+                                           layout: i.layout, layoutSource: i.layoutSource, app: t.app?.name)
             }
             return ServerStatus(name: config.name, pid: ProcessInfo.processInfo.processIdentifier, port: port, httpPort: httpPort, host: advertisedHost,
                                 advertised: isAdvertised, startedAt: startedAt, updatedAt: Date(), targets: ts, viewers: viewers,
                                 pairingPending: approvalPending, pairedClients: store.allClients.count,
-                                failedPairings: throttle.failures, pairingBlockedUntil: throttle.blockedUntil.flatMap { $0 > Date() ? $0 : nil })
+                                failedPairings: throttle.failures, pairingBlockedUntil: throttle.blockedUntil.flatMap { $0 > Date() ? $0 : nil },
+                                appEvents: appEvents.isEmpty ? nil : appEvents, appRulesProblem: policyProblem)
         }
     }
 
@@ -542,9 +621,11 @@ public final class MatrixServer {
 
     /// Re-read the paired clients from disk and disconnect any session whose client is no longer paired.
     /// One whose record changed (to view-only, say) carries on under the new one.
+    /// The app rules are read again with them.
     public func reloadClients() {
         store.reload()
         queue.sync {
+            loadPolicy()
             for s in Array(sessions.values) {
                 guard let key = s.link.remoteKeyID, s.client != nil, let hello = s.hello else { continue }
                 guard let fresh = authenticate(key, hello) else {
@@ -555,7 +636,7 @@ public final class MatrixServer {
                 s.client = fresh
                 for t in targets where t.controller == s.number && !Authorizer.can(fresh, .control, t.config) { setController(t, nil) }
                 // What it may do is part of what it is told about each target.
-                if was?.access != fresh.access, s.welcomed { for t in visibleTargets(fresh) { s.link.send(.target(info(t, for: fresh))) } }
+                if was?.access != fresh.access || was?.kind != fresh.kind, s.welcomed { for t in visibleTargets(fresh) { s.link.send(.target(info(t, for: s))) } }
             }
         }
     }
@@ -694,6 +775,7 @@ public final class MatrixServer {
         for t in targets {
             unsubscribe(session, t)
             stopListening(session, t)
+            if let q = question, q.session == session.number { q.close(); question = nil }
             if t.controller == session.number { setController(t, nil) }
         }
     }
@@ -712,23 +794,28 @@ public final class MatrixServer {
 
     /// - Parameter client: who is being told, which decides what it is told it may do. Nil is the
     ///   server's own view (the status display).
+    private func info(_ t: TargetRuntime, for session: Session) -> TargetInfo {
+        var i = info(t, for: session.client)
+        i.app = t.app.map { AppOnScreen(id: $0.id, name: $0.name, rule: standing(session, t, $0).rawValue) }
+        return i
+    }
     private func info(_ t: TargetRuntime, for client: ClientRecord? = nil) -> TargetInfo {
         let mayControl = client.map { Authorizer.can($0, .control, t.config) } ?? true
         let displays = t.displays.map { d in
             DisplayInfo(id: d.id, name: d.name, video: d.signalLost ? nil : d.source.map { VideoInfo(width: $0.width, height: $0.height, fps: $0.fps) },
-                        recording: d.recorder != nil)
+                        recording: d.recorder != nil, modes: mayControl && !d.modes.isEmpty ? d.modes : nil, mode: d.mode, modeChosen: d.modeOwner != nil ? true : nil)
         }
         // `video` is the first display's, which is all a viewer that knows nothing of displays shows.
         return TargetInfo(tid: t.tid, id: t.config.id, name: t.config.name, video: displays[0].video, hid: t.hid != nil, hidReady: t.hid?.ready ?? false,
-                          controller: t.controller.map { "c\($0)" }, layout: t.config.layout, daemon: t.daemonSeen, audio: t.config.audio != nil, power: t.config.power && t.hid != nil,
+                          controller: t.controller.map { "c\($0)" }, layout: t.layout?.name ?? t.config.layout, daemon: t.daemonSeen, audio: t.config.audio != nil, power: t.config.power && t.hid != nil,
                           wake: t.config.wakeMAC != nil || t.wakesDisplays, powerStep: t.powerCycle?.step, displays: displays,
                           // `record` would be refused for a target that is always recorded, and for a client that may only watch.
                           canRecord: clientsMayRecord && !t.config.record && mayControl,
                           recording: t.displays.contains { $0.recorder != nil }, viewOnly: mayControl ? nil : true,
-                          waking: t.wakingUntil != 0 ? true : nil)
+                          waking: t.wakingUntil != 0 ? true : nil, layoutSource: t.layoutSource, app: nil)
     }
 
-    private func announce(_ t: TargetRuntime) { broadcast(t) { s in .target(self.info(t, for: s.client)) } }
+    private func announce(_ t: TargetRuntime) { broadcast(t) { s in .target(self.info(t, for: s)) } }
 
     /// A client's name for the log: its own claim, and possibly edited by hand in clients.json.
     private func who(_ session: Session) -> String { "\(session.clientId) (\(MatrixServer.displayName(session.client?.name ?? "?")))" }
@@ -770,12 +857,13 @@ public final class MatrixServer {
                 let now = hostMicros()
                 if now < t.wokenAt || now - t.wokenAt >= inputWakeInterval { wakeDisplays(t, reason: "Matrix: input from \(who(session))") }
             }
+            guard permits(session, t, event) else { return }
             // A pointer position is relative to the picture the controller is looking at.
             if case .mouseAbs(let x, let y) = event, let region = t.config.sources[session.viewing[t.tid] ?? 0].pointer {
                 let mapped = region.map(x: x, y: y)
                 t.hid?.handle(.mouseAbs(x: mapped.x, y: mapped.y))
             } else {
-                t.hid?.handle(event)
+                for e in t.translator.translate(event, layout: t.layoutSource == "assumed" ? nil : t.layout) { t.hid?.handle(e) }
             }
         default: break
         }
@@ -790,7 +878,7 @@ public final class MatrixServer {
         // Not known to anyone: it may enrol, with a token from a pairing link or (below) a code from this screen.
         if client == nil, let token = h.pairToken, let grant = pairingTokens[token], grant.expires > Date() {
             do {
-                client = try store.pair(key: key, name: name, tenant: grant.tenant)
+                client = try store.pair(key: key, name: name, tenant: grant.tenant, kind: kind)
                 pairingTokens[token] = nil
                 log("paired new client \(name) (\(key.hex.prefix(12)))")
             } catch {
@@ -923,7 +1011,7 @@ public final class MatrixServer {
             admit(session, known, kind: session.kind); return
         }
         do {
-            let record = try store.pair(key: p.key, name: name, tenant: ServerConfig.defaultTenant)
+            let record = try store.pair(key: p.key, name: name, tenant: ServerConfig.defaultTenant, kind: session.hello.map { MatrixServer.displayName($0.kind, limit: 16) })
             log("paired new client \(name) (\(p.key.hex.prefix(12))) with a code")
             throttle.succeeded(); promptThrottles[session.source] = nil
             admit(session, record, kind: session.kind)
@@ -936,6 +1024,11 @@ public final class MatrixServer {
         session.client = client
         session.link.setReceiveLimits(Reassembler.serverLimits)
         session.kind = kind; session.connectedAt = Date()
+        // Clients paired before this was kept are known from their next visit; an agent always is.
+        if client.kind == nil || (kind == "agent" && client.kind != "agent") {
+            try? store.update(key: client.key) { $0.kind = kind }
+            session.client?.kind = kind
+        }
         log("\(session.clientId) connected: \(client.name) [\(kind)]")
         // `welcome` says what each target shows, which takes its sources. They are built on the
         // worker queue, and the welcome follows when the last is there, or after `welcomeWait` if
@@ -946,8 +1039,9 @@ public final class MatrixServer {
             guard let self, let session, !sent, self.sessions[session.number] === session, let client = session.client else { return }
             sent = true; session.welcomed = true
             session.link.send(.welcome(Welcome(server: self.config.name, clientId: session.clientId, tenant: client.tenant,
-                                               targets: self.visibleTargets(client).map { self.info($0, for: client) },
-                                               features: [ViewRate.feature])))
+                                               targets: self.visibleTargets(client).map { self.info($0, for: session) },
+                                               features: [ViewRate.feature, InputEvent.keyCharFeature, AccessCheck.feature, LayoutChoice.feature, ViewQuality.feature, DisplayModeRequest.feature],
+                                               layouts: Layouts.all.keys.sorted() + MacLayout.common)))
         }
         let displays = visibleTargets(client).flatMap(\.displays)
         waiting = displays.count
@@ -970,9 +1064,15 @@ public final class MatrixServer {
             // Never below a few frames a second: a picture that is shown at all should still move.
             session.maxFps[t.tid] = r.maxFps.map { min(max($0, ViewRates.lowest), 240) }
             t.displays.forEach(applyViewRates)
+        case .viewQuality(let q):
+            guard let t = target(session, q.tid, .view) else { return }
+            chooseQuality(session, t, q)
+        case .displayMode(let r):
+            guard let t = target(session, r.tid, .control) else { return }
+            chooseMode(session, t, r)
         case .keyframe(let r):
             guard let t = target(session, r.tid, .view) else { return }
-            for d in t.displays { for slot in d.slots.values where slot.subscribers.contains(session.number) { requestKeyframe(slot) } }
+            for d in t.displays { for slot in d.slots.values where slot.subscribers.contains(session.number) { keyframeAsked(slot) } }
         case .controlRequest(let r):
             guard let t = target(session, r.tid, .control) else { return }
             if t.controller == nil || t.controller == session.number || r.force { setController(t, session.number) }
@@ -995,11 +1095,18 @@ public final class MatrixServer {
             guard c.text.utf8.count <= TypingEngine.maxTextBytes else { fail(session, "too_large", "clipboard text is limited to \(TypingEngine.maxTextBytes / 1024) kB"); return }
             // Same stream format as the daemon uses towards us: UTF-8, zero terminated, 0x18 reserved.
             // A leading 0x18 makes the daemon discard anything left over from an interrupted transfer.
+            guard permitsKeys(session, t) else { return }
             var bytes = Data([0x18]); bytes.append(contentsOf: c.text.utf8.filter { $0 != 0 && $0 != 0x18 }); bytes.append(0)
             hid.sendVendor(bytes)
         case .power(let p):
             guard let t = target(session, p.tid, .control) else { return }
             power(session, t, p)
+        case .accessCheck(let c):
+            guard let t = target(session, c.tid, .control) else { return }
+            check(session, t, c)
+        case .layoutSet(let c):
+            guard let t = target(session, c.tid, .control) else { return }
+            chooseLayout(session, t, c.layout)
         case .record(let r):
             guard let t = target(session, r.tid, .control) else { return }
             record(session, t, r)
@@ -1021,10 +1128,235 @@ public final class MatrixServer {
         }
     }
 
+    // MARK: app rules
+
+    /// How long a question waits on the screen for an answer (seconds).
+    public static let questionTimeout: TimeInterval = 120
+
+    private func loadPolicy() {
+        let (fresh, problem) = AppPolicy.load(from: store.directory)
+        if let problem, problem != policyProblem { log("app rules: \(problem)") }
+        policyProblem = problem
+        guard fresh != policy else { return }
+        policy = fresh
+        approvals.clear()
+        for t in targets where t.app != nil { announce(t) }
+    }
+
+    /// Whether the rules could refuse this client anything on this target.
+    private func restricted(_ session: Session, _ t: TargetRuntime) -> Bool { policy.restricts(session.audience) }
+
+    private func approvalKey(_ session: Session, _ t: TargetRuntime, _ app: ScreenApp?) -> AppApprovals.Key {
+        AppApprovals.Key(client: session.client?.key ?? session.clientId, target: t.config.id, app: app.map { $0.id ?? $0.name } ?? "")
+    }
+
+    /// What the rules say now, with the answers already given: "ask" only if asking would help.
+    private func standing(_ session: Session, _ t: TargetRuntime, _ app: ScreenApp?) -> AppPolicy.Decision {
+        let d = policy.decision(for: app, session.audience)
+        guard d == .ask else { return d }
+        let k = approvalKey(session, t, app), now = Date()
+        if approvals.isAllowed(k, now: now) { return .allow }
+        return approveApp == nil || approvals.isRefused(k, now: now) ? .block : .ask
+    }
+
+    /// Whether an input event may go to the target. Letting go is always allowed, so nothing is ever
+    /// left held down, and so is moving the pointer, which changes nothing by itself.
+    private func permits(_ session: Session, _ t: TargetRuntime, _ event: InputEvent) -> Bool {
+        switch event {
+        case .mouseAbs(let x, let y): t.pointer = (x, y, session.viewing[t.tid] ?? 0); return true
+        case .mouseRel: t.pointer = nil; return true
+        case .mouseButtons(let mask):
+            guard mask & ~t.buttons == 0 || permitsPointer(session, t) else { return false }
+            t.buttons = mask
+            return true
+        case .wheel: return permitsPointer(session, t, recent: true)
+        // Shift and its like do nothing alone, and are held for clicks as well as for keys.
+        case .keyDown(let u) where (0xE0...0xE7).contains(u): return true
+        case .keyDown, .keyChar: return permitsKeys(session, t)
+        case .consumer(_, let down): return !down || permitsKeys(session, t)
+        case .releaseAll: t.buttons = 0; return true
+        case .keyUp: return true
+        }
+    }
+
+    private func permitsKeys(_ session: Session, _ t: TargetRuntime) -> Bool { permits(session, t) { t.apps?.focused() } }
+
+    /// - Parameter recent: an answer from the last moment will do (scrolling sends a great many events).
+    private func permitsPointer(_ session: Session, _ t: TargetRuntime, recent: Bool = false) -> Bool {
+        let now = hostMicros()
+        if recent, now > t.scrolledAt, now - t.scrolledAt < 150_000 { return true }
+        let ok = permits(session, t) { t.apps?.under(t.pointer) }
+        t.scrolledAt = ok ? now : 0
+        return ok
+    }
+
+    private func permits(_ session: Session, _ t: TargetRuntime, _ look: () -> ScreenApp?) -> Bool {
+        guard restricted(session, t) else { return true }
+        // The question itself is on this Mac's screen: no agent gets to press its buttons.
+        if question != nil, session.audience == .agents, t.apps != nil {
+            refuse(session, "app_approval", "\(config.name) is showing a question that only a person may answer", about: "question")
+            return false
+        }
+        let app = look()
+        switch standing(session, t, app) {
+        case .allow: return true
+        case .ask:
+            ask(session, t, app)
+            refuse(session, "app_approval", "a person at \(config.name) has to approve using \(naming(app)) first; they have been asked", about: naming(app))
+        case .block:
+            if refuse(session, "app_blocked", refusal(session, t, app), about: naming(app)) { note(session, app, "blocked") }
+        }
+        return false
+    }
+
+    private func naming(_ app: ScreenApp?) -> String { app.map { MatrixServer.displayName($0.name, limit: 60) } ?? "this machine" }
+
+    private func refusal(_ session: Session, _ t: TargetRuntime, _ app: ScreenApp?) -> String {
+        let who = session.audience == .agents ? "agents" : "viewers"
+        guard policy.decision(for: app, session.audience) == .ask else { return "\(config.name)'s app rules do not let \(who) use \(naming(app))" }
+        return approveApp == nil ? "using \(naming(app)) needs approval, and nobody can be asked on \(config.name)" : "a person at \(config.name) did not approve using \(naming(app))"
+    }
+
+    /// Tell a client its input was dropped, but not for every event of the same kind.
+    @discardableResult
+    private func refuse(_ session: Session, _ code: String, _ message: String, about: String) -> Bool {
+        let now = hostMicros(), what = "\(code) \(about)"
+        if let last = session.toldRefusal, last.what == what, now >= last.at, now - last.at < 2_000_000 { return false }
+        session.toldRefusal = (what, now)
+        fail(session, code, message)
+        return true
+    }
+
+    private func note(_ session: Session, _ app: ScreenApp?, _ outcome: String) {
+        log("\(who(session)): \(naming(app)) \(outcome) by the app rules")
+        appEvents.insert(AppRuleEvent(at: Date(), client: MatrixServer.displayName(session.client?.name ?? "?"), app: naming(app), outcome: outcome), at: 0)
+        if appEvents.count > 20 { appEvents.removeLast(appEvents.count - 20) }
+    }
+
+    /// Put the question on the screen, one at a time.
+    private func ask(_ session: Session, _ t: TargetRuntime, _ app: ScreenApp?) {
+        guard question == nil, let approveApp else { return }
+        questions += 1
+        let number = questions
+        note(session, app, "asked")
+        let request = AppApprovalRequest(client: MatrixServer.displayName(session.client?.name ?? "?"), app: app, target: t.config.name, minutes: policy.approvalMinutes)
+        let close = approveApp(request) { [weak self] answer in self?.queue.async { self?.answered(number, answer) } }
+        question = (approvalKey(session, t, app), session.number, t.tid, app, number, close)
+        queue.asyncAfter(deadline: .now() + MatrixServer.questionTimeout) { [weak self] in self?.answered(number, .unanswered) }
+    }
+
+    private func answered(_ number: Int, _ answer: AppApprovalAnswer) {
+        guard let q = question, q.number == number else { return }
+        question = nil
+        q.close()
+        let now = Date(), session = sessions[q.session]
+        switch answer {
+        case .allow, .always:
+            approvals.allow(q.key, until: now.addingTimeInterval(policy.approvalMinutes * 60))
+            if answer == .always, let app = q.app, let audience = session?.audience, policyProblem == nil {
+                // The file as it is now, not as it was when the question was put.
+                var fresh = AppPolicy.load(from: store.directory).policy
+                let name = app.id ?? app.name
+                for i in fresh.rules.indices where fresh.rules[i].matches(app) && fresh.rules[i][audience] == .ask { fresh.rules[i][audience] = .allow }
+                if fresh.decision(for: app, audience) == .ask {
+                    var rule = AppPolicy.Rule(app: name, name: app.name); rule[audience] = .allow
+                    fresh.rules.append(rule)
+                }
+                do { try fresh.save(in: store.directory); policy = fresh } catch { log("app rules: could not be saved: \(error)") }
+            }
+        case .deny, .unanswered: approvals.refuse(q.key, now: now)
+        }
+        if let session {
+            note(session, q.app, answer == .allow ? "approved" : answer == .always ? "always" : answer == .deny ? "denied" : "unanswered")
+            session.toldRefusal = nil
+        }
+        if let t = targets.first(where: { $0.tid == q.tid }), t.app != nil { announce(t) }
+        // Whoever waited hears how it stands now; the next question, if there is one, goes up.
+        for s in sessions.values.sorted(by: { $0.number < $1.number }) {
+            guard let c = s.waitingCheck, let t = targets.first(where: { $0.tid == c.tid }) else { continue }
+            check(s, t, c)
+        }
+    }
+
+    /// `access.check`: how things stand for typing, or for a click at a position.
+    private func check(_ session: Session, _ t: TargetRuntime, _ c: AccessCheck) {
+        session.waitingCheck = nil
+        var app: ScreenApp?
+        if let x = c.x, let y = c.y {
+            app = t.apps?.under((UInt16(max(0, min(32767, x))), UInt16(max(0, min(32767, y))), session.viewing[t.tid] ?? 0))
+        } else { app = t.apps?.focused() }
+        var state = AccessState(tid: t.tid, decision: "allow", app: app.map { MatrixServer.displayName($0.name, limit: 60) })
+        let busy = question != nil && session.audience == .agents && t.apps != nil
+        switch standing(session, t, app) {
+        case .allow where !busy: break
+        case .block: state.decision = "block"; state.reason = refusal(session, t, app)
+        default:
+            state.decision = "ask"
+            state.reason = "a person at \(config.name) has been asked"
+            ask(session, t, app)
+            session.waitingCheck = c
+        }
+        session.link.send(.accessState(state))
+    }
+
+    /// While someone the rules restrict is in control: keep an eye on which app they are in, tell
+    /// viewers when it changes, and stop text being typed when it would run on into another app.
+    private func watchApps(now: UInt64) {
+        for t in targets {
+            guard let apps = t.apps else { continue }
+            guard let session = t.controller.flatMap({ sessions[$0] }), restricted(session, t) else {
+                if t.app != nil { t.app = nil; announce(t) }
+                continue
+            }
+            guard now > t.appCheckedAt, now - t.appCheckedAt > 300_000 else { continue }
+            t.appCheckedAt = now
+            let app = apps.focused()
+            if app != t.app { t.app = app; announce(t) }
+            if t.hid?.isTyping == true, !permitsKeys(session, t) { t.hid?.cancelTyping() }
+        }
+    }
+
+    // MARK: keyboard layout
+
+    /// Work out which layout a target has. A client's choice comes before the configuration; the
+    /// server's own Mac tells by itself (`watchLayout`).
+    private func loadLayout(_ t: TargetRuntime) {
+        t.layout = Layouts.us; t.layoutSource = "assumed"
+        guard t.config.serial != "local" else { return }
+        let chosen = store.chosenLayouts()[t.config.id]
+        guard let name = chosen ?? (t.config.layoutKnown ? t.config.layout : nil) else { return }
+        let source = chosen != nil ? "chosen" : "configured"
+        let done = { [weak self, weak t] (result: Result<KeyboardLayout, Error>) in
+            guard let self, let t else { return }
+            t.layoutSource = source
+            switch result {
+            case .success(let l): t.layout = l
+            case .failure(let e): t.layout = nil; self.log("target \(t.config.id): \(e)")
+            }
+        }
+        // macOS's own layouts can only be read on the main thread, which may be waiting for this queue.
+        if name.hasPrefix(MacLayout.prefix) {
+            DispatchQueue.main.async { [weak self, weak t] in
+                let result = Result { try KeyboardLayout.load(name) }
+                self?.queue.async { done(result); if let t { self?.announce(t) } }
+            }
+        } else { done(Result { try KeyboardLayout.load(name) }) }
+    }
+
+    private func chooseLayout(_ session: Session, _ t: TargetRuntime, _ name: String?) {
+        guard t.config.serial != "local" else { fail(session, "layout", "\(t.config.name) reads its keyboard layout from its own settings"); return }
+        // Only names from the list: a path would have this server read a file of the client's choosing.
+        guard name.map({ Layouts.all[$0] != nil || MacLayout.common.contains($0) }) ?? true else { fail(session, "layout", "unknown keyboard layout"); return }
+        do { try store.chooseLayout(name, target: t.config.id) } catch { fail(session, "server_error", "the layout could not be saved"); return }
+        log("\(who(session)): keyboard layout of \(t.config.id) set to \(name ?? "the configured one")")
+        loadLayout(t)
+        announce(t)
+    }
+
     // MARK: control and paste
 
     private func setController(_ t: TargetRuntime, _ number: Int?) {
-        if t.controller != number { t.hid?.releaseAll(); t.controlGeneration &+= 1 }       // never leave the previous holder's keys down
+        if t.controller != number { t.hid?.releaseAll(); t.translator.reset(); t.buttons = 0; t.pointer = nil; t.controlGeneration &+= 1 }       // never leave the previous holder's keys down
         t.controller = number
         syncPointerDisplay(t)
         broadcast(t) { s in .control(ControlState(tid: t.tid, holder: number.map { "c\($0)" }, you: s.number == number)) }
@@ -1205,8 +1537,7 @@ public final class MatrixServer {
     }
 
     private func paste(_ session: Session, _ t: TargetRuntime, _ p: Paste) {
-        let layout: KeyboardLayout
-        do { layout = try KeyboardLayout.load(t.config.layout) } catch { fail(session, "layout", "\(error)"); return }
+        guard let layout = t.layout else { fail(session, "layout", "the keyboard layout \(t.config.layout) of \(t.config.id) could not be loaded"); return }
         guard p.text.utf8.count <= TypingEngine.maxTextBytes else {
             fail(session, "too_large", "text to type is limited to \(TypingEngine.maxTextBytes / 1024) kB"); return
         }
@@ -1219,6 +1550,7 @@ public final class MatrixServer {
         if p.dryRun { session.link.send(result(typed: plan.typed, cancelled: false)); return }
         guard t.controller == session.number else { fail(session, "no_control", "request control before pasting"); return }
         guard let hid = t.hid, hid.ready else { fail(session, "hid_unavailable", "the HID bridge is not connected"); return }
+        guard permitsKeys(session, t) else { return }
         let started = hid.type(plan, interval: config.typingInterval) { [weak session] _, cancelled in
             session?.link.send(result(typed: cancelled ? 0 : plan.typed, cancelled: cancelled))
         }
@@ -1232,6 +1564,7 @@ public final class MatrixServer {
         let hid = HIDController(link: link, queue: queue)
         hid.onReadyChanged = { [weak self, weak t] ready in
             guard let self, let t else { return }
+            if !ready { t.translator.reset() }
             if !ready { t.daemonSeen = false; self.clipboardBuffers[t.tid] = nil }   // the daemon announces itself again; half a text is dropped
             self.announce(t)
         }
@@ -1432,11 +1765,12 @@ public final class MatrixServer {
         if d.target.wakingUntil != 0 { d.wakeRetries += 1 }
         let old = d.source
         d.source = nil; d.running = false
-        let targetConfig = d.config, factory = sourceFactory
+        let targetConfig = d.config, factory = sourceFactory, switcher = d.switcher
         d.work.async { [weak self] in
             old?.stop()
             let built = Result { try factory(targetConfig) }
-            self?.queue.async { self?.installRebuiltSource(d, built) }
+            let modes = switcher?.modes() ?? [], mode = switcher?.current()
+            self?.queue.async { d.modes = modes; d.mode = mode; self?.installRebuiltSource(d, built) }
         }
     }
 
@@ -1456,6 +1790,15 @@ public final class MatrixServer {
         }
         d.buildFailures = 0
         d.source = fresh; d.captureRate = 0
+        if let resizing = fresh as? ResizingSource {
+            resizing.onResize = { [weak self, weak d, weak fresh] in
+                self?.queue.async {
+                    guard let self, let d, let fresh, d.source === fresh, self.listener != nil else { return }
+                    self.log("\(d.label): the display has changed its resolution")
+                    self.restartSource(d)
+                }
+            }
+        }
         // Nobody is watching: the source is kept ready, unstarted, for whoever comes next, and
         // those already here learn what the display shows. (With viewers it is a rebuild after the
         // signal went, and the watchdog says when the picture is back.)
@@ -1475,13 +1818,13 @@ public final class MatrixServer {
         d.restarting = true
         var resized = false
         for (key, slot) in d.slots {
-            let size = encodedSize(source, scale: slot.scale)
+            let size = encodedSize(source, slot)
             // An encoder built for another picture size is replaced, and its viewers told.
             if slot.encoder.config.width != size.width || slot.encoder.config.height != size.height {
-                if replaceEncoder(d, key: key, slot: slot, source: source, scale: slot.scale) != nil { resized = true }
+                if replaceEncoder(d, key: key, slot: slot, source: source) != nil { resized = true }
             }
         }
-        if resized { log("\(d.label): video is now \(source.width)x\(source.height)") }
+        if resized { log("\(d.label): video is now \(source.width)x\(source.height)"); announce(d.target) }
         for slot in d.slots.values where !slot.subscribers.isEmpty { slot.encoder.requestKeyframe() }
         let handler = sourceHandler(d)
         d.work.async { [weak self] in
@@ -1514,22 +1857,29 @@ public final class MatrixServer {
         }
     }
 
-    private func encodedSize(_ source: FrameSource, scale: Int) -> (width: Int, height: Int) {
-        ((source.width / scale) & ~1, (source.height / scale) & ~1)          // encoders want even dimensions
+    private func encodedSize(_ source: FrameSource, _ slot: EncoderSlot) -> (width: Int, height: Int) {
+        PictureSize.size(of: (source.width, source.height), slot.quality, step: slot.resolution.step)
     }
 
-    /// Swap a slot's encoder for one of a different size. Its viewers get a new `stream` and start again from a keyframe.
+    private func encoder(_ codec: VideoCodec, _ quality: StreamQuality, step: Int, for source: FrameSource) throws -> VideoEncoder {
+        let size = PictureSize.size(of: (source.width, source.height), quality, step: step)
+        return try VideoEncoder(config: .init(codec: codec, width: size.width, height: size.height, fps: source.fps, bitrate: min(config.bitrate, quality.bitrate ?? .max)))
+    }
+
+    private func streamInfo(_ d: DisplayRuntime, _ slot: EncoderSlot) -> StreamInfo {
+        let c = slot.encoder.config
+        return StreamInfo(tid: d.target.tid, stream: Int(slot.stream), codec: slot.codec, width: c.width, height: c.height, fps: c.fps, display: d.id, reduced: slot.resolution.step > 0 ? true : nil)
+    }
+
+    /// Swap a slot's encoder for one of the size it should now have. Its viewers get a new `stream` and start again from a keyframe.
     @discardableResult
-    private func replaceEncoder(_ d: DisplayRuntime, key: String, slot: EncoderSlot, source: FrameSource, scale: Int, probing: Bool = false) -> EncoderSlot? {
-        let size = encodedSize(source, scale: scale)
-        guard let enc = try? VideoEncoder(config: .init(codec: slot.codec, width: size.width, height: size.height, fps: source.fps, bitrate: config.bitrate)) else { return nil }
-        let replacement = EncoderSlot(codec: slot.codec, stream: allocateStream(), encoder: enc, owner: slot.owner, start: slot.bitrate.current)
-        replacement.scale = scale; replacement.scaledAt = slot.scaledAt; replacement.probeAfter = slot.probeAfter
-        // What has been learnt about the path carries over; only a stream that was still climbing keeps
-        // climbing. A probe of the full size is the exception: it has to climb to find out whether
-        // the path can now carry it, and it gives up only on real congestion.
-        replacement.bitrate = BitrateController(maximum: enc.config.bitrate, start: probing ? max(slot.bitrate.current, downscaleBelow) : slot.bitrate.current,
-                                                ramping: probing || slot.bitrate.ramping)
+    private func replaceEncoder(_ d: DisplayRuntime, key: String, slot: EncoderSlot, source: FrameSource) -> EncoderSlot? {
+        guard let enc = try? encoder(slot.codec, slot.quality, step: slot.resolution.step, for: source) else { return nil }
+        let replacement = EncoderSlot(codec: slot.codec, stream: allocateStream(), encoder: enc, quality: slot.quality, owner: slot.owner)
+        // What has been learnt about the path carries over.
+        replacement.resolution = slot.resolution; replacement.bitrate = slot.bitrate; replacement.keepingUp = slot.keepingUp
+        // (Not the thinned-out frames, though: those were for the old size.)
+        enc.minimumInterval = slot.encoder.minimumInterval
         if adaptiveBitrate { enc.setBitrate(replacement.bitrate.current); replacement.appliedBitrate = replacement.bitrate.current }
         enc.onFrame = { [weak self, weak d, weak replacement] frame in
             self?.queue.async { if let self, let d, let replacement { self.distribute(d, replacement, frame) } }
@@ -1542,49 +1892,102 @@ public final class MatrixServer {
             guard let s = sessions[number] else { continue }
             s.awaitingKeyframe[slot.stream] = nil; s.flight.drop(stream: slot.stream); s.graceUntil[slot.stream] = nil
             s.awaitingKeyframe[replacement.stream] = true
-            s.link.send(.stream(StreamInfo(tid: d.target.tid, stream: Int(replacement.stream), codec: replacement.codec, width: size.width, height: size.height, fps: source.fps, display: d.id)))
+            s.link.send(.stream(streamInfo(d, replacement)))
         }
         return replacement
     }
 
-    /// Halve the picture for a stream whose path stays very slow, and try the full size again after a clear spell.
-    /// Returns true if the slot was replaced.
-    private func adaptResolution(_ d: DisplayRuntime, key: String, slot: EncoderSlot, clear: Bool, busy: Bool, now: UInt64) -> Bool {
+    /// Send a smaller picture on a path that stays too slow for this one, and a larger one again when
+    /// it allows more. Returns true if the slot was replaced.
+    private func adaptResolution(_ d: DisplayRuntime, key: String, slot: EncoderSlot, path: ClearClock.Path, now: UInt64) -> Bool {
         guard downscaleBelow > 0, let source = d.source, d.running else { return false }
-        if busy { slot.loadedTicks += 1 }
-        if slot.scale == 1 {
-            // A probe has succeeded once the full size has carried real traffic for a while (about 20 s
-            // of it; time spent on a still screen does not count). The next probe then waits no longer than usual.
-            if slot.scaledAt != 0 && slot.loadedTicks >= 100 { slot.probeAfter = 0; slot.scaledAt = 0 }
-            // `ramping` is true until the path first shows congestion, so a stream that is still finding
-            // its level (including a full-size probe) is never judged "very slow" yet.
-            guard slot.bitrate.current < downscaleBelow * 2, !slot.bitrate.ramping else { slot.lowSince = nil; return false }
-            // Two signs that the full-size picture does not fit: the path limit has settled very low, or
-            // viewers keep being paused. Each pause is followed by a keyframe, and on a slow path a
-            // full-size keyframe is itself enough to cause the next pause, so that loop is broken at once.
-            let pausedRepeatedly = slot.recentPauses.count >= 2
-            if !pausedRepeatedly {
-                guard slot.bitrate.current < downscaleBelow else { slot.lowSince = nil; return false }
-                guard let since = slot.lowSince else { slot.lowSince = now; return false }
-                guard now - since >= downscaleAfter else { return false }
-            }
-            guard encodedSize(source, scale: 2).width >= 320 else { return false }
-            // The full size was tried only a moment ago and did not hold: wait longer before the next try.
-            let failedProbe = slot.scaledAt != 0
-            guard let half = replaceEncoder(d, key: key, slot: slot, source: source, scale: 2) else { return false }
-            if failedProbe { half.probeAfter = min(600_000_000, max(slot.probeAfter, fullSizeProbeAfter) * 2) }
-            half.scaledAt = now
-            log("\(d.label) \(slot.codec.rawValue): path is very slow, sending half-size picture")
-            return true
-        }
-        // The wait is counted in time spent carrying data on a clear path: a still screen says nothing about the path.
-        if !clear { slot.clearRunSince = nil; slot.loadedTicks = 0; return false }
-        guard let since = slot.clearRunSince else { slot.clearRunSince = now; slot.loadedTicks = 0; return false }
-        guard now - since >= max(slot.probeAfter, fullSizeProbeAfter), slot.loadedTicks >= 25 else { return false }
-        guard let full = replaceEncoder(d, key: key, slot: slot, source: source, scale: 1, probing: true) else { return false }
-        full.scaledAt = now
-        log("\(d.label) \(slot.codec.rawValue): path has been clear, trying the full-size picture again")
+        let needs = PictureSize.needs(of: (source.width, source.height), slot.quality, fullHD: downscaleBelow)
+        let before = slot.resolution, limit = slot.bitrate.current
+        guard slot.resolution.update(limit: limit, settled: !slot.bitrate.ramping, needs: needs, pausing: slot.recentPauses.count >= 2, path: path,
+                                     lowAfter: downscaleAfter, clearAfter: fullSizeProbeAfter, now: now) != nil else { return false }
+        guard let new = replaceEncoder(d, key: key, slot: slot, source: source) else { slot.resolution = before; return false }
+        log("\(d.label) \(slot.codec.rawValue): path allows \(limit / 1000) kbit/s, sending \(new.encoder.config.width)x\(new.encoder.config.height)")
         return true
+    }
+
+    // MARK: quality and resolution chosen by a viewer
+
+    /// What `view.quality` asks for, as an encoder's setting: nothing the display already is.
+    private func streamQuality(_ session: Session, _ t: TargetRuntime, for source: FrameSource) -> StreamQuality {
+        var q = session.quality[t.tid] ?? .automatic
+        if let w = q.width, w >= source.width { q.width = nil }
+        if let h = q.height, h >= source.height { q.height = nil }
+        if let b = q.bitrate, b >= config.bitrate { q.bitrate = nil }
+        return q
+    }
+
+    private func chooseQuality(_ session: Session, _ t: TargetRuntime, _ v: ViewQuality) {
+        // Rounded, so that viewers with nearly the same wish share an encoder.
+        session.quality[t.tid] = StreamQuality(width: v.width.map { min(max($0, 320), 16384) & ~15 }, height: v.height.map { min(max($0, 180), 16384) & ~1 },
+                                               bitrate: v.bitrate.map { min(max($0, 500_000), 1_000_000_000) / 100_000 * 100_000 }, fixedSize: v.fixedSize ?? false)
+        guard let index = session.viewing[t.tid], let codecs = session.codecs[t.tid] else { return }       // for when it subscribes
+        let d = t.displays[index]
+        guard let source = d.source, let (key, slot) = d.slots.first(where: { $0.value.subscribers.contains(session.number) }) else { return }
+        session.isolations = 0
+        guard slot.quality == streamQuality(session, t, for: source) else { subscribe(session, t, to: d, source: source, codecs: codecs); return }
+        // The same as before: the person wants it tried again now.
+        guard slot.bitrate.current < slot.bitrate.maximum || slot.resolution.step > 0 else { return }
+        slot.bitrate = BitrateController(maximum: slot.bitrate.maximum, start: max(slot.bitrate.current, 6_000_000))
+        slot.recentPauses.removeAll(); slot.encoder.frameDivisor = 1
+        if slot.resolution.step > 0 {
+            let before = slot.resolution
+            slot.resolution = ResolutionController()
+            if replaceEncoder(d, key: key, slot: slot, source: source) == nil { slot.resolution = before }
+        }
+    }
+
+    private func chooseMode(_ session: Session, _ t: TargetRuntime, _ r: DisplayModeRequest) {
+        guard let d = r.display.map({ id in t.displays.first { $0.id == id } }) ?? t.displays.first else { fail(session, "no_display", "\(t.config.name) has no such display"); return }
+        guard let switcher = d.switcher else { fail(session, "display_mode", "\(d.name)'s resolution cannot be set from here"); return }
+        // It changes what everyone sees, the person at the machine included, so it goes with control.
+        guard session.audience == .people, t.controller == nil || t.controller == session.number else {
+            fail(session, "no_control", "the resolution is for whoever controls \(t.config.name) to choose"); return
+        }
+        if let m = r.mode, !d.modes.contains(m) { fail(session, "display_mode", "\(d.name) has no resolution \(m.width)×\(m.height)"); return }
+        guard r.mode != nil || d.modeOwner != nil else { return }
+        if let m = r.mode, m == d.mode { if d.modeOwner != nil { d.modeOwner = session.number; d.modeOwnerGone = nil }; return }
+        log("\(who(session)): resolution of \(d.label) set to \(r.mode.map { "\($0.width)x\($0.height)" } ?? "its own")")
+        d.modeOwner = r.mode == nil ? nil : session.number; d.modeOwnerGone = nil
+        setMode(d, switcher, r.mode, for: session)
+    }
+
+    private func setMode(_ d: DisplayRuntime, _ switcher: DisplayModeSwitching, _ mode: DisplayMode?, for session: Session?) {
+        d.work.async { [weak self, weak session] in
+            let result = Result { try switcher.set(mode) }
+            let now = switcher.current()
+            self?.queue.async {
+                guard let self else { return }
+                if case .failure(let error) = result {
+                    self.log("\(d.label): \(error)")
+                    if let session { self.fail(session, "display_mode", "\(error)") }
+                    if mode != nil, now == d.mode { d.modeOwner = nil }
+                }
+                guard self.listener != nil else { return }
+                let changed = now != d.mode
+                d.mode = now
+                // The picture has another size now: capture it afresh, without waiting for the source to notice.
+                if changed, d.source != nil { self.restartSource(d) }
+                self.announce(d.target)
+            }
+        }
+    }
+
+    /// A display goes back to its own resolution when whoever chose another has gone.
+    private func restoreModes(now: UInt64) {
+        for d in allDisplays {
+            guard let owner = d.modeOwner, let switcher = d.switcher else { continue }
+            if let s = sessions[owner], s.viewing[d.target.tid] == d.index { d.modeOwnerGone = nil; continue }
+            guard let gone = d.modeOwnerGone else { d.modeOwnerGone = now; continue }
+            guard now > gone, now - gone >= modeGrace else { continue }
+            log("\(d.label): whoever chose its resolution has left; putting its own back")
+            d.modeOwner = nil; d.modeOwnerGone = nil
+            setMode(d, switcher, nil, for: nil)
+        }
     }
 
     /// A stream number that no live encoder is using (0 is never issued).
@@ -1595,9 +1998,9 @@ public final class MatrixServer {
     }
 
     /// A new shared encoder for a display, not yet in its slot table.
-    private func makeSlot(_ d: DisplayRuntime, _ codec: VideoCodec, source: FrameSource) throws -> EncoderSlot {
-        let enc = try VideoEncoder(config: .init(codec: codec, width: source.width, height: source.height, fps: source.fps, bitrate: config.bitrate))
-        let slot = EncoderSlot(codec: codec, stream: allocateStream(), encoder: enc)
+    private func makeSlot(_ d: DisplayRuntime, _ codec: VideoCodec, _ quality: StreamQuality = .automatic, source: FrameSource) throws -> EncoderSlot {
+        let enc = try encoder(codec, quality, step: 0, for: source)
+        let slot = EncoderSlot(codec: codec, stream: allocateStream(), encoder: enc, quality: quality)
         if adaptiveBitrate { enc.setBitrate(slot.bitrate.current); slot.appliedBitrate = slot.bitrate.current }   // begin at the controller's starting point
         enc.onFrame = { [weak self, weak d, weak slot] frame in
             self?.queue.async { if let self, let d, let slot { self.distribute(d, slot, frame) } }
@@ -1629,9 +2032,16 @@ public final class MatrixServer {
         // cannot be met leaves the client with what it had.
         var chosen: EncoderSlot?
         var created = false
+        var quality = streamQuality(session, t, for: source)
+        if quality != .automatic, !codecs.contains(where: { d.slots[EncoderSlot.key($0, quality)] != nil }),
+           d.slots.values.filter({ $0.quality != .automatic && $0.owner == nil && $0.subscribers != [session.number] }).count >= maxChosenEncoders {
+            log("\(d.label): too many different qualities at once; \(session.clientId) gets the automatic one")
+            quality = .automatic
+        }
+        session.codecs[t.tid] = codecs
         for codec in codecs {
-            if let slot = d.slots[EncoderSlot.key(codec)] { chosen = slot; break }
-            do { chosen = try makeSlot(d, codec, source: source); created = true; break }
+            if let slot = d.slots[EncoderSlot.key(codec, quality)] { chosen = slot; break }
+            do { chosen = try makeSlot(d, codec, quality, source: source); created = true; break }
             catch { log("\(d.label): cannot encode \(codec.rawValue): \(error)") }
         }
         guard let slot = chosen else { fail(session, "no_codec", "no codec in common"); return }
@@ -1645,7 +2055,7 @@ public final class MatrixServer {
         launchSource(d)             // no-op if it is already running or starting
         applyViewRates(d)
         watchClosely()
-        session.link.send(.stream(StreamInfo(tid: t.tid, stream: Int(slot.stream), codec: slot.codec, width: slot.encoder.config.width, height: slot.encoder.config.height, fps: source.fps, display: d.id)))
+        session.link.send(.stream(streamInfo(d, slot)))
         // A new encoder starts with a keyframe anyway. Joining a running one needs a fresh keyframe;
         // the request is rate limited, and `distribute` asks again while this viewer is still waiting.
         if !created { requestKeyframe(slot) }
@@ -1706,10 +2116,12 @@ public final class MatrixServer {
                     if slot.laggard != struggling[0] { slot.laggard = struggling[0]; slot.laggardSince = now }
                     else if now - slot.laggardSince >= isolateAfter, let s = sessions[struggling[0]], isolate(s, d, from: slot) { continue }
                 } else { slot.laggard = nil }
+                if slot.owner != nil, rejoin(d, slot, delay: worstDelay, now: now) { continue }
                 let dropped = slot.droppedSinceUpdate; slot.droppedSinceUpdate = false
                 if dropped { slot.recentPauses.append(now) }
                 slot.recentPauses.removeAll { now > $0 && now - $0 > 8_000_000 }
-                // Raising is only justified while the encoder is really using what it has been given.
+                // Whether the encoder is really using what the path allows. (While little changes on the screen
+                // it is given less, below, and then never comes near that.)
                 let loaded = slot.outputRate > Double(slot.bitrate.current) * 0.6
                 if let bitrate = slot.bitrate.update(delay: worstDelay, deliveryRate: rate, dropped: dropped, loaded: loaded, nowMicros: now) {
                     log("\(d.label) \(slot.codec.rawValue): bitrate limit now \(bitrate / 1000) kbit/s")
@@ -1720,10 +2132,9 @@ public final class MatrixServer {
                 let share = activity < 0.07 ? 0.15 : activity < 0.3 ? 0.45 : 1.0
                 let wanted = min(slot.bitrate.current, max(slot.bitrate.minimum, Int(Double(slot.bitrate.maximum) * share)))
                 if wanted != slot.appliedBitrate { slot.appliedBitrate = wanted; slot.encoder.setBitrate(wanted) }
-                // "Carrying data": a still screen sends nothing, and a quiet path then proves nothing.
-                let busy = slot.outputRate > Double(max(1, slot.appliedBitrate)) * 0.5
-                if adaptResolution(d, key: key, slot: slot, clear: worstDelay < slot.bitrate.clearBelow, busy: busy, now: now) { continue }
-                adaptFrameRate(d, slot, congested: worstDelay > slot.bitrate.congestedAbove || dropped, clear: worstDelay < slot.bitrate.clearBelow, now: now)
+                let path: ClearClock.Path = worstDelay > slot.bitrate.congestedAbove || dropped ? .congested : worstDelay < slot.bitrate.clearBelow ? .clear : .busy
+                if adaptResolution(d, key: key, slot: slot, path: path, now: now) { continue }
+                adaptFrameRate(d, slot, path: path, now: now)
             }
         }
     }
@@ -1733,10 +2144,10 @@ public final class MatrixServer {
         guard let source = d.source, d.slots.values.filter({ $0.owner != nil }).count < maxPrivateEncoders else { return false }
         let start = session.flight.deliveryRate(now: hostMicros()).map { Int($0 * 0.7) } ?? shared.bitrate.minimum * 2
         // The private stream starts at the size the shared one had been reduced to, if it had: this is the viewer that needed that.
-        let size = encodedSize(source, scale: shared.scale)
-        guard let enc = try? VideoEncoder(config: .init(codec: shared.codec, width: size.width, height: size.height, fps: source.fps, bitrate: config.bitrate)) else { return false }
-        let slot = EncoderSlot(codec: shared.codec, stream: allocateStream(), encoder: enc, owner: session.number, start: start)
-        slot.scale = shared.scale
+        guard let enc = try? encoder(shared.codec, shared.quality, step: shared.resolution.step, for: source) else { return false }
+        let slot = EncoderSlot(codec: shared.codec, stream: allocateStream(), encoder: enc, quality: shared.quality, owner: session.number, start: start)
+        slot.resolution = shared.resolution
+        session.isolations += 1
         enc.setBitrate(slot.bitrate.current); slot.appliedBitrate = slot.bitrate.current
         enc.onFrame = { [weak self, weak d, weak slot] frame in
             self?.queue.async { if let self, let d, let slot { self.distribute(d, slot, frame) } }
@@ -1753,16 +2164,37 @@ public final class MatrixServer {
         session.awaitingKeyframe[slot.stream] = true
         syncEncoders(d)
         log("\(d.label): \(session.clientId) is much slower than the other viewers; giving it its own \(slot.codec.rawValue) stream")
-        session.link.send(.stream(StreamInfo(tid: d.target.tid, stream: Int(slot.stream), codec: slot.codec, width: size.width, height: size.height, fps: source.fps, display: d.id)))
+        session.link.send(.stream(streamInfo(d, slot)))
+        applyViewRates(d)
         // And the viewers who were fine get the full-size picture back straight away.
-        if shared.scale == 2, let full = replaceEncoder(d, key: shared.key, slot: shared, source: source, scale: 1, probing: true) { full.scaledAt = hostMicros() }
+        if shared.resolution.step > 0 {
+            shared.resolution = ResolutionController()
+            replaceEncoder(d, key: shared.key, slot: shared, source: source)
+        }
+        return true
+    }
+
+    /// The reverse: a viewer whose path has recovered goes back to the encoder the others share. The
+    /// more often it has fallen behind there, the longer it must have kept up. True if it moved.
+    private func rejoin(_ d: DisplayRuntime, _ slot: EncoderSlot, delay: Double, now: UInt64) -> Bool {
+        guard let number = slot.owner, let session = sessions[number], let shared = d.slots[EncoderSlot.key(slot.codec, slot.quality)] else { return false }
+        let enough = slot.resolution.step <= shared.resolution.step && Double(slot.bitrate.current) >= Double(shared.bitrate.current) * 0.9
+        slot.keepingUp.tick(enough && delay < slot.bitrate.clearBelow ? .clear : delay > slot.bitrate.congestedAbove ? .congested : .busy, now: now)
+        guard enough, slot.keepingUp.micros >= rejoinAfter << UInt64(min(max(session.isolations - 1, 0), 4)) else { return false }
+        drop(number, from: slot, key: slot.key, of: d, stoppingIdle: false)
+        shared.subscribers.insert(number)
+        session.awaitingKeyframe[shared.stream] = true
+        log("\(d.label): \(session.clientId) keeps up again; it shares the \(slot.codec.rawValue) stream")
+        session.link.send(.stream(streamInfo(d, shared)))
+        applyViewRates(d)
+        requestKeyframe(shared)
         return true
     }
 
     /// Busy content has a floor below which the encoder cannot go at full frame rate. When the path
     /// is congested and the encoder is producing well over what was asked for, halve the work by
     /// encoding fewer frames; give them back once the path has been clear for a while.
-    private func adaptFrameRate(_ d: DisplayRuntime, _ slot: EncoderSlot, congested: Bool, clear: Bool, now: UInt64) {
+    private func adaptFrameRate(_ d: DisplayRuntime, _ slot: EncoderSlot, path: ClearClock.Path, now: UInt64) {
         if slot.lastRateUpdate == 0 { slot.lastRateUpdate = now; return }
         let elapsed = Double(now - slot.lastRateUpdate) / 1e6
         if elapsed >= 0.2 {
@@ -1771,13 +2203,13 @@ public final class MatrixServer {
             slot.bytesSinceUpdate = 0; slot.lastRateUpdate = now
         }
         let divisor = slot.encoder.frameDivisor
-        if !clear { slot.clearSince = nil } else if slot.clearSince == nil { slot.clearSince = now }
+        slot.clearForRate.tick(path, now: now)
         guard now - slot.lastDivisorChange >= 1_000_000 else { return }
-        if congested && slot.outputRate > Double(max(1, slot.appliedBitrate)) * 1.3 && divisor < 6 {
+        if path == .congested && slot.outputRate > Double(max(1, slot.appliedBitrate)) * 1.3 && divisor < 6 {
             slot.encoder.frameDivisor = divisor + 1; slot.lastDivisorChange = now
             log("\(d.label) \(slot.codec.rawValue): encoding every \(divisor + 1)\(divisor + 1 == 2 ? "nd" : divisor + 1 == 3 ? "rd" : "th") frame")
-        } else if divisor > 1, let since = slot.clearSince, now - since >= 3_000_000 {
-            slot.encoder.frameDivisor = divisor - 1; slot.lastDivisorChange = now; slot.clearSince = now
+        } else if divisor > 1, slot.clearForRate.micros >= 3_000_000 {
+            slot.encoder.frameDivisor = divisor - 1; slot.lastDivisorChange = now; slot.clearForRate.reset()
             log("\(d.label) \(slot.codec.rawValue): encoding every \(divisor - 1 == 1 ? "frame" : "\(divisor - 1) frames")")
         }
     }
@@ -1825,7 +2257,8 @@ public final class MatrixServer {
 
     /// Whether anything is going on that needs the quick beat.
     private var needsCloseWatch: Bool {
-        allDisplays.contains { !$0.slots.isEmpty || $0.restarting || $0.recorder != nil || !$0.sourceWaiters.isEmpty }
+        allDisplays.contains { !$0.slots.isEmpty || $0.restarting || $0.recorder != nil || !$0.sourceWaiters.isEmpty || $0.modeOwner != nil }
+            || targets.contains { t in t.controller.flatMap { sessions[$0] }.map { restricted($0, t) } ?? false }
             || targets.contains { $0.wakingUntil != 0 || !$0.audioListeners.isEmpty || $0.config.record }
     }
 
@@ -1856,6 +2289,8 @@ public final class MatrixServer {
             }
         }
         reviveHID(now: now)
+        watchApps(now: now)
+        restoreModes(now: now)
         // A display that is to be recorded but had no picture to record (no permission yet, no card) is tried again.
         // (How often the source itself is tried is `withSource`'s business.)
         for d in allDisplays where d.recorder != nil && !d.slots.values.contains(where: \.recorded) {
@@ -2038,6 +2473,21 @@ public final class MatrixServer {
         }
         for slot in d.slots.values { slot.encoder.invalidate() }
         d.slots.removeAll(); syncEncoders(d)
+    }
+
+    /// A client asks for a keyframe: it shows nothing until one comes, and may ask only once. So a
+    /// request too soon after the last one is put off, not dropped.
+    private func keyframeAsked(_ slot: EncoderSlot) {
+        let now = hostMicros(), since = now > slot.lastKeyframeRequest ? now - slot.lastKeyframeRequest : 0
+        guard since < keyframeMinInterval else { requestKeyframe(slot); return }
+        guard !slot.keyframeOwed else { return }
+        slot.keyframeOwed = true
+        queue.asyncAfter(deadline: .now() + .microseconds(Int(keyframeMinInterval - since) + 1000)) { [weak self, weak slot] in
+            guard let self, let slot else { return }
+            slot.keyframeOwed = false
+            // One made since then will do.
+            if slot.lastKeyframeAt <= now { self.requestKeyframe(slot) }
+        }
     }
 
     private func requestKeyframe(_ slot: EncoderSlot) {

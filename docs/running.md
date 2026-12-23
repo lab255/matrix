@@ -82,10 +82,17 @@ Media keys are not sent to the local Mac.
 `install-host` also starts Matrix in the menu bar at login (`Matrix --tray`, LaunchAgent
 `dev.matrix.tray`; `MATRIX_NO_TRAY=1` skips it). The icon shows whether sharing is on, watched or
 controlled, or needs attention; its menu lists who is connected, copies this Mac's addresses or a
-fresh pairing link, connects to saved servers, and opens **Status** (⌘I in the app: addresses,
-connected and paired viewers with Unpair, video state) and **Share This Mac…** (the permissions
-checklist, which also opens by itself while something is missing). The server writes what the
-status shows to `~/.matrix/server/status.json` every second.
+fresh pairing link, connects to saved servers, and opens **Sharing…** (Matrix > Sharing…, ⌘I, or the
+button at the foot of the window's sidebar). Sharing is about this Mac as others reach it, in four tabs:
+
+- **Overview**: whether sharing is on, who is connected, what is shared and on which keyboard layout.
+- **Devices**: who is paired, whether each may control or only watch, Remove; this Mac's addresses,
+  and pairing links.
+- **App Rules**: which apps may be used from elsewhere (see [App rules](#app-rules)).
+- **Agents**: how to connect an AI agent (see [Agents](#agents-mcp)).
+
+The permissions checklist (**Share This Mac…**) opens from Overview, and by itself while something
+is missing. The server writes what the Sharing window shows to `~/.matrix/server/status.json` every second.
 
 ### Capture cards
 
@@ -137,7 +144,7 @@ Give each capture card its own USB 3 port: uncompressed 1080p60 is about 2 Gbit/
 | `source.path` | For `file`: a recording made by `spikes/loopback --record` |
 | `sources` | In place of `source`, for a target with several displays: a list of sources, one per display (see below). Each may have an `id` (default its position: `"0"`, `"1"`, …), a `name` shown in viewers (default `Display 1`, …) and a `pointer` region. |
 | `serial` | Serial device of the HID bridge, `"sim"` for the built-in simulator, or `null` for view-only |
-| `layout` | Keyboard layout the target is set to, used by paste-by-typing: `us`, `uk` or `de` |
+| `layout` | Keyboard layout the target is set to: a name or file (see [Keyboard layouts](#keyboard-layouts)). Ignored for `"serial": "local"`, which reads the Mac's own. |
 | `audio` | Sound to offer with the target: `{ "kind": "capture", "device": "HD60" }` for a capture card's HDMI audio (macOS asks for microphone access), or `{ "kind": "tone" }` for a test tone. Omit for none. |
 | `power` | `true` when the bridge's power and reset lines are wired to the target's front-panel header (see below). Enables the power buttons in the clients. |
 | `wakeMAC` | The target's network hardware address, `aa:bb:cc:dd:ee:ff`, for Wake-on-LAN. Enables Wake in the clients. |
@@ -296,7 +303,22 @@ to a `wss://` relay (or one on this machine); over plain `ws://` the server leav
 
 ### Keyboard layouts
 
-Paste-by-typing sends key positions, so the server must know which layout the target is set to.
+A keyboard sends key positions, so what a key gives depends on the target's layout. Viewers and
+browsers therefore say which character each key stands for on the keyboard in front of the person,
+and the server finds it on the target's: Z is Z and @ is @, whatever is set at either end, and ⌘Z
+goes to the key with the same letter. A character the target has no key for goes by position.
+
+- A Mac that shares its own screen reads its layout from macOS, and follows when it is switched.
+- Any other target cannot tell: USB keyboards are never told the layout. Set `layout` in the
+  configuration, or choose it under Target > Keyboard Layout in the viewer (Keyboard in the
+  browser). The choice is kept in `~/.matrix/server/layouts.json` and holds for every client.
+- While nobody has said, keys go by position, and a viewer whose keyboard is not a US one says so.
+
+Settings > Keyboard > Press the key in the same place (in the browser, Keyboard > Press the key in
+the same place) goes back to positions, for games.
+
+Typing the clipboard and agents' typing use the same layout. macOS's own layouts are named
+`mac:German`, `mac:French`, `mac:SwissGerman` and so on, for a Mac behind a HID bridge.
 Built in: `us`, `uk`, `uk-windows`, `de`, `fr` (Windows behaviour) and `fr-linux`. These are the
 PC layouts; `us` also matches Macs. Where Windows and Linux put different characters on a key,
 the plain name has only what they agree on and the suffixed variant adds the rest. The tables are
@@ -323,14 +345,14 @@ choosing one asks for a code and replaces the old entry.
 
 
 Open Matrix.app. Its window has a sidebar: **Home**, your favourites (each one stays listed
-whether it is open or not), and the other Macs open now; **Settings** stays at its foot.
+whether it is open or not), and the other Macs open now; **Sharing** and **Settings** stay at its foot.
 Home lists **Favourites** (starred), **Recent** (every other Mac this one has paired with; they
 connect without a code, and are kept in `~/.matrix/viewer/servers.json`) and **On This Network**
 (Bonjour, `_matrix._tcp`, not paired yet). Star a Mac to make it a favourite, or take the star
 away; Forget This Mac in a saved Mac's context menu takes it off the list (Undo, at the bottom of
 Home, puts it back for a few seconds afterwards). That
 Mac still knows this one, so connecting to it by address later needs no code: to stop that, unpair
-this Mac in that Mac's Matrix Status. Pairing with a new Mac takes a 6-digit code shown on that Mac,
+this Mac in that Mac's Matrix > Sharing… > Devices. Pairing with a new Mac takes a 6-digit code shown on that Mac,
 once, typed into the six boxes Home shows (a pasted code fills them, and the sixth digit sends it).
 A saved Mac remembers every address it was reached at (its `.local` name, a
 VPN address), and the viewer tries the one Bonjour sees right now first, then the others.
@@ -364,7 +386,7 @@ window and every Mac in it), ⌃⌘S shows or hides the sidebar and ⌘K goes to
 In full screen the sidebar hides and tabs for Home and the open Macs take its place, each with its
 Mac's signal bars and a red dot while it is recorded. **Settings**
 (the button at the foot of the sidebar, or Matrix > Settings…, ⌘,; saved in `~/.matrix/viewer/settings.json`) chooses whether those tabs run along the top, the
-bottom, or not at all; whether macOS's own shortcuts go to the target (below); whether a newly opened Mac goes into the main window's sidebar or a window
+bottom, or not at all; how keys are sent where keyboards differ (above); whether macOS's own shortcuts go to the target (below); whether a newly opened Mac goes into the main window's sidebar or a window
 of its own; whether the Macs open when Matrix quits are opened again at the next launch
 (`~/.matrix/viewer/open.json`); whether quitting asks first; and where screenshots are saved. ⌘Q stays with the viewer even
 while a target has the keyboard, so with Macs open it asks before disconnecting them, and offers
@@ -490,6 +512,38 @@ work either way.
   the selection is up.
 
 
+### Picture quality
+
+On a slow connection the picture gets fewer bits, then fewer frames, then a smaller size, and all
+of it comes back when the connection does: usually within half a minute. The window's subtitle
+says "(reduced)" meanwhile. **View > Picture Quality**, or the popover under the signal bars,
+says what matters most:
+
+| Choice | What it does |
+|---|---|
+| Automatic | Full size, reduced while the connection is slow. |
+| Sharpest | Always full size. A slow connection drops frames instead. |
+| Smoothest | Up to 720 lines. |
+| Low Data | Up to 720 lines, 30 frames and 4 Mbit a second. |
+
+Under Advanced (submenus in the menu bar) the most to use can be set for each by itself: the
+resolution, the data rate and the frame rate, and whether to keep the resolution on a slow
+connection. **Try Full Quality Now** does not wait for the picture to come back by itself. The
+choice is kept with each Mac. In the browser client all of this is in the Picture menu, kept in
+that browser. Servers older than this have no such choice, and the menu says so.
+
+### Display resolution
+
+**Target > Display Resolution** (and the popover, and the browser's Picture menu) sets the shared
+Mac's own display to another resolution while you view it: one from the list, or **Match This
+Window**, which picks the one nearest to the window's size and follows it when it is resized. This
+changes the real display, so anyone at that Mac sees it too. It goes back to its own when you
+leave, or when Matrix there ends. While someone else is in control the choice is theirs. It is
+there for a Mac that shares its own screen, not for a capture card, and not for view-only devices.
+Match This Window is kept with the Mac; a resolution from the list lasts until you disconnect.
+
+If the resolution is changed at the shared Mac itself, the picture follows at once.
+
 ### Pictures out of sight
 
 A picture nobody can see is not streamed. When an open Mac is not the one on show in its window,
@@ -527,8 +581,8 @@ are only meaningful when the probe runs on the same machine as the server.
 `matrix-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on standard input
 and output. It lets an AI agent (Claude Code, Claude Desktop, or any MCP client) pair with Matrix
 servers and use the machines behind them as a person at a viewer would: look at the screen, move
-and click the pointer, type and press keys. It is a client like the viewer, so nothing changes on
-the server or the target.
+and click the pointer, type and press keys. It is a client like the viewer, and needs nothing on
+the target. Sharing > Agents in the app has the commands below, filled in for this Mac, to copy.
 
 ```
 claude mcp add matrix -- /Applications/Matrix.app/Contents/MacOS/matrix-mcp     # or .build/…/matrix-mcp
@@ -539,14 +593,14 @@ matrix-mcp [--state-dir ~/.matrix/agent] [--name "name the servers show"]
 `~/.matrix/agent` (mode 0700; whoever can read it can drive every machine paired with it). It pairs
 the way a viewer does, once per server, either:
 
-- with a pairing link the person gives it (Status window, or the server's `pair:` line), through
+- with a pairing link the person gives it (Sharing > Devices, or the server's `pair:` line), through
   `pair_machine` with `link`; or
 - by address (`discover_machines` finds servers on the network): `pair_machine` with `host`, after
   which the server shows a six-digit code on its screen, which the person reads out to the agent for
   `submit_pairing_code`. The code exchange also proves the agent reached the right machine.
 
-Servers list the agent among their clients with the kind `agent`, and `--unpair` (or Forget in the
-Status window) takes its access away like any other client's.
+Servers list the agent among their clients with the kind `agent`, and `--unpair` (or Remove in
+Sharing > Devices) takes its access away like any other client's.
 
 **Tools.** `list_machines`, `discover_machines`, `pair_machine`, `submit_pairing_code`, `screenshot`,
 `click`, `move_pointer`, `drag`, `scroll`, `type_text` (typed by the server in the target's keyboard
@@ -563,6 +617,50 @@ in the pointer tools are pixels of the latest screenshot of that target and disp
 call says `take_control: true`. It gives them back after two minutes without use, and gives up the
 video stream after twenty seconds without one, so that an agent that is thinking costs the server
 no capture or encoding.
+
+**What it may use.** The app rules below apply to every action. Where a person has to agree, the
+tool waits up to 45 seconds for the answer; if none comes, or it is no, the tool says so and does
+nothing. `list_machines` shows the app on screen and the rule for it, where the server knows.
+
+## App rules
+
+The server looks at which app is in use before it passes on typing, clicks and scrolling, and
+allows it, asks on its own screen first, or blocks it. There is one answer for **agents** and one
+for **people**. Out of the box people are not restricted; agents have to ask for Terminal, iTerm,
+Script Editor and System Settings, may not use password managers, Keychain Access or macOS's
+password prompts, and may use everything else.
+
+Set them in Sharing > App Rules, or in `~/.matrix/server/apps.json` (`kill -HUP` makes a running
+server read it again; so does a change in the app):
+
+```json
+{ "agents": "allow", "people": "allow",
+  "unknownAgents": "allow", "unknownPeople": "allow", "approvalMinutes": 30,
+  "rules": [
+    { "app": "com.apple.Terminal", "name": "Terminal", "agents": "ask" },
+    { "app": "com.1password.*", "name": "1Password", "agents": "block", "people": "ask" } ] }
+```
+
+| Field | Meaning |
+|---|---|
+| `agents`, `people` | For apps no rule names: `allow`, `ask` or `block`. In a rule, leaving one out means this answer. |
+| `unknownAgents`, `unknownPeople` | For targets whose app Matrix cannot tell. |
+| `rules[].app` | A bundle identifier, one ending in `*` for all that begin that way, or the app's name. Where several rules match, the strictest holds. |
+| `approvalMinutes` | How long a yes lasts, for one device and one app. It also ends when the server restarts. |
+
+The question on the server's screen offers Don't Allow, Allow for a while, and Always Allow (which
+adds a rule). Agents cannot answer it: they may not use Matrix or its alerts, and nothing an agent
+sends gets through while a question is up. With `--no-approval-prompt` nobody is asked, and `ask`
+means no. If `apps.json` cannot be read, agents have to ask for everything until it can.
+
+What the rules do not do:
+
+- They hold back input, not the picture. Whoever is connected sees the whole screen.
+- The app is known only on a Mac that shares its own screen (it needs the Accessibility permission
+  sharing already has). A machine behind a capture card is always "not known".
+- Whether a client is an agent is what it says of itself. Sharing > Devices can put any device
+  under the rules for agents. The rules stop mistakes and well-behaved programs, not a paired
+  client that lies; do not pair what you do not trust.
 
 ## HID bridge
 

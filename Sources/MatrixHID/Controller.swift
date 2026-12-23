@@ -91,7 +91,7 @@ public final class HIDController {
         // Input for a bridge that is not connected to a listening target is dropped, not saved up.
         guard ready else { return }
         switch event {
-        case .keyDown(let u): if keyboard.press(u) { enqueue(.keyboard, keyboard.report) }
+        case .keyDown(let u), .keyChar(let u, _, _, _): if keyboard.press(u) { enqueue(.keyboard, keyboard.report) }
         case .keyUp(let u): if keyboard.release(u) { enqueue(.keyboard, keyboard.report) }
         case .mouseAbs(let x, let y):
             relativeMode = false; lastAbs = (x, y)

@@ -12,8 +12,54 @@ import MatrixServerCore
 enum SharingService {
     static let label = "dev.matrix.server"
     static var agentPlist: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
-    static var stateDir: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".matrix") }
-    static var installed: Bool { FileManager.default.fileExists(atPath: agentPlist.path) }
+    /// Test hook: `--sharing-dir` shows what is in another directory, as if it were this Mac's service.
+    private static let testDir = opt("sharing-dir").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+    static var stateDir: URL { testDir ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".matrix") }
+    /// The server's own directory in it: its key, who is paired, the app rules.
+    static var serverDir: URL { stateDir.appendingPathComponent("server") }
+    static var installed: Bool { testDir != nil || FileManager.default.fileExists(atPath: agentPlist.path) }
+
+    /// Who is paired with this Mac, newest first.
+    static func clients() -> [ClientRecord] {
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: serverDir.appendingPathComponent("clients.json")) else { return [] }
+        return ((try? dec.decode([ClientRecord].self, from: data)) ?? []).sorted { $0.pairedAt > $1.pairedAt }
+    }
+    static func updateClient(_ key: String, _ change: (inout ClientRecord) -> Void) throws {
+        try ServerStore(directory: serverDir).update(key: key, change)
+        reload()
+    }
+    static func removeClient(_ key: String) throws {
+        try ServerStore(directory: serverDir).unpair(key: key)
+        reload()
+    }
+    /// Have the running server read its paired clients and app rules again; whoever lost access is dropped.
+    static func reload() {
+        guard testDir == nil else { return }
+        run("/bin/launchctl", ["kill", "SIGHUP", "gui/\(getuid())/\(label)"])
+    }
+
+    /// Addresses other machines can use: the Bonjour name, LAN addresses, and VPN ones (Tailscale's 100.64.0.0/10, or tunnel interfaces).
+    static func addresses() -> [(label: String, address: String)] {
+        var out = [(String, String)]()
+        if let local = run("/usr/sbin/scutil", ["--get", "LocalHostName"]).1.split(separator: "\n").first { out.append(("This network", "\(local).local")) }
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return out }
+        defer { freeifaddrs(ifap) }
+        var seen = Set<String>()
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let ifa = p.pointee
+            guard let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET), ifa.ifa_flags & UInt32(IFF_UP) != 0, ifa.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = String(cString: host), name = String(cString: ifa.ifa_name)
+            guard !ip.hasPrefix("169.254."), seen.insert(ip).inserted else { continue }
+            let parts = ip.split(separator: ".").compactMap { Int($0) }
+            let tailscale = parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
+            out.append((tailscale ? "VPN (Tailscale)" : name.hasPrefix("utun") ? "VPN (\(name))" : "This network (\(name))", ip))
+        }
+        return out
+    }
 
     /// The port in the installed configuration.
     static var port: UInt16 {
@@ -24,13 +70,13 @@ enum SharingService {
 
     /// The server's public key, from its identity file, to recognise its own advertisement.
     static var publicKey: Data? {
-        guard let raw = try? Data(contentsOf: stateDir.appendingPathComponent("server/identity.key")) else { return nil }
+        guard let raw = try? Data(contentsOf: serverDir.appendingPathComponent("identity.key")) else { return nil }
         return DeviceIdentity(fileRepresentation: raw)?.keyID
     }
 
     /// The status the running server writes every second; nil when it is not running.
     static func status() -> ServerStatus? {
-        guard let data = try? Data(contentsOf: stateDir.appendingPathComponent("server/status.json")) else { return nil }
+        guard let data = try? Data(contentsOf: serverDir.appendingPathComponent("status.json")) else { return nil }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         guard let s = try? dec.decode(ServerStatus.self, from: data), Date().timeIntervalSince(s.updatedAt) < 4 else { return nil }
         return s
@@ -51,7 +97,7 @@ enum SharingService {
         }
     }
 
-    static func restart() { run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(label)"]) }
+    static func restart() { guard testDir == nil else { return }; run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(label)"]) }
 
     /// Install (or reinstall) the service from the scripts bundled with this app.
     static func install(completion: @escaping (Bool, String) -> Void) {

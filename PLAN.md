@@ -153,8 +153,10 @@ under "Findings".
       audio needs the microphone permission and has not been heard.
 - [x] Power control: the bridge pulses the target's power and reset buttons through two pins
       (`power` message, bounded pulses that always end by themselves). Core tested; needs wiring to try.
-- [x] Half-size picture for streams whose path stays very slow, with the full size retried after a
-      clear spell (the encoder scales the frames itself).
+- [x] Smaller pictures for streams whose path stays very slow, stepping back up as it clears (the
+      encoder scales the frames itself). A viewer on a private encoder rejoins the shared one.
+- [x] Picture quality chosen by each viewer, and the shared Mac's display resolution, from a list or
+      matching the window. Setting the resolution has only been tried with a stand-in display.
 - [x] Keyboard layouts cross-checked against the X keyboard configuration database
       (`scripts/check-layouts.py`): every single-key character of all built-in layouts agrees. The
       check moved the Windows-only parts of the UK layout into `uk-windows`.
@@ -180,7 +182,7 @@ under "Findings".
 
 ### Later
 Keyframe size cap (the first keyframe is 300 to 450 kB, about a second's worth on a 5 Mbit/s
-path), moving a recovered viewer back from its private encoder, decoding in a worker in the browser, a datagram transport (QUIC or WebTransport),
+path), decoding in a worker in the browser, a datagram transport (QUIC or WebTransport),
 multi-tenant administration, iOS client.
 
 ## Findings
