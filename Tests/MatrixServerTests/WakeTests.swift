@@ -53,6 +53,22 @@ final class SleepingDisplay: @unchecked Sendable {
         #expect(await waitUntil { seen.last(targetInfo)?.waking == nil })
     }
 
+    /// Input wakes the displays every second it goes on; the log hears of it only if they were dark.
+    @Test(arguments: [true, false]) func onlyAWakeFromDarkIsLogged(dark: Bool) async throws {
+        let log = LogLines()
+        let h = try Harness(targets: [Self.screenTarget()], source: Self.pattern, prepare: {
+            $0.displayWaker = { _ in true }; $0.displaysDark = { dark }; $0.log = { log.add($0) }
+        })
+        defer { h.tearDown() }
+        let (c, seen) = h.client("laptop", token: h.server.createPairingToken())
+        defer { c.close() }
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.send(.subscribe(Subscribe(tid: 1, codecs: [.h264])))
+        #expect(await waitUntil { seen.control.compactMap(targetInfo).contains { $0.waking == true } })
+        #expect(await waitUntil { seen.last(targetInfo)?.waking == nil })
+        #expect(log.all.filter { $0.contains("picture is back") }.count == (dark ? 1 : 0))
+    }
+
     @Test func wakeAsksMacOSAndNeedsNoNetworkAddress() async throws {
         let wakes = DisplayWakes(), log = LogLines()
         let h = try Harness(targets: [Self.screenTarget()], source: Self.pattern, prepare: { $0.displayWaker = { wakes.add($0); return true }; $0.log = { log.add($0) } })
