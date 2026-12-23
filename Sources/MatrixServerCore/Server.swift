@@ -21,6 +21,8 @@ final class EncoderSlot {
     var bitrate: BitrateController
     var droppedSinceUpdate = false
     var appliedBitrate = 0
+    /// The limit the log last gave (see `worthLogging`).
+    var loggedBitrate = 0
     /// Output actually produced, for comparing with the bitrate asked for.
     var bytesSinceUpdate = 0, lastRateUpdate: UInt64 = 0, outputRate = 0.0
     var lastDivisorChange: UInt64 = 0, clearForRate = ClearClock()
@@ -155,6 +157,8 @@ final class TargetRuntime {
     /// The last time its displays were woken, and until when the server waits for their picture
     /// (0: it is not waiting). Viewers are told (`TargetInfo.waking`) while it waits.
     var wokenAt: UInt64 = 0, wakingUntil: UInt64 = 0
+    /// Its displays were dark when last woken, rather than on already.
+    var wokenFromDark = false
     // Audio: one Opus stream per target, started for the first listener.
     var audioSource: AudioSource?
     var audioListeners = Set<Int>()
@@ -442,6 +446,12 @@ public final class MatrixServer {
     public var wakeSender: (_ mac: MACAddress, _ broadcast: String?) throws -> Void = { try WakeOnLAN.send($0, broadcast: $1) }
     /// Wakes this Mac's displays and takes down a screen saver (see `DisplayWake`). Replaceable for tests. Called on the server's queue.
     public var displayWaker: (_ reason: String) -> Bool = { DisplayWake.shared.wake($0) }
+    /// Whether any of this Mac's displays is asleep. Replaceable for tests. Called on the server's queue.
+    public var displaysDark: () -> Bool = { DisplayWake.anyDisplayAsleep() }
+    /// Connections that end before anyone is admitted are summed up in the log over this long (microseconds).
+    public var strangerLogWindow: UInt64 = 600_000_000
+    /// How many of them ended for each reason since the log last said so.
+    private var strangers = [String: Int]()
     /// After waking this Mac's displays, how long to wait for their picture (microseconds) before
     /// giving up on saying so, and how soon to rebuild a source that is still silent: this, doubling
     /// with each try, up to `restartInterval`.
@@ -776,12 +786,38 @@ public final class MatrixServer {
         guard sessions.removeValue(forKey: session.number) != nil else { return }
         pendingNames[session.number] = nil
         if let p = pendingPair, p.session === session { p.close(); pendingPair = nil; pairingFailed("request from \(p.key.hex.prefix(12)) withdrawn", source: session.source, codeRevealed: p.verifier.started) }
-        log("\(session.clientId) disconnected: \(reason)")
+        if session.client == nil && !session.awaitingApproval { strangerLeft(session, reason) }
+        else { log("\(session.clientId) disconnected: \(reason)") }
         for t in targets {
             unsubscribe(session, t)
             stopListening(session, t)
             if let q = question, q.session == session.number { q.close(); question = nil }
             if t.controller == session.number { setController(t, nil) }
+        }
+    }
+
+    /// A connection ended before anyone was admitted: a port scan, or a Matrix that cannot get in
+    /// and keeps trying (one of an older generation wrote 18,000 lines this way). The first is
+    /// logged as it happens; the rest are counted, and the count is logged once per window.
+    private func strangerLeft(_ session: Session, _ reason: String) {
+        // A reason can carry text that differs every time; past a point they are all counted as one.
+        let reason = strangers[reason] != nil || strangers.count < 16 ? reason : "other reasons"
+        if let n = strangers[reason] { strangers[reason] = n + 1; return }
+        strangers[reason] = 0
+        // What a viewer makes of the same failure (`Session.swift`): the other end speaks another generation of the protocol.
+        let hint = reason == "handshake failed: truncated" ? " (probably a different version of Matrix; update the older one)" : ""
+        log("\(session.clientId) disconnected before it was let in: \(reason)\(hint)")
+        sumUpStrangers(reason)
+    }
+
+    private func sumUpStrangers(_ reason: String) {
+        queue.asyncAfter(deadline: .now() + .microseconds(Int(strangerLogWindow))) { [weak self] in
+            guard let self, let n = self.strangers[reason] else { return }
+            guard n > 0 else { self.strangers[reason] = nil; return }      // quiet for a whole window: the next is news again
+            self.strangers[reason] = 0
+            let minutes = self.strangerLogWindow / 60_000_000
+            self.log("\(n) more disconnected before being let in, in the last \(minutes) min: \(reason)")
+            self.sumUpStrangers(reason)
         }
     }
 
@@ -1509,10 +1545,12 @@ public final class MatrixServer {
         guard t.wakesDisplays else { return false }
         watchClosely()
         let now = hostMicros()
+        let dark = displaysDark()                       // asked first: the wake changes the answer
         let accepted = displayWaker(reason)
         guard accepted else { log("target \(t.config.id): macOS did not accept the request to wake its displays"); return false }
         t.wokenAt = now
         let wasWaking = t.wakingUntil != 0
+        t.wokenFromDark = dark || (wasWaking && t.wokenFromDark)
         t.wakingUntil = now + wakeWindow
         for d in t.displays {
             d.wakeRetries = 0
@@ -1536,7 +1574,8 @@ public final class MatrixServer {
         }
         guard back || now >= t.wakingUntil else { return }
         t.wakingUntil = 0
-        if back { log("target \(t.config.id): awake, picture is back") }
+        // Input wakes the displays every second it goes on, nearly always when they are on already: not worth a line each.
+        if back { if t.wokenFromDark { log("target \(t.config.id): awake, picture is back") } }
         else if watched.contains(where: \.signalLost) { log("target \(t.config.id): still no picture \(wakeWindow / 1_000_000) s after waking its displays") }
         announce(t)
     }
@@ -2129,7 +2168,10 @@ public final class MatrixServer {
                 // it is given less, below, and then never comes near that.)
                 let loaded = slot.outputRate > Double(slot.bitrate.current) * 0.6
                 if let bitrate = slot.bitrate.update(delay: worstDelay, deliveryRate: rate, dropped: dropped, loaded: loaded, nowMicros: now) {
-                    log("\(d.label) \(slot.codec.rawValue): bitrate limit now \(bitrate / 1000) kbit/s")
+                    if MatrixServer.worthLogging(bitrate: bitrate, last: slot.loggedBitrate, maximum: slot.bitrate.maximum) {
+                        slot.loggedBitrate = bitrate
+                        log("\(d.label) \(slot.codec.rawValue): bitrate limit now \(bitrate / 1000) kbit/s")
+                    }
                 }
                 // The encoder spends whatever it is given, even when only a cursor blinks. Give it
                 // less while little of the picture is changing; the path's limit still applies on top.
@@ -2142,6 +2184,12 @@ public final class MatrixServer {
                 adaptFrameRate(d, slot, path: path, now: now)
             }
         }
+    }
+
+    /// The limit moves in small steps, up and down, for as long as someone watches. The log gets
+    /// the ones that matter: half or double what it last said, and back at the most there is.
+    static func worthLogging(bitrate: Int, last: Int, maximum: Int) -> Bool {
+        last == 0 || bitrate * 2 <= last || bitrate >= last * 2 || (bitrate == maximum && last != maximum)
     }
 
     /// Move a viewer that cannot keep up onto an encoder of its own, and let the shared one return to full quality.

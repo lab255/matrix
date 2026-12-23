@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Network
 import MatrixProtocol
 import MatrixCrypto
 import MatrixTransport
@@ -1104,5 +1105,41 @@ final class DisplayLink: HIDLink, DisplaySelecting, @unchecked Sendable {
         let n = try await framesIn(seen, seconds: 1)
         #expect((20...36).contains(n), "\(n) frames a second in Low Power Mode")
         c.close()
+    }
+}
+
+/// The log is for a person to read: what repeats is summed up.
+@Suite struct QuietLogTests {
+    @Test func connectionsThatNeverGetInAreCounted() async throws {
+        let log = LogLines()
+        let h = try Harness(prepare: { $0.log = { log.add($0) }; $0.strangerLogWindow = 1_500_000 }); defer { h.tearDown() }
+        // A Matrix of an older generation: its first message is too short for this handshake.
+        let conns = (0..<6).map { _ in NWConnection(to: .url(URL(string: "ws://127.0.0.1:\(h.port)/")!), using: Transport.parameters()) }
+        defer { conns.forEach { $0.cancel() } }
+        let binary = NWConnection.ContentContext(identifier: "old", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+        for c in conns {
+            c.start(queue: .global())
+            c.send(content: Data(count: 8), contentContext: binary, isComplete: true, completion: .idempotent)
+        }
+        #expect(await waitUntil { log.all.contains { $0.contains("5 more disconnected before being let in") } }, "\(log.all)")
+        let lines = log.all.filter { $0.contains("disconnected") }
+        #expect(lines.count == 2 && lines[0].contains("handshake failed: truncated (probably a different version of Matrix"), "\(lines)")
+
+        // One that was let in is still named when it goes.
+        let (c, seen) = h.client("laptop", token: h.server.createPairingToken())
+        #expect(await waitUntil { seen.first(welcome) != nil })
+        c.close()
+        #expect(await waitUntil { log.all.contains { $0.hasSuffix("disconnected: peer closed") } }, "\(log.all)")
+    }
+
+    @Test func onlyLargeChangesOfTheBitrateLimitAreLogged() {
+        func logged(_ limits: [Int]) -> [Int] {
+            var last = 0
+            return limits.filter { b in
+                guard MatrixServer.worthLogging(bitrate: b, last: last, maximum: 20) else { return false }
+                last = b; return true
+            }
+        }
+        #expect(logged([10, 9, 8, 7, 6, 5, 4, 3, 2, 3, 4, 5, 8, 12, 16, 19, 20, 19, 20]) == [10, 5, 2, 4, 8, 16, 20])
     }
 }

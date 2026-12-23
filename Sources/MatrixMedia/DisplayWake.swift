@@ -40,6 +40,13 @@ public final class DisplayWake: @unchecked Sendable {
         return accepted
     }
 
+    /// Whether any display is asleep. With none online there is nothing lit either.
+    public static func anyDisplayAsleep() -> Bool {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
+        guard CGGetOnlineDisplayList(16, &ids, &n) == .success, n > 0 else { return true }
+        return ids.prefix(Int(n)).contains { CGDisplayIsAsleep($0) != 0 }
+    }
+
     /// Whether a screen saver is on screen now.
     public static func screenSaverShowing() -> Bool {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
