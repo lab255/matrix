@@ -338,6 +338,7 @@ final class WorkspaceToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
     private func refreshDetails() {
         guard let s = session else { popover?.close(); return }
         details.show(s.isIn ? s.stats : StreamStats(), live: s.isIn, name: s.title.isEmpty ? s.displayName : s.title)
+        details.showChoices(of: s)
     }
 }
 
@@ -397,6 +398,91 @@ enum ViewerMenus {
             item.representedObject = t.tid
             item.state = t.tid == s.target?.tid ? .on : .off
         }
+    }
+
+    /// The layout the target's system is set to: read from it, or for the person to say.
+    static func keyboard(into menu: NSMenu, of s: ViewerSession) {
+        menu.autoenablesItems = false
+        func note(_ text: String) { menu.addItem(withTitle: text, action: nil, keyEquivalent: "").isEnabled = false }
+        guard let t = s.target else { return }
+        guard t.layoutSource != "detected" else { note("\(LayoutName.title(t.layout)), as \(t.name) is set"); return }
+        guard s.canSetLayout else { note("\(LayoutName.title(t.layout)), as the server is configured"); return }
+        note("What \(t.name)’s own system is set to")
+        let auto = add(menu, "Not Chosen Here", #selector(ViewerSession.pickLayout(_:)), target: s)
+        auto.state = t.layoutSource == "chosen" ? .off : .on
+        if t.layoutSource == "configured" { auto.title = "As the Server Is Configured (\(LayoutName.title(t.layout)))" }
+        menu.addItem(.separator())
+        for name in s.layoutsOffered {
+            let item = add(menu, LayoutName.title(name), #selector(ViewerSession.pickLayout(_:)), target: s)
+            item.representedObject = name
+            item.state = t.layoutSource == "chosen" && t.layout == name ? .on : .off
+        }
+    }
+
+    /// Add one choice of a quality: the menu item carries the whole of what it would give.
+    private static func choice(_ menu: NSMenu, _ title: String, _ q: PictureQuality, of s: ViewerSession, detail: String? = nil) {
+        let item = add(menu, title, #selector(ViewerSession.pickQuality(_:)), target: s)
+        item.representedObject = q
+        item.state = q == s.quality ? .on : .off
+        item.toolTip = detail
+    }
+
+    /// View > Picture Quality: the simple choices, then each part by itself.
+    static func quality(into menu: NSMenu, of s: ViewerSession) {
+        menu.autoenablesItems = false
+        guard s.takesQuality else { menu.addItem(withTitle: "\(s.displayName) needs a newer Matrix for this", action: nil, keyEquivalent: "").isEnabled = false; return }
+        presets(into: menu, of: s)
+        menu.addItem(.separator())
+        for (title, fill) in [("Resolution", resolutions), ("Data Rate", bitrates), ("Frame Rate", frameRates)] as [(String, (NSMenu, ViewerSession) -> Void)] {
+            let sub = NSMenu(title: title); sub.autoenablesItems = false
+            fill(sub, s)
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
+        }
+        var kept = s.quality; kept.keepsSize = kept.keepsSize == true ? nil : true
+        choice(menu, "Keep Resolution on a Slow Connection", kept, of: s)
+        menu.items.last?.state = s.quality.keepsSize == true ? .on : .off
+        menu.addItem(.separator())
+        add(menu, "Try Full Quality Now", #selector(ViewerSession.retryQuality), target: s).isEnabled = s.stats.reduced
+    }
+
+    static func presets(into menu: NSMenu, of s: ViewerSession) {
+        for p in PictureQuality.presets { choice(menu, p.name, p.quality, of: s, detail: p.detail) }
+        if s.quality.preset == nil { choice(menu, "Custom", s.quality, of: s) }
+    }
+    static func resolutions(into menu: NSMenu, of s: ViewerSession) {
+        var q = s.quality; q.height = nil
+        choice(menu, s.screenSize.map { "Full Size (\($0.width) × \($0.height))" } ?? "Full Size", q, of: s)
+        for h in PictureQuality.heights(below: s.screenSize?.height, chosen: s.quality.height) {
+            q.height = h
+            choice(menu, PictureQuality.sizeName(height: h, of: s.screenSize), q, of: s)
+        }
+    }
+    static func bitrates(into menu: NSMenu, of s: ViewerSession) {
+        var q = s.quality; q.bitrate = nil
+        choice(menu, "Automatic", q, of: s)
+        for b in Set(PictureQuality.bitrates + [s.quality.bitrate].compactMap { $0 }).sorted(by: >) { q.bitrate = b; choice(menu, "Up to \(b / 1_000_000) Mbit/s", q, of: s) }
+    }
+    static func frameRates(into menu: NSMenu, of s: ViewerSession) {
+        var q = s.quality; q.fps = nil
+        choice(menu, "Automatic", q, of: s)
+        for f in Set(PictureQuality.frameRates + [s.quality.fps].compactMap { $0 }).sorted(by: >) { q.fps = f; choice(menu, "Up to \(f) fps", q, of: s) }
+    }
+
+    /// The resolution of the shared Mac's own display, which everyone looking at it sees change.
+    static func displayResolution(into menu: NSMenu, of s: ViewerSession) {
+        menu.autoenablesItems = false
+        let modes = s.displayModes
+        guard !modes.isEmpty else { menu.addItem(withTitle: "Cannot be set from here", action: nil, keyEquivalent: "").isEnabled = false; return }
+        func wish(_ title: String, _ w: DisplayWish?) {
+            let item = add(menu, title, #selector(ViewerSession.pickDisplayWish(_:)), target: s)
+            item.representedObject = w
+            item.state = w == s.displayWish ? .on : .off
+        }
+        wish("Its Own Resolution", nil)
+        wish("Match This Window", .matchWindow)
+        menu.addItem(.separator())
+        let sharp = modes.contains { $0.hidpi == true }
+        for m in modes { wish("\(m.width) × \(m.height)" + (sharp && m.hidpi != true ? " (Low Resolution)" : ""), .mode(m)) }
     }
 
     static func displays(into menu: NSMenu, of s: ViewerSession, shortcuts: Bool) {
@@ -470,6 +556,20 @@ final class QualityDetails: NSViewController {
     private let headline = NSTextField(labelWithString: "")
     private let caption = NSTextField(labelWithString: "")
     private var values = [String: NSTextField]()
+    /// What can be chosen: the picture's quality in one word, its parts, and the display behind it.
+    private let reducedNote = NSTextField(wrappingLabelWithString: "")
+    private let retry = NSButton(title: "Try Full Quality Now", target: nil, action: nil)
+    private let presets = NSPopUpButton(), resolution = NSPopUpButton(), bitrate = NSPopUpButton(), frameRate = NSPopUpButton(), display = NSPopUpButton()
+    private let presetNote = NSTextField(wrappingLabelWithString: "")
+    private let keep = NSButton(checkboxWithTitle: "Keep resolution on a slow connection", target: nil, action: nil)
+    private let advanced = NSButton(title: "Advanced", target: nil, action: nil)
+    private var choices = NSStackView(), simpleGrid = NSGridView(), displayGrid = NSGridView(), advancedGrid = NSGridView()
+    private let displayRule = NSBox.separator()
+    private var column = NSStackView()
+    private var showsAdvanced = false
+    /// What the pop-up menus were last filled from: refilling them each second would close an open one.
+    private var filledFrom = ""
+    private weak var session: ViewerSession?
     private static let rows = ["Latency", "Frame Rate", "Resolution", "Codec", "Bitrate", "Missed Frames", "Decode Errors"]
 
     override func loadView() {
@@ -498,19 +598,97 @@ final class QualityDetails: NSViewController {
         grid.rowAlignment = .firstBaseline
 
         let rule = NSBox.separator()
-        let column = NSStackView(views: [header, rule, grid])
+        choices = makeChoices()
+        column = NSStackView(views: [header, rule, grid, choices])
         column.orientation = .vertical; column.alignment = .leading; column.spacing = 12
         column.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
         column.translatesAutoresizingMaskIntoConstraints = false
         let root = NSView()
         root.addSubview(column)
         NSLayoutConstraint.activate([
-            column.topAnchor.constraint(equalTo: root.topAnchor), column.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            column.topAnchor.constraint(equalTo: root.topAnchor), column.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor),
             column.leadingAnchor.constraint(equalTo: root.leadingAnchor), column.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             root.widthAnchor.constraint(greaterThanOrEqualToConstant: 300),
             rule.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -36),
+            choices.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -36),
         ])
         view = root
+    }
+
+    private func makeChoices() -> NSStackView {
+        func grid(_ rows: [(String, NSPopUpButton)]) -> NSGridView {
+            let g = NSGridView()
+            for (title, popup) in rows {
+                let name = NSTextField(labelWithString: title)
+                name.font = .preferredFont(forTextStyle: .body); name.textColor = .secondaryLabelColor
+                name.setAccessibilityElement(false)
+                popup.setAccessibilityLabel(title)
+                popup.widthAnchor.constraint(equalToConstant: 200).isActive = true
+                g.addRow(with: [name, popup])
+            }
+            g.column(at: 0).xPlacement = .trailing
+            g.column(at: 0).width = 92                     // the two grids line up
+            g.rowSpacing = 8; g.columnSpacing = 10; g.rowAlignment = .firstBaseline
+            return g
+        }
+        for note in [reducedNote, presetNote] {
+            note.font = .preferredFont(forTextStyle: .subheadline); note.textColor = .secondaryLabelColor
+            note.preferredMaxLayoutWidth = 314
+        }
+        retry.target = self; retry.action = #selector(retryChosen); retry.controlSize = .small
+        keep.target = self; keep.action = #selector(keepChosen)
+        advanced.setButtonType(.onOff); advanced.bezelStyle = .disclosure; advanced.title = ""
+        advanced.target = self; advanced.action = #selector(advancedChosen)
+        advanced.setAccessibilityLabel("Advanced")
+        let word = NSButton(title: "Advanced", target: self, action: #selector(advancedWordChosen))
+        word.isBordered = false; word.setAccessibilityElement(false)
+        let toggle = NSStackView(views: [advanced, word]); toggle.spacing = 4
+        simpleGrid = grid([("Picture", presets)])
+        displayGrid = grid([("Display", display)])
+        advancedGrid = grid([("Resolution", resolution), ("Data Rate", bitrate), ("Frame Rate", frameRate)])
+        let rule = NSBox.separator()
+        let stack = NSStackView(views: [reducedNote, retry, rule, simpleGrid, presetNote, toggle, advancedGrid, keep, displayRule, displayGrid])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
+        for r in [rule, displayRule] { r.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        return stack
+    }
+
+    @objc private func retryChosen() { session?.retryQuality() }
+    @objc private func keepChosen() {
+        guard let s = session else { return }
+        var q = s.quality; q.keepsSize = keep.state == .on ? true : nil
+        s.setQuality(q)
+    }
+    @objc private func advancedWordChosen() { advanced.state = advanced.state == .on ? .off : .on; advancedChosen() }
+    @objc private func advancedChosen() {
+        showsAdvanced = advanced.state == .on
+        if let session { showChoices(of: session) }
+    }
+
+    /// The choices, for a server that takes them.
+    func showChoices(of s: ViewerSession) {
+        _ = view
+        if session !== s { session = s; filledFrom = ""; showsAdvanced = s.quality.preset == nil }
+        choices.isHidden = !(s.isIn && s.takesQuality)
+        reducedNote.isHidden = !s.stats.reduced; retry.isHidden = !s.stats.reduced
+        reducedNote.stringValue = "The picture is reduced to \(s.stats.width) × \(s.stats.height) while the connection is slow. It goes back by itself."
+        let now = "\(s.quality) \(String(describing: s.screenSize)) \(String(describing: s.displayWish)) \(s.displayModes)"
+        if now != filledFrom {
+            filledFrom = now
+            for (popup, fill) in [(presets, ViewerMenus.presets), (resolution, ViewerMenus.resolutions), (bitrate, ViewerMenus.bitrates),
+                                  (frameRate, ViewerMenus.frameRates), (display, ViewerMenus.displayResolution)] as [(NSPopUpButton, (NSMenu, ViewerSession) -> Void)] {
+                let menu = NSMenu(); menu.autoenablesItems = false
+                fill(menu, s)
+                popup.menu = menu
+                popup.select(menu.items.first { $0.state == .on } ?? menu.items.first)
+            }
+            displayGrid.isHidden = s.displayModes.isEmpty; displayRule.isHidden = s.displayModes.isEmpty
+            keep.state = s.quality.keepsSize == true ? .on : .off
+            presetNote.stringValue = s.quality.preset?.detail ?? "As set under Advanced."
+        }
+        advanced.state = showsAdvanced ? .on : .off
+        advancedGrid.isHidden = !showsAdvanced; keep.isHidden = !showsAdvanced
+        fit()
     }
 
     func show(_ stats: StreamStats, live: Bool, name: String) {
@@ -527,8 +705,15 @@ final class QualityDetails: NSViewController {
         set("Bitrate", have ? stats.bitsPerSecond.map(StreamStats.bitrate) : nil)
         set("Missed Frames", have ? "\(stats.gaps.formatted())" + (stats.gaps > 0 ? " (\(stats.recentGaps.formatted()) in the last \(StreamStats.gapWindow) s)" : "") : nil)
         set("Decode Errors", have ? stats.decodeErrors.formatted() : nil)
-        // The popover grows and shrinks with what it says.
-        preferredContentSize = view.fittingSize
+        fit()
+    }
+
+    /// The popover grows and shrinks with what it says. Measured without the view's own frame, which
+    /// is still the size it had.
+    private func fit() {
+        var size = column.fittingSize
+        size.width = max(size.width, 350)
+        if preferredContentSize != size { preferredContentSize = size }
     }
 
     private func set(_ row: String, _ value: String?) {

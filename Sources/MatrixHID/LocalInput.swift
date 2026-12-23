@@ -48,6 +48,9 @@ public final class LocalInputLink: HIDLink, DisplaySelecting {
         AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary)
     }
 
+    /// Where a pointer position on a display lands on the desktop (see `MacEventInjector.point`).
+    public static func point(x: UInt16, y: UInt16, in bounds: CGRect) -> CGPoint { MacEventInjector.point(x: x, y: y, in: bounds) }
+
     public func selectDisplay(_ index: Int) {
         guard displays.indices.contains(index) else { return }
         injector.displayID = displays[index]()

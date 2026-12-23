@@ -134,7 +134,7 @@ launchctl bootstrap "$domain" "$agent"
 echo "installed: $app_dest, running as $label (log: $log)"
 links "$n"
 echo
-echo "Fresh links later: \"$app_dest/Contents/Resources/install-host\" pair  (or Matrix > Status > New Pairing Link)"
+echo "Fresh links later: \"$app_dest/Contents/Resources/install-host\" pair  (or Matrix > Sharing… > Devices)"
 # The tray starts now; it opens the permissions window itself if anything is missing (also when this
 # runs over SSH, as long as someone is logged in to the desktop).
 if [[ -z "$MATRIX_NO_TRAY" ]] && launchctl bootstrap "$domain" "$tray_agent" 2>/dev/null; then

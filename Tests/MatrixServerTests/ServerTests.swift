@@ -1113,7 +1113,9 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         for f in seen.frames.filter({ $0.stream == UInt16(half.stream) }).prefix(20) { try dec.decode(annexB: f.payload, ptsMicros: f.ptsMicros) }
         #expect(widths == [320])
 
-        // With the path clear again, the full size is tried after the probe interval.
+        #expect(half.reduced == true)
+        // With the path clear again and allowing enough, the full size comes back.
+        h.server.configure { $0.downscaleBelow = 2_800_000 }
         #expect(await waitUntil(15) { seen.control.compactMap(stream).last?.width == 640 }, "never went back to the full size")
         let back = try #require(seen.control.compactMap(stream).last)
         #expect(await waitUntil { seen.frames.filter { $0.stream == UInt16(back.stream) }.count >= 5 })
@@ -1158,7 +1160,7 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(BitrateController(maximum: 3_000_000).current == 3_000_000)   // a low ceiling is simply used
     }
 
-    @Test func cutsToJustUnderTheDeliveryRateThenProbesSlowly() {
+    @Test func cutsToJustUnderTheDeliveryRateThenClimbsBack() {
         var c = BitrateController(maximum: 20_000_000, minimum: 1_000_000, start: 20_000_000)
         let clock = Clock()
         func step(_ delay: Double, rate: Double? = nil, dropped: Bool = false, _ dt: UInt64 = 200_000) -> Int? {
@@ -1171,9 +1173,13 @@ func clipboard(_ m: ControlMessage) -> ClipboardText? { if case .clipboard(let c
         #expect(step(0.25, rate: 5_000_000) == nil && step(0.2, rate: 5_000_000) == nil)   // the queue is draining: leave it
         #expect(step(0.2, rate: 5_000_000) == nil && step(0.2, rate: 5_000_000) == 3_600_000)   // stuck: ease down again
         #expect(step(0) == nil)
-        #expect(step(0, 3_000_000) == nil)                         // clear, but not for long enough
-        #expect(step(0, 1_500_000) == 4_140_000)                   // one small probe upwards, no fast ramp any more
-        #expect(step(0.08, 5_000_000) == nil && step(0, 4_000_000) == nil)   // a blip in between restarts the wait
+        #expect(step(0, 3_500_000) == nil)                         // clear, but not for long enough
+        #expect(step(0.2) == nil && step(0, 900_000) == nil)       // a blip costs some of the time counted…
+        #expect(step(0, 400_000) == 5_040_000)                     // …but not all of it, and then it is quick
+        #expect(step(0.3, rate: 5_000_000, 400_000) == nil)
+        #expect(step(0.3, rate: 5_000_000, 400_000) == 4_000_000)  // so 5.04 Mbit/s is where trouble begins now
+        #expect(step(0, 4_000_000) == nil && step(0, 4_000_000) == 4_536_000)   // after a longer wait than last time, to just below that
+        #expect(step(0, 1_500_000) == nil && step(0, 2_500_000) == 5_216_400)   // and carefully beyond it
         for _ in 0..<80 { _ = step(0, 5_000_000) }
         #expect(c.current == 20_000_000)                           // never above the maximum
         for _ in 0..<200 { _ = step(1, rate: 100_000, 500_000) }

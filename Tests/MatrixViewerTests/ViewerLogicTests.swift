@@ -1,6 +1,8 @@
 import Testing
+import MatrixProtocol
 import Foundation
 import CoreGraphics
+import MatrixHID
 @testable import MatrixViewer
 
 // Only the viewer's window-free logic (ViewerLogic.swift) is tested here. The app's own state
@@ -489,5 +491,89 @@ import CoreGraphics
         #expect(FrameRatePolicy.wanted(inFront: false, lowPower: false) == 30)
         #expect(FrameRatePolicy.wanted(inFront: true, lowPower: true) == 30)
         #expect(FrameRatePolicy.wanted(inFront: false, lowPower: true) == 15)
+    }
+    @Test func neverMoreThanWasChosen() {
+        #expect(FrameRatePolicy.wanted(inFront: true, lowPower: false, atMost: nil) == nil)
+        #expect(FrameRatePolicy.wanted(inFront: true, lowPower: false, atMost: 60) == 60)
+        #expect(FrameRatePolicy.wanted(inFront: false, lowPower: false, atMost: 60) == 30)
+        #expect(FrameRatePolicy.wanted(inFront: false, lowPower: false, atMost: 15) == 15)
+    }
+}
+
+@Suite struct PictureQualityTests {
+    @Test func automaticAsksForNothing() {
+        #expect(PictureQuality.automatic.request(tid: 3) == ViewQuality(tid: 3))
+        #expect(PictureQuality.automatic.preset?.name == "Automatic")
+    }
+    @Test func everyPresetIsItself() {
+        #expect(Set(PictureQuality.presets.map(\.quality)).count == PictureQuality.presets.count)
+        for p in PictureQuality.presets { #expect(p.quality.preset?.name == p.name) }
+        #expect(PictureQuality(height: 1080).preset == nil)
+    }
+    @Test func onlySmallerSizesAreOffered() {
+        #expect(PictureQuality.heights(below: 1080, chosen: nil) == [720, 540])
+        #expect(PictureQuality.heights(below: 1964, chosen: nil) == [1440, 1080, 720, 540])
+        // Chosen on a larger screen: still listed, so that it can be seen to be chosen.
+        #expect(PictureQuality.heights(below: 900, chosen: 1080) == [1080, 720, 540])
+    }
+    @Test func sizesAreNamedAsTheyComeOut() {
+        #expect(PictureQuality.sizeName(height: 720, of: (1920, 1080)) == "1280 × 720")
+        #expect(PictureQuality.sizeName(height: 1080, of: (3024, 1964)) == "1662 × 1080")
+        #expect(PictureQuality.sizeName(height: 1080, of: (1440, 900)) == "1440 × 900")       // never up
+        #expect(PictureQuality.sizeName(height: 720, of: nil) == "720 lines")
+    }
+    @Test func actualSizeKeepsStillWhenThePictureIsReduced() {
+        var g = VideoGeometry()
+        g.mode = .actual; g.backingScale = 2; g.viewSize = CGSize(width: 800, height: 600)
+        g.screenSize = CGSize(width: 1920, height: 1080)
+        let full = g.videoRect
+        g.videoSize = CGSize(width: 960, height: 540)
+        #expect(g.videoRect == full)
+        // Of another shape (the screen has just been turned): the picture is believed.
+        g.videoSize = CGSize(width: 1080, height: 1920)
+        #expect(g.pictureSize == CGSize(width: 540, height: 960))
+    }
+    @Test func theNearestResolutionToTheWindow() {
+        let modes = [(2560, 1440), (1920, 1080), (1512, 982), (1440, 900), (1280, 720), (1024, 768)].map { DisplayMode(width: $0.0, height: $0.1) }
+        func near(_ w: Double, _ h: Double) -> Int? { DisplayWish.nearest(to: CGSize(width: w, height: h), in: modes)?.width }
+        #expect(near(1500, 960) == 1512)
+        #expect(near(1000, 760) == 1024)
+        #expect(near(5120, 2880) == 2560)
+        #expect(near(1270, 700) == 1280)
+        #expect(near(0, 0) == nil)
+        #expect(DisplayWish.nearest(to: CGSize(width: 100, height: 100), in: []) == nil)
+    }
+}
+
+@Suite struct KeyboardMatchTests {
+    @Test func aTargetWithTheSameKeysNeedsNothing() {
+        #expect(KeyboardMatch.state(host: Layouts.us, target: "us", source: "configured", translates: true) == .same)
+        #expect(KeyboardMatch.state(host: Layouts.us, target: "us", source: "detected", translates: true) == .same)
+        #expect(KeyboardMatch.state(host: nil, target: "de", source: "configured", translates: true) == .same)
+    }
+    @Test func differentKeysAreTranslatedUnlessPositionsWereAskedFor() {
+        #expect(KeyboardMatch.state(host: Layouts.de, target: "us", source: "chosen", translates: true) == .translated)
+        #expect(KeyboardMatch.state(host: Layouts.us, target: "German", source: "detected", translates: true) == .translated)
+        #expect(KeyboardMatch.state(host: Layouts.us, target: "fr", source: "configured", translates: false) == .positions)
+    }
+    @Test func nobodyKnowsTheTargetsLayout() {
+        // Only worth a word to someone whose own keyboard is not a US one.
+        for source in ["assumed", nil] {
+            #expect(KeyboardMatch.state(host: Layouts.us, target: "us", source: source, translates: true) == .same)
+            #expect(KeyboardMatch.state(host: Layouts.fr, target: "us", source: source, translates: true) == .unknown)
+        }
+    }
+    @Test func layoutsAreNamedForPeople() {
+        #expect(LayoutName.title("uk-windows") == "British (Windows)")
+        #expect(LayoutName.title("mac:SwissGerman") == "Swiss German (Mac)")
+        #expect(LayoutName.title("mac:Spanish-ISO") == "Spanish ISO (Mac)")
+        #expect(LayoutName.title("/etc/matrix/mine.json") == "mine.json")
+        #expect(LayoutName.title("U.S.") == "U.S.")
+    }
+    @Test func settingsFromBeforeThisSendCharacters() throws {
+        func keys(_ json: String) throws -> ViewerSettings.Keys { try JSONDecoder().decode(ViewerSettings.self, from: Data(json.utf8)).keys }
+        #expect(try keys("{}") == .characters)
+        #expect(try keys(#"{"keys":"positions"}"#) == .positions)
+        #expect(try keys(#"{"keys":"nonsense"}"#) == .characters)
     }
 }

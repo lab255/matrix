@@ -34,6 +34,7 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
     private var sidebarItem: NSSplitViewItem!
     private let table = SidebarTable()
     /// Settings, at the foot of the sidebar: the same window as Matrix > Settings… (⌘,).
+    let sharingButton = SidebarButton(symbol: "rectangle.on.rectangle", title: "Sharing", help: "Shows who can use this Mac, and what they may do", shortcut: "⌘I")
     let settingsButton = SidebarButton(symbol: "gearshape", title: "Settings", help: "Opens Matrix settings", shortcut: "⌘,")
     private let detail = DetailView()
     /// The page for a favourite that is selected but not open.
@@ -83,15 +84,20 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
         let sidebarScroll = NSScrollView()
         sidebarScroll.documentView = table
         sidebarScroll.hasVerticalScroller = true; sidebarScroll.drawsBackground = false
-        // The list above, Settings pinned below it where it is always in the same place.
+        // The list of other Macs above; this Mac's own sharing, and Settings, pinned below it.
         settingsButton.target = app; settingsButton.action = #selector(AppDelegate.showSettings)
+        sharingButton.target = app; sharingButton.action = #selector(AppDelegate.showSharing)
         let sidebarView = NSView()
-        for v in [sidebarScroll, settingsButton] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; sidebarView.addSubview(v) }
+        for v in [sidebarScroll, sharingButton, settingsButton] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; sidebarView.addSubview(v) }
         NSLayoutConstraint.activate([
             sidebarScroll.topAnchor.constraint(equalTo: sidebarView.topAnchor),
             sidebarScroll.leadingAnchor.constraint(equalTo: sidebarView.leadingAnchor),
             sidebarScroll.trailingAnchor.constraint(equalTo: sidebarView.trailingAnchor),
-            sidebarScroll.bottomAnchor.constraint(equalTo: settingsButton.topAnchor, constant: -6),
+            sidebarScroll.bottomAnchor.constraint(equalTo: sharingButton.topAnchor, constant: -6),
+            sharingButton.leadingAnchor.constraint(equalTo: settingsButton.leadingAnchor),
+            sharingButton.trailingAnchor.constraint(equalTo: settingsButton.trailingAnchor),
+            sharingButton.bottomAnchor.constraint(equalTo: settingsButton.topAnchor),
+            sharingButton.heightAnchor.constraint(equalToConstant: 32),
             // As wide as the list's row highlights.
             settingsButton.leadingAnchor.constraint(equalTo: sidebarView.leadingAnchor, constant: 10),
             settingsButton.trailingAnchor.constraint(equalTo: sidebarView.trailingAnchor, constant: -10),
@@ -99,7 +105,8 @@ final class Workspace: NSObject, NSWindowDelegate, NSMenuItemValidation, NSTable
             settingsButton.heightAnchor.constraint(equalToConstant: 32),
         ])
         // Tab from the list (from any row but an open Mac's, whose Tab goes into its picture) reaches it.
-        table.nextKeyView = settingsButton
+        table.nextKeyView = sharingButton
+        sharingButton.nextKeyView = settingsButton
         settingsButton.nextKeyView = table
         let sidebarVC = NSViewController(); sidebarVC.view = sidebarView
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)

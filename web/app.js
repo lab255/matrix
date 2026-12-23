@@ -17,6 +17,7 @@ let session = null, target = null, targets = [], stream = null, decoder = null, 
 let controlling = false, controlEpoch = 0 /* counts every change of control, reconnect and target switch */, needKeyframe = true, clockOffset = null, bestRtt = Infinity;
 let framesShown = 0, latencySum = 0, latencyCount = 0, pendingPaste = null, noVideo = false, noSignal = false, lastCodecs = [];
 const held = new Set();
+let holder = null, me = null;                      // clientId of whoever has control of the target, and our own
 
 function show(html) { message.innerHTML = html; message.hidden = false; canvas.hidden = true; }
 function setStatus(text) { statusEl.textContent = text; }
@@ -120,7 +121,13 @@ function connect(server, token, identity, codecs) {
     localStorage.setItem('matrix.server', JSON.stringify(server));
     sessionStorage.removeItem('matrix.pending'); paired = true;
     targets = welcome.targets;
-    takesRate = (welcome.features ?? []).includes('view.rate');
+    const features = welcome.features ?? [];
+    takesRate = features.includes('view.rate');
+    takesCharacters = features.includes('input.keychar');
+    layouts = features.includes('layout.set') ? welcome.layouts ?? [] : [];
+    takesQuality = features.includes('view.quality'); askedQuality.clear();
+    takesMode = features.includes('display.mode');
+    me = welcome.clientId;
     const sel = $('targets');
     sel.replaceChildren(...targets.map((t) => new Option(t.name, t.tid)));
     sel.hidden = targets.length < 2;
@@ -145,8 +152,10 @@ function select(t, codecs) {
   pendingPaste = null;
   // Its last picture goes too: showing one machine while typing into another would be dangerous.
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  holder = t.controller ?? null;
   target = t; controlling = false; controlEpoch++; stream = null; display = null;
-  for (const id of ['control', 'paste', 'keys', 'lock', 'fullscreen']) $(id).hidden = false;
+  for (const id of ['control', 'paste', 'keys', 'lock']) $(id).hidden = !!t.viewOnly;
+  $('fullscreen').hidden = false;
   showTarget(t);
   updateButtons();
   if (!codecs.length) {
@@ -195,7 +204,8 @@ const LOOKING_FPS = 30;
 let takesRate = false, askedRate;
 function updateRate() {
   if (!takesRate || !target || paused || noVideo) return;
-  const wanted = document.hasFocus() ? null : LOOKING_FPS;
+  const most = [document.hasFocus() ? null : LOOKING_FPS, quality.fps].filter(Boolean);
+  const wanted = most.length ? Math.min(...most) : null;
   if (wanted === askedRate) return;
   askedRate = wanted;
   session?.sendControl({ t: 'view.rate', tid: target.tid, maxFps: wanted });
@@ -206,12 +216,125 @@ window.addEventListener('blur', updateRate);
 /** Ask for the picture of the display chosen (the target's first, unless another was picked). */
 function subscribe() {
   if (paused) return;                               // asked for again when the page is shown
+  // Quality and resolution first, so that the stream starts as it is wanted.
+  if (takesQuality && (presetOf(quality) !== 'automatic' || askedQuality.has(target.tid))) sendQuality();
+  applyMode();
   const m = { t: 'subscribe', tid: target.tid, codecs: lastCodecs };
   if (display !== null) m.display = display;
   session?.sendControl(m);
   askedRate = undefined;                            // a fresh subscription: say again what it is worth
   updateRate();
 }
+
+// ---- picture quality, and the resolution of the target's own display ----
+// Nothing chosen is automatic: full size, less while the connection is slow. The choice is kept in
+// this browser, except a resolution picked from the list, which lasts as long as the page.
+const PRESETS = {
+  automatic: { name: 'Automatic', note: 'Full size, reduced while the connection is slow.', quality: {} },
+  sharp: { name: 'Sharpest', note: 'Always full size. A slow connection drops frames instead.', quality: { fixedSize: true } },
+  smooth: { name: 'Smoothest', note: 'Up to 720 lines, so that movement keeps up.', quality: { height: 720 } },
+  low: { name: 'Low data', note: 'Up to 720 lines, 30 frames and 4 Mbit a second.', quality: { height: 720, bitrate: 4e6, fps: 30 } },
+};
+const HEIGHTS = [2160, 1440, 1080, 720, 540], BITRATES = [20e6, 10e6, 5e6, 2e6], RATES = [60, 30, 15];
+let takesQuality = false, takesMode = false;
+const askedQuality = new Set();                    // tids this connection has asked a quality of
+let quality = loadQuality();
+const modeWishes = new Map();                      // `target/display` → a mode, chosen from the list
+let matchWindow = localStorage.getItem('matrix.matchWindow') === 'yes';
+
+function loadQuality() {
+  let q = {};
+  try { q = JSON.parse(localStorage.getItem('matrix.quality')) ?? {}; } catch { /* not ours */ }
+  const number = (v) => (Number.isFinite(v) && v > 0 ? v : undefined);
+  return { height: number(q.height), bitrate: number(q.bitrate), fps: number(q.fps), fixedSize: q.fixedSize === true || undefined };
+}
+const presetOf = (q) => Object.keys(PRESETS).find((k) => ['height', 'bitrate', 'fps', 'fixedSize'].every((f) => PRESETS[k].quality[f] === q[f]));
+
+function sendQuality() {
+  askedQuality.add(target.tid);
+  const { height, bitrate, fixedSize } = quality;   // what is undefined is left out of the message
+  session?.sendControl({ t: 'view.quality', tid: target.tid, height, bitrate, fixedSize });
+}
+/** Asking again for the quality already in use has the server try the best of it at once. */
+function setQuality(q) {
+  quality = q;
+  localStorage.setItem('matrix.quality', JSON.stringify(q));
+  if (target && takesQuality) { sendQuality(); updateRate(); }
+  showPicture();
+}
+
+const shownDisplay = () => (target?.displays ?? []).find((d) => d.id === display) ?? target?.displays?.[0];
+const wishKey = () => `${target.id}/${shownDisplay()?.id}`;
+const modeName = (m) => `${m.width} × ${m.height}`;
+const sameMode = (a, b) => !!a && !!b && a.width === b.width && a.height === b.height && !a.hidpi === !b.hidpi;
+/** The mode whose size and shape are nearest to the space the picture has. */
+function nearestMode(modes, width, height) {
+  if (!(width > 0 && height > 0)) return undefined;
+  const distance = (m) => Math.abs(Math.log(m.width / width)) + Math.abs(Math.log(m.height / height));
+  return [...modes].sort((a, b) => distance(a) - distance(b))[0];
+}
+function applyMode() {
+  const d = shownDisplay();
+  // Someone else at work there must not have the screen change under them.
+  if (!takesMode || !d?.modes?.length || target.viewOnly || paused || (holder && !controlling)) return;
+  const space = document.querySelector('main');
+  const mode = modeWishes.get(wishKey()) ?? (matchWindow ? nearestMode(d.modes, space.clientWidth, space.clientHeight) : undefined);
+  if (mode && !sameMode(mode, d.mode)) session?.sendControl({ t: 'display.mode', tid: target.tid, display: d.id, mode });
+}
+// A display takes a moment to change: only once the window has settled.
+let resizeTimer = null;
+new ResizeObserver(() => {
+  clearTimeout(resizeTimer);
+  if (matchWindow) resizeTimer = setTimeout(() => { if (target && matchWindow && !modeWishes.has(wishKey())) applyMode(); }, 1000);
+}).observe(document.querySelector('main'));
+
+/** Fill a list, unless it is being chosen from. */
+function fill(id, options, value) {
+  const sel = $(id);
+  if (document.activeElement === sel && sel.dataset.filled === JSON.stringify(options)) { sel.value = value; return; }
+  sel.replaceChildren(...options.map(([name, v]) => new Option(name, v)));
+  sel.dataset.filled = JSON.stringify(options); sel.value = value;
+}
+function showPicture() {
+  const d = shownDisplay(), video = d ? d.video : target?.video;
+  const modes = takesMode && !target?.viewOnly ? d?.modes ?? [] : [];
+  $('picture').hidden = !target || !(takesQuality || modes.length);
+  if ($('picture').hidden) return;
+  $('reduced').hidden = !stream?.reduced;
+  if (stream?.reduced) $('reduced').firstElementChild.textContent = `Reduced to ${stream.width} × ${stream.height} while the connection is slow. It goes back by itself.`;
+  const preset = presetOf(quality) ?? 'custom';
+  fill('preset', [...Object.entries(PRESETS).map(([k, p]) => [p.name, k]), ...(preset === 'custom' ? [['Custom', 'custom']] : [])], preset);
+  $('presetNote').textContent = PRESETS[preset]?.note ?? 'As set below.';
+  const listed = (all, chosen, name) => [...new Set([...all, ...(chosen ? [chosen] : [])])].sort((a, b) => b - a).map((v) => [name(v), String(v)]);
+  const even = (v) => Math.round(v) & ~1;
+  const sized = (h) => { if (!video) return `${h} lines`; const share = Math.min(1, h / video.height); return `${even(video.width * share)} × ${even(video.height * share)}`; };
+  fill('height', [[video ? `Full size (${video.width} × ${video.height})` : 'Full size', ''], ...listed(HEIGHTS.filter((h) => !video || h < video.height), quality.height, sized)], String(quality.height ?? ''));
+  fill('bitrate', [['Automatic', ''], ...listed(BITRATES, quality.bitrate, (b) => `Up to ${b / 1e6} Mbit/s`)], String(quality.bitrate ?? ''));
+  fill('fps', [['Automatic', ''], ...listed(RATES, quality.fps, (f) => `Up to ${f} fps`)], String(quality.fps ?? ''));
+  $('keepSize').checked = !!quality.fixedSize;
+  for (const li of document.querySelectorAll('#picture .mode')) li.hidden = !modes.length;
+  if (modes.length) {
+    const wish = modeWishes.get(wishKey());
+    const i = wish ? modes.findIndex((m) => sameMode(m, wish)) : -1;
+    const sharp = modes.some((m) => m.hidpi);
+    fill('mode', [['Its own resolution', ''], ['Match this window', 'match'], ...modes.map((m, n) => [modeName(m) + (sharp && !m.hidpi ? ' (low resolution)' : ''), String(n)])],
+      i >= 0 ? String(i) : matchWindow ? 'match' : '');
+  }
+}
+$('preset').onchange = () => { const p = PRESETS[$('preset').value]; if (p) setQuality({ ...p.quality }); };
+for (const [id, field] of [['height', 'height'], ['bitrate', 'bitrate'], ['fps', 'fps']]) $(id).onchange = () => setQuality({ ...quality, [field]: Number($(id).value) || undefined });
+$('keepSize').onchange = () => setQuality({ ...quality, fixedSize: $('keepSize').checked || undefined });
+$('retry').onclick = () => setQuality(quality);
+$('mode').onchange = () => {
+  const v = $('mode').value, d = shownDisplay();
+  if (!d) return;
+  matchWindow = v === 'match';
+  localStorage.setItem('matrix.matchWindow', matchWindow ? 'yes' : 'no');
+  if (v === '' || v === 'match') modeWishes.delete(wishKey()); else modeWishes.set(wishKey(), d.modes[Number(v)]);
+  if (holder && !controlling) toast('Someone else is in control: the resolution is theirs to choose');
+  else if (v === '') session?.sendControl({ t: 'display.mode', tid: target.tid, display: d.id });
+  else applyMode();
+};
 
 /** Show what the target offers and what state it is in: its displays, buttons that will work, whether it is recorded. */
 function showTarget(t) {
@@ -225,8 +348,12 @@ function showTarget(t) {
   sel.hidden = displays.length < 2;
   $('clip').hidden = !t.daemon;                     // exact clipboard transfer only works with the daemon on the target
   $('audio').hidden = !t.audio;
-  const menu = (cls, on) => { for (const li of document.querySelectorAll(`#keys .${cls}`)) li.hidden = !on; };
-  menu('power', t.power); menu('cycling', !!t.powerStep && !t.viewOnly); menu('wake', !!t.wake); menu('record', !!t.canRecord);
+  const menu = (cls, on) => { for (const li of document.querySelectorAll(`#machine .${cls}`)) li.hidden = !on; };
+  const power = !!t.power && !t.viewOnly, wake = !!t.wake && !t.viewOnly, record = !!t.canRecord;
+  menu('power', power); menu('cycling', !!t.powerStep && !t.viewOnly); menu('wake', wake); menu('record', record); menu('divide', power && (wake || record));
+  $('machine').hidden = !(power || wake || record);
+  showLayout(t);
+  showPicture();
   $('record').textContent = t.recording ? 'Stop recording' : 'Start recording';
   $('rec').hidden = !t.recording;                   // everyone watching sees it, whoever started it
   if (t.powerStep) setStatus(`${t.name}: power cycle, ${{ off: 'switching off', wait: 'waiting', on: 'switching on' }[t.powerStep] ?? t.powerStep}…`);
@@ -252,9 +379,10 @@ function onControl(m) {
       if (canvas.width !== m.width || canvas.height !== m.height) { canvas.width = m.width; canvas.height = m.height; }
       canvas.hidden = false; message.hidden = true;
       newDecoder();
+      showPicture();
       break;
     case 'control':
-      if (target && m.tid === target.tid) { if (controlling !== m.you) controlEpoch++; controlling = m.you; updateButtons(); }
+      if (target && m.tid === target.tid) { holder = m.holder ?? null; if (controlling !== m.you) controlEpoch++; controlling = m.you; updateButtons(); if (m.you) applyMode(); }
       break;
     case 'target': {
       const i = targets.findIndex((t) => t.tid === m.tid);
@@ -284,8 +412,10 @@ function onControl(m) {
       audioStream = m.stream; break;
     case 'error':
       pendingPaste = null;
-      toast(`${m.message}`);
+      toast(m.message.charAt(0).toUpperCase() + m.message.slice(1));
       if (m.code === 'no_audio') stopAudio();
+      // Not asked for again by itself: it would fail the same way each time.
+      if (m.code === 'display_mode' && target) { modeWishes.delete(wishKey()); showPicture(); }
       // No picture yet (no signal, or the server is waiting for camera access): keep asking.
       if (m.code === 'no_signal' && target) {
         const t = target;
@@ -343,7 +473,7 @@ setInterval(() => {
   if (noSignal) { setStatus(`${target.name}: no signal`); return; }
   if (!stream) return;
   const ms = latencyCount ? (latencySum / latencyCount).toFixed(1) + ' ms' : '';
-  setStatus(`${target.name}: ${stream.codec} ${stream.width}×${stream.height}, ${framesShown} fps ${ms}`);
+  setStatus(`${target.name}: ${stream.codec} ${stream.width}×${stream.height}${stream.reduced ? ' (reduced)' : ''}, ${framesShown} fps ${ms}`);
   framesShown = 0; latencySum = 0; latencyCount = 0;
 }, 1000);
 
@@ -402,7 +532,7 @@ function onAudio(p) {
 // ---- input ----
 
 const send = (bytes) => { if (controlling && session) session.sendInput(bytes); };
-function releaseAll() { held.clear(); buttonsDown = 0; if (target) send(Input.releaseAll(target.tid)); }
+function releaseAll() { held.clear(); buttonsDown = 0; waitingDead = 0; if (target) send(Input.releaseAll(target.tid)); }
 
 function updateButtons() {
   const b = $('control');
@@ -410,11 +540,74 @@ function updateButtons() {
   b.classList.toggle('active', controlling);
   canvas.classList.toggle('controlling', controlling);
 }
+/** Ask for control unless it is ours. Someone else's is only taken after asking; false if it is to stay theirs. */
+function takeControl() {
+  if (controlling) return true;
+  const theirs = holder !== null && holder !== me;
+  if (theirs && !confirm(`Someone else is controlling ${target.name}. Take control from them?`)) return false;
+  session.sendControl({ t: 'control.request', tid: target.tid, force: theirs });
+  return true;
+}
 $('control').onclick = () => {
   if (!target) return;
   if (controlling) { releaseAll(); session.sendControl({ t: 'control.release', tid: target.tid }); }
-  else session.sendControl({ t: 'control.request', tid: target.tid, force: true });
+  else takeControl();
   canvas.focus();
+};
+
+// ---- keyboards that differ ----
+// A key's place says little when the two keyboards are laid out differently: a German Z is where a
+// US target has Y. Servers that can take it are told which character each key stands for here, and
+// find it on the target's own layout.
+let takesCharacters = false, layouts = [], keyMap = null, waitingDead = 0;
+const byPosition = () => $('positions').checked;
+$('positions').checked = localStorage.getItem('matrix.keys') === 'positions';
+$('positions').onchange = () => { releaseAll(); localStorage.setItem('matrix.keys', byPosition() ? 'positions' : 'characters'); $('keys').open = false; canvas.focus(); };
+// What each key gives without Shift; not every browser says.
+const readKeyMap = () => navigator.keyboard?.getLayoutMap?.().then((m) => { keyMap = m; }, () => { keyMap = null; });
+readKeyMap();
+window.addEventListener('focus', readKeyMap);      // the person may have switched layouts elsewhere
+
+const codePoint = (s) => (s && [...s].length === 1 ? s.codePointAt(0) : 0);
+/** The events for a key going down. */
+function keyEvents(e, usage) {
+  const tid = target.tid, plain = Input.keyDown(tid, usage);
+  if (!takesCharacters || byPosition() || e.code.startsWith('Numpad') || usage >= 0xe0) return [plain];
+  if (e.key === 'Dead') {
+    // Which accent it is, only the key map says, and only for the key by itself.
+    const accent = e.shiftKey || e.altKey ? 0 : codePoint(keyMap?.get(e.code));
+    if (accent) return [Input.keyChar(tid, usage, accent, 0, true)];
+    waitingDead = usage;                            // the next key shows whether this browser puts the two together
+    return [];
+  }
+  const char = codePoint(e.key), dead = waitingDead;
+  waitingDead = 0;
+  const before = dead && e.key.normalize('NFD').length === 1 ? [Input.keyDown(tid, dead), Input.keyUp(tid, dead)] : [];
+  if (!char) return [...before, plain];
+  const base = codePoint(keyMap?.get(e.code)) || codePoint(e.key.toLowerCase());
+  return [...before, Input.keyChar(tid, usage, char, base, false)];
+}
+
+const layoutNames = { us: 'US', uk: 'British', 'uk-windows': 'British (Windows)', de: 'German', fr: 'French (Windows)', 'fr-linux': 'French (Linux)' };
+const layoutName = (n) => layoutNames[n] ?? (n.startsWith('mac:')
+  ? `${n.slice(4).replaceAll('-', ' ').replace(/([a-z])([A-Z])/g, '$1 $2')} (Mac)` : n.split('/').pop());
+function showLayout(t) {
+  const detected = t.layoutSource === 'detected', sel = $('layout');
+  $('layoutRow').hidden = !!t.viewOnly || (!detected && !layouts.length);
+  $('positionsRow').hidden = !!t.viewOnly || !takesCharacters;
+  if (document.activeElement === sel && !detected) return;                       // not while it is being chosen from
+  // The first choice is what holds while nobody has chosen.
+  const first = detected ? `${t.layout} (detected)` : t.layoutSource === 'configured' ? `${layoutName(t.layout)} (configured)`
+    : t.layoutSource === 'chosen' ? 'Not chosen here' : 'Not known';
+  sel.replaceChildren(new Option(first, ''), ...(detected ? [] : layouts.map((n) => new Option(layoutName(n), n))));
+  sel.value = t.layoutSource === 'chosen' ? t.layout : '';
+  sel.disabled = detected;
+}
+$('layout').onchange = () => {
+  const layout = $('layout').value;
+  releaseAll();
+  session.sendControl(layout ? { t: 'layout.set', tid: target.tid, layout } : { t: 'layout.set', tid: target.tid });
+  $('keys').open = false; canvas.focus();
 };
 
 canvas.addEventListener('keydown', (e) => {
@@ -422,7 +615,8 @@ canvas.addEventListener('keydown', (e) => {
   e.preventDefault();
   const usage = codeToUsage(e.code);
   if (!usage || e.repeat) return;
-  held.add(usage); send(Input.keyDown(target.tid, usage));
+  held.add(usage);
+  for (const event of keyEvents(e, usage)) send(event);
 });
 canvas.addEventListener('keyup', (e) => {
   if (!controlling) return;
@@ -479,6 +673,10 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 $('lock').onclick = () => { canvas.focus(); canvas.requestPointerLock(); };
+// A menu closes when something else is clicked, or by Escape, as menus do.
+document.addEventListener('pointerdown', (e) => { for (const d of document.querySelectorAll('details[open]')) if (!d.contains(e.target)) d.open = false; });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') for (const d of document.querySelectorAll('details[open]')) d.open = false; });
+
 $('fullscreen').onclick = async () => {
   await document.querySelector('main').requestFullscreen();
   // Where supported, this lets shortcuts such as Alt+Tab and the GUI key reach the page instead of the local system.
@@ -491,20 +689,20 @@ const powerQuestions = {
   reset: 'Press the reset button',
   cycle: 'Switch the machine off with the power button, then on again',
 };
-for (const b of document.querySelectorAll('#keys button[data-power]')) {
+for (const b of document.querySelectorAll('#machine button[data-power]')) {
   b.onclick = () => {
     const action = b.dataset.power;
-    $('keys').open = false;
+    $('machine').open = false;
     // Waking sends nothing to the machine's keyboard, so it needs no control of it.
     if (action === 'wake') { session.sendControl({ t: 'power', tid: target.tid, action }); toast(`Wake sent to ${target.name}`); return; }
     if (powerQuestions[action] && !confirm(`${powerQuestions[action]}?\n\n${target.name} will lose whatever it has not saved.`)) return;
-    if (!controlling) session.sendControl({ t: 'control.request', tid: target.tid, force: true });
+    if (!takeControl()) return;
     // The server runs a power cycle to its end by itself, and only once the person has said yes.
     session.sendControl(action === 'cycle' ? { t: 'power', tid: target.tid, action, confirm: true } : { t: 'power', tid: target.tid, action });
   };
 }
 $('record').onclick = () => {
-  $('keys').open = false;
+  $('machine').open = false;
   session.sendControl({ t: 'record', tid: target.tid, on: !target.recording });
 };
 
@@ -524,7 +722,7 @@ $('clip').onclick = async () => {
   let text = '';
   try { text = await navigator.clipboard.readText(); } catch { toast('The browser did not allow reading the clipboard'); return; }
   if (!text) { toast('The clipboard has no text'); return; }
-  if (!controlling) session.sendControl({ t: 'control.request', tid: target.tid, force: true });
+  if (!takeControl()) return;
   session.sendControl({ t: 'clipboard.set', tid: target.tid, text });
   toast(`Sent ${text.length} characters to the target's clipboard`);
 };
@@ -535,7 +733,7 @@ $('paste').onclick = async () => {
   let text = '';
   try { text = await navigator.clipboard.readText(); } catch { /* permission denied: let the user paste into the box */ }
   $('pasteText').value = text;
-  $('pasteNote').textContent = `The text is typed key by key using the target's ${target.layout.toUpperCase()} keyboard layout.`;
+  $('pasteNote').textContent = `The text is typed key by key using the target's keyboard layout, ${layoutName(target.layout)}.`;
   $('pasteDialog').returnValue = '';                 // Escape leaves it untouched, so it must not still say "go" from last time
   $('pasteDialog').showModal();
 };
@@ -555,7 +753,7 @@ function onPasteResult(r) {
   const text = pendingPaste.text; pendingPaste = null;
   if (!target || target.tid !== r.tid) return;       // the target changed meanwhile: do not type it elsewhere
   if (r.unmappable.length && !confirm(`${r.unmappable.length} character(s) cannot be typed with the target's layout and will be skipped:\n\n${r.unmappable.join(' ')}\n\nType the rest?`)) return;
-  if (!controlling) session.sendControl({ t: 'control.request', tid: target.tid, force: true });
+  if (!takeControl()) return;
   session.sendControl({ t: 'paste', tid: target.tid, text, dryRun: false });
 }
 

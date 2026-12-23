@@ -77,6 +77,9 @@ public final class RemoteMachine {
     /// How long the picture must stand still before a screenshot is taken, and how long at most to wait for that.
     public var quietFor: TimeInterval = 0.35
     public var settleLimit: TimeInterval = 2
+    /// How long an action waits for a person to approve it before giving up. MCP clients commonly
+    /// give a tool a minute.
+    public var approvalWait: TimeInterval = 45
 
     private let lock = NSCondition()
     // Guarded by `lock`.
@@ -87,6 +90,8 @@ public final class RemoteMachine {
     private var holders = [Int: String]()
     private var errors = [ErrorInfo]()
     private var pasteResults = [PasteResult]()
+    private var accessStates = [AccessState]()
+    private var pongs = 0, pings = 0
     private var subscription: (tid: Int, display: String?)?
     private var stream: StreamInfo?
     private var image: CVPixelBuffer?
@@ -158,6 +163,8 @@ public final class RemoteMachine {
     private func welcomed(_ w: Welcome) {
         serverName = w.server; targets = w.targets; _phase = .ready
         takesRate = w.supports(ViewRate.feature)
+        takesCharacters = w.supports(InputEvent.keyCharFeature)
+        checksAccess = w.supports(AccessCheck.feature)
         for t in w.targets { if let h = t.controller { holders[t.tid] = h } }
     }
 
@@ -180,6 +187,8 @@ public final class RemoteMachine {
         case .streamEnd(let r):
             update { me in if me.stream?.tid == r.tid { me.stream = nil } }
         case .pasteResult(let r): update { $0.pasteResults.append(r) }
+        case .accessState(let a): update { $0.accessStates.append(a) }
+        case .pong: update { $0.pongs += 1 }
         case .error(let e): update { $0.errors.append(e) }
         default: break
         }
@@ -332,6 +341,59 @@ public final class RemoteMachine {
         lock.lock(); let now = holders[t.tid]; lock.unlock()
         throw ToolError(now.map { "\($0) is controlling \(current.name). Ask the user before taking over; pass take_control: true to do so." }
                         ?? "\(current.name) did not hand over control")
+    }
+
+    /// The server takes characters with keys, and finds them on the target's own layout.
+    private var takesCharacters = false
+    /// The server has app rules and answers `access.check`.
+    private var checksAccess = false
+
+    /// Ask whether this agent may type (or click at `point`) in the app that is there now. Where a
+    /// person has to approve it they are asked, and this waits for their answer for a while.
+    /// Nothing has been done on the target when it throws.
+    public func authorize(_ t: TargetInfo, at point: (x: UInt16, y: UInt16)? = nil) throws {
+        lock.lock(); let known = checksAccess, before = accessStates.count; lock.unlock()
+        guard known else { return }                         // an older server: it has no rules
+        let mark = errorMark
+        client.send(.accessCheck(AccessCheck(tid: t.tid, x: point.map { Int($0.x) }, y: point.map { Int($0.y) })))
+        touch()
+        _ = wait(5) { accessStates.count > before || errors.count > mark }
+        lock.lock(); let first = accessStates.count > before; lock.unlock()
+        if !first { throw ToolError("\(t.name) did not say whether this may be used\(errors(since: mark).last.map { ": \($0.message)" } ?? "")") }
+        _ = wait(approvalWait) { accessStates.last?.decision != "ask" || { if case .closed = _phase { return true }; return false }() }
+        lock.lock(); let state = accessStates.last!; accessStates.removeAll(); lock.unlock()
+        // The person may have taken a while: the stream and control are still wanted.
+        touch()
+        let app = state.app ?? "this machine"
+        switch state.decision {
+        case "allow": return
+        case "ask": throw ToolError("Nothing was done: using \(app) on \(t.name) needs approval, and nobody at \(name) has answered yet. Tell the user to look at \(name)'s screen, and try again once they have.")
+        default: throw ToolError("Nothing was done: \(state.reason ?? "\(app) may not be used"). Do not look for another way to do this in \(app); ask the user.")
+        }
+    }
+
+    /// Wait until the server has read everything sent so far, and throw if its app rules dropped any of it.
+    public func confirm(_ t: TargetInfo, since mark: Int) throws {
+        lock.lock(); let known = checksAccess; pings += 1; let id = pings, before = pongs; lock.unlock()
+        guard known else { return }
+        client.send(.ping(Ping(id: id, ts: Double(hostMicros()))))
+        _ = wait(2) { pongs > before }
+        if let e = errors(since: mark).last(where: { $0.code.hasPrefix("app_") }) {
+            throw ToolError("Only part of this was done on \(t.name): \(e.message). Take a screenshot to see how far it got.")
+        }
+    }
+    public var mark: Int { errorMark }
+
+    /// The events for one key combination: modifiers down, keys, and all up again. Keys that stand
+    /// for a character say which, so that "ctrl+z" is Z on any layout the target has.
+    func events(for chord: [UInt16]) -> [InputEvent] {
+        lock.lock(); let characters = takesCharacters; lock.unlock()
+        let shift = chord.contains { $0 == 0xE1 || $0 == 0xE5 }, alt = chord.contains { $0 == 0xE2 || $0 == 0xE6 }
+        let down = chord.map { u -> InputEvent in
+            guard characters, let c = KeyChord.characters[u] else { return .keyDown(usage: u) }
+            return .keyChar(usage: u, char: alt ? 0 : shift ? c.shifted : c.plain, base: c.plain)
+        }
+        return down + chord.reversed().map { .keyUp(usage: $0) }
     }
 
     /// Send input events in order, `gap` seconds apart.

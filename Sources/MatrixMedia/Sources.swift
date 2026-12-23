@@ -19,6 +19,13 @@ public protocol RateAdjustableSource: FrameSource {
     func setFrameRate(_ fps: Double)
 }
 
+/// A source whose picture can change size while it runs, and that notices. It keeps delivering the
+/// old size; whoever uses it builds it again.
+public protocol ResizingSource: FrameSource {
+    /// Called once, on any thread. Set before `start`.
+    var onResize: (() -> Void)? { get set }
+}
+
 /// A source that already knows how much of each picture changed, so the server need not compare
 /// every sample of every frame to find out (see `FrameChangeDetector`).
 public protocol ChangeReportingSource: FrameSource {

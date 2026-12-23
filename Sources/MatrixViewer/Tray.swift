@@ -81,7 +81,7 @@ final class TrayController: NSObject, NSMenuDelegate {
             if state(s) == .needsPermission || state(s) == .down { menu.addItem(action("Fix Sharing…", #selector(setup))) }
             let addresses = NSMenuItem(title: "Copy Address", action: nil, keyEquivalent: "")
             let sub = NSMenu()
-            for a in StatusWindow.addresses() {
+            for a in SharingService.addresses() {
                 let i = action("\(a.address)   \(a.label)", #selector(copyAddress(_:))); i.representedObject = a.address
                 sub.addItem(i)
             }
@@ -117,9 +117,8 @@ final class TrayController: NSObject, NSMenuDelegate {
         menu.addItem(connect)
 
         menu.addItem(.separator())
-        menu.addItem(action("Status…", #selector(status)))
         if SharingService.installed {
-            menu.addItem(action("Share This Mac…", #selector(setup)))
+            menu.addItem(action("Sharing…", #selector(status)))
             menu.addItem(action("Restart Sharing", #selector(restart)))
         }
         menu.addItem(.separator())

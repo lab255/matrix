@@ -1,4 +1,6 @@
 import AppKit
+import MatrixHID
+import MatrixProtocol
 
 /// The shortcuts macOS keeps for itself: ⌘Tab, ⌘Space, Mission Control and the Spaces keys, the
 /// screenshot keys, Force Quit. The window server acts on them before any app hears of them, so
@@ -25,5 +27,27 @@ enum SystemShortcuts {
             guard held != oldValue, let setMode, let connection else { return }
             if setMode(connection(), held ? disabled : enabled) != 0 { held = false }
         }
+    }
+}
+
+/// This Mac's own keyboard, as the picture's keys are read. One for the app: there is one keyboard,
+/// and an accent waiting for its letter belongs to it, not to a window.
+enum ThisKeyboard {
+    static var host = HostKeyboard(nil)
+    /// The layout as a table, for comparing with a target's.
+    private(set) static var layout: KeyboardLayout?
+    static let changed = Notification.Name("ThisKeyboardChanged")
+
+    /// Follow the layout chosen in macOS's menu bar.
+    static func watch() {
+        MacLayout.watch { source in
+            host = HostKeyboard(source); layout = MacLayout.layout(source)
+            NotificationCenter.default.post(name: changed, object: nil)
+        }
+    }
+
+    static func event(for e: NSEvent) -> InputEvent? {
+        let f = e.modifierFlags
+        return host.keyDown(e.keyCode, shift: f.contains(.shift), option: f.contains(.option), shortcut: !f.intersection([.command, .control]).isEmpty)
     }
 }

@@ -11,7 +11,7 @@ import MatrixClient
 /// it is being used (see `RemoteMachine`).
 public final class MatrixAgent {
     public let store: AgentStore
-    /// What servers see this agent as (their logs and Status window), with the kind "agent".
+    /// What servers see this agent as (their logs and Sharing window), with the kind "agent".
     public let clientName: String
     public static let defaultPort: UInt16 = 7341
     /// Replaceable for tests: how long discovery listens for servers on the network.
@@ -170,7 +170,8 @@ public final class MatrixAgent {
             bits.append(t.viewOnly == true ? "view only" : !t.hid ? "no keyboard/pointer" : t.hidReady ? "keyboard/pointer ready" : "keyboard/pointer not answering")
             if m.isControlling(t.tid) { bits.append("this agent is in control") } else if let c = t.controller { bits.append("controlled by \(c)") }
             if t.wake == true { bits.append("can be woken") }
-            bits.append("keyboard layout \(t.layout)")
+            bits.append("keyboard layout \(t.layout)\(t.layoutSource == "assumed" ? " (assumed)" : "")")
+            if let a = t.app { bits.append("showing \(a.name)" + (a.rule == "block" ? " (this agent may not use it)" : a.rule == "ask" ? " (needs a person's approval)" : "")) }
             return "- " + bits.joined(separator: "; ")
         }
         return "Targets:\n" + lines.joined(separator: "\n")
@@ -189,6 +190,9 @@ extension MatrixAgent {
     to you for submit_pairing_code). Then take a screenshot before acting, and again after acting to check \
     the result (or pass screenshot: true to an action). x and y are pixels of the latest screenshot of that \
     target and display. Type text with type_text, and use press_keys for shortcuts and special keys.
+
+    The owner of a machine can block apps for agents, or have a person approve each. An action there then \
+    fails and says so: wait for the approval, or ask the user; do not look for a way round it.
 
     These are other people's machines: do only what the user asked for, ask before anything destructive or \
     irreversible, and do not take control from someone else using the machine (take_control) without the \
@@ -232,7 +236,7 @@ extension MatrixAgent {
                 }.joined(separator: "\n"))
             },
             MCPTool(name: "pair_machine", title: "Pair with a Matrix server",
-                    description: "Pair this agent with a Matrix server, once per server. Either pass a pairing link the user gives you (matrix://…, made in Matrix's Status window or printed by the server), which pairs at once; or pass host (and port), and the server shows a six-digit code on its screen for the user to read out to you, to pass to submit_pairing_code.",
+                    description: "Pair this agent with a Matrix server, once per server. Either pass a pairing link the user gives you (matrix://…, made in Matrix under Sharing > Devices or printed by the server), which pairs at once; or pass host (and port), and the server shows a six-digit code on its screen for the user to read out to you, to pass to submit_pairing_code.",
                     properties: [
                         "link": ["type": "string", "description": "A pairing link: matrix://host:port?pk=…&token=…"],
                         "host": ["type": "string", "description": "Host name or address of the server (from discover_machines or the user)."],
@@ -268,6 +272,7 @@ extension MatrixAgent {
                     ]) { a, _ in a }, required: ["x", "y"], annotations: acts) { [unowned self] a in
                 try self.pointerAction(a) { m, t, space in
                     let p = ScreenshotSize.pointer(x: try a.required("x"), y: try a.required("y"), in: space)
+                    try m.authorize(t, at: p)
                     let mask: UInt8 = ["right": 2, "middle": 4][a.string("button") ?? "left"] ?? 1
                     let held = try a.string("modifiers").map(KeyChord.parse) ?? []
                     var events: [InputEvent] = [.mouseAbs(x: p.x, y: p.y)] + held.map { .keyDown(usage: $0) }
@@ -295,6 +300,7 @@ extension MatrixAgent {
                     let fx = try a.required("from_x"), fy = try a.required("from_y"), tx = try a.required("to_x"), ty = try a.required("to_y")
                     let mask: UInt8 = ["right": 2, "middle": 4][a.string("button") ?? "left"] ?? 1
                     let start = ScreenshotSize.pointer(x: fx, y: fy, in: space)
+                    try m.authorize(t, at: start)
                     var events: [InputEvent] = [.mouseAbs(x: start.x, y: start.y), .mouseButtons(mask: mask)]
                     // In steps, so that the target sees a drag rather than a jump.
                     for i in 1...12 {
@@ -316,6 +322,7 @@ extension MatrixAgent {
                 try self.pointerAction(a) { m, t, space in
                     let p = ScreenshotSize.pointer(x: try a.required("x"), y: try a.required("y"), in: space)
                     let n = min(max(a.int("amount") ?? 3, 1), 50)
+                    try m.authorize(t, at: p)
                     let (dy, dx): (Int16, Int16)
                     switch a.string("direction") {
                     case "up": (dy, dx) = (120, 0)
@@ -334,7 +341,10 @@ extension MatrixAgent {
                 guard let text = a["text"] as? String, !text.isEmpty else { throw ToolError("give the text to type") }
                 let (m, t, d) = try self.locate(a)
                 try m.ensureControl(t, take: a.bool("take_control") ?? false)
+                try m.authorize(t)
+                let mark = m.mark
                 let r = try m.type(text, on: t)
+                if r.cancelled { try m.confirm(t, since: mark) }
                 var said = "Typed \(r.typed) character\(r.typed == 1 ? "" : "s") on \(t.name)."
                 if r.cancelled { said += " Typing was stopped part-way (someone pressed a key or took control)." }
                 if !r.unmappable.isEmpty { said += " Skipped, as the \(t.layout) layout cannot type them: \(r.unmappable.joined(separator: " "))." }
@@ -352,9 +362,12 @@ extension MatrixAgent {
                 try m.ensureControl(t, take: a.bool("take_control") ?? false)
                 var events = [InputEvent]()
                 for _ in 0..<min(max(a.int("repeat") ?? 1, 1), 100) {
-                    for c in chords { events += c.map { .keyDown(usage: $0) } + c.reversed().map { .keyUp(usage: $0) } }
+                    for c in chords { events += m.events(for: c) }
                 }
+                try m.authorize(t)
+                let mark = m.mark
                 m.send(events, to: t, gap: 0.02)
+                try m.confirm(t, since: mark)
                 return try self.maybeShot("Pressed \(keys) on \(t.name).", m, t, d, a)
             },
             MCPTool(name: "wake_machine", title: "Wake a target",
@@ -427,7 +440,9 @@ extension MatrixAgent {
         let (m, t, d) = try locate(a)
         try m.ensureControl(t, take: a.bool("take_control") ?? false)
         try m.preparePointer(t, display: d)
+        let mark = m.mark
         try act(m, t, try m.coordinateSpace(t, display: d))
+        try m.confirm(t, since: mark)
         return try maybeShot("Done on \(t.name).", m, t, d, a)
     }
 

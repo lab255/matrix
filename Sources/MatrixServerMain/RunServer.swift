@@ -8,7 +8,7 @@ import MatrixHID
 
 /// matrix-server [--config file.json] [--state-dir dir] [--port n] [--host name] [--web-dir dir] [--tls-p12 file --tls-password pw]
 ///               [--relay wss://relay.example [--relay-secret s]]
-///               [--screen [--display n]] [--no-advertise] [--no-pairing-prompt]
+///               [--screen [--display n]] [--no-advertise] [--no-pairing-prompt] [--no-approval-prompt]
 ///               [--log file] [--list-devices] [--list-clients] [--unpair <key prefix or name>] [--bitrate n] [--calm]
 ///               [--client-recording]
 /// Without --config it serves one synthetic test-pattern target with a simulated HID bridge.
@@ -143,6 +143,10 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         server.advertise = !args.contains("--no-advertise")
         // Viewers that found this server on the network ask to pair; a person at this Mac answers.
         if !args.contains("--no-pairing-prompt") { server.approvePairing = PairingPrompt.ask }
+        // Apps that need a person's yes (apps.json): the person at this Mac is asked.
+        if !args.contains("--no-approval-prompt") { server.approveApp = ApprovalPrompt.ask }
+        // This Mac's own keyboard layout, for typing on it from a Mac or browser that has another.
+        server.watchLayout = { changed in MacLayout.watch { changed(MacLayout.layout($0)) } }
         let port = try server.start()
         print("targets: \(config.targets.map { t in "\(t.id) (\(t.sources.map(\.kind).joined(separator: ", ")))" }.joined(separator: ", "))")
         let recorded = config.targets.filter(\.record).map(\.id)
@@ -191,7 +195,7 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         print("pid \(ProcessInfo.processInfo.processIdentifier); send SIGUSR1 for new pairing links")
         signal(SIGHUP, SIG_IGN)
         let sighup = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
-        sighup.setEventHandler { server.reloadClients(); print("reloaded paired clients: \(store.allClients.count)") }
+        sighup.setEventHandler { server.reloadClients(); print("reloaded paired clients (\(store.allClients.count)) and app rules") }
         sighup.resume()
         signal(SIGUSR1, SIG_IGN)
         let sigusr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
@@ -201,10 +205,43 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         sigint.setEventHandler { server.stop(); exit(0) }
         sigint.resume()
-        dispatchMain()
+        // A run loop, not `dispatchMain`: macOS tells of a switched keyboard layout through it.
+        while true { RunLoop.main.run(mode: .default, before: .distantFuture) }
     } catch {
         print("failed to start: \(error)")
         exit(1)
+    }
+}
+
+/// Asks the person at this Mac whether a client may use an app that needs approval. Return, Esc
+/// and closing the alert all mean no.
+enum ApprovalPrompt {
+    static func ask(_ r: AppApprovalRequest, answered: @escaping (AppApprovalAnswer) -> Void) -> (() -> Void) {
+        let app = r.app?.name ?? "this machine", minutes = Int(r.minutes.rounded(.up))
+        var fields: [CFString: Any] = [
+            kCFUserNotificationAlertHeaderKey: "Allow “\(r.client)” to use \(app)?",
+            kCFUserNotificationAlertMessageKey: "It wants to type or click in \(app) on \(r.target).\n\nYou can change what is asked in Matrix, under Sharing > App Rules.",
+            kCFUserNotificationDefaultButtonTitleKey: "Don’t Allow",
+            kCFUserNotificationAlternateButtonTitleKey: minutes == 60 ? "Allow for 1 Hour" : "Allow for \(minutes) Minute\(minutes == 1 ? "" : "s")",
+        ]
+        // Without knowing the app there is nothing to write a rule about.
+        if r.app != nil { fields[kCFUserNotificationOtherButtonTitleKey] = "Always Allow" }
+        var error: Int32 = 0
+        guard let n = CFUserNotificationCreate(nil, 0, CFOptionFlags(kCFUserNotificationNoteAlertLevel), &error, fields as CFDictionary) else {
+            print("[server] cannot ask about \(app) (\(error)); refusing \(r.client)")
+            answered(.deny)
+            return {}
+        }
+        Thread.detachNewThread {
+            var response: CFOptionFlags = 0
+            guard CFUserNotificationReceiveResponse(n, 0, &response) == 0 else { answered(.deny); return }
+            switch response & 0x3 {
+            case CFOptionFlags(kCFUserNotificationAlternateResponse): answered(.allow)
+            case CFOptionFlags(kCFUserNotificationOtherResponse): answered(.always)
+            default: answered(.deny)
+            }
+        }
+        return { CFUserNotificationCancel(n) }
     }
 }
 

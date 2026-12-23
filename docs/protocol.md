@@ -160,7 +160,7 @@ the life of the connection.
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`), `pairToken`?, `pairRequest`?, `proveServer`? | Must be the first message. An unpaired client without a token may set `pairRequest: true`: the server then shows a random 6-digit code on its screen (system CSPRNG, new for each request, known only to the server) and answers `pair.prompt`; nothing else is accepted (or answered) until the client has proved it holds the code, over this session, with the passkey exchange below. A second request from the same client takes over the one on show, unless the exchange had started (then the code is spent and both are refused with `unauthorized`); one from another client meanwhile is `busy`. Every request that ends without a pairing (wrong code, cancelled, expired, or the client leaving) takes the code down and makes the next new request, from any client, wait: 2 s, 10 s, 1 min, 5 min, 15 min, then 1 h each time; until then requests get `error` `rate_limited`. A pairing resets it, as does a day without failures. The limit is server-wide because keys and addresses cost an attacker nothing. |
+| `hello` | `v` (1), `name`, `kind` (`native`, `web`, `probe`, `agent`), `pairToken`?, `pairRequest`?, `proveServer`? | Must be the first message. An unpaired client without a token may set `pairRequest: true`: the server then shows a random 6-digit code on its screen (system CSPRNG, new for each request, known only to the server) and answers `pair.prompt`; nothing else is accepted (or answered) until the client has proved it holds the code, over this session, with the passkey exchange below. A second request from the same client takes over the one on show, unless the exchange had started (then the code is spent and both are refused with `unauthorized`); one from another client meanwhile is `busy`. Every request that ends without a pairing (wrong code, cancelled, expired, or the client leaving) takes the code down and makes the next new request, from any client, wait: 2 s, 10 s, 1 min, 5 min, 15 min, then 1 h each time; until then requests get `error` `rate_limited`. A pairing resets it, as does a day without failures. The limit is server-wide because keys and addresses cost an attacker nothing. |
 | `pair.prompt` | `server` | Server to client: type in the code shown on `server`'s screen. |
 | `pair.commit` | `round`, `c` (hex) | Client to server, round `i` of 20: `c` = SHA-384(`matrix pair passkey v1` ‖ `h` ‖ client key ID ‖ server key ID ‖ `i` (1 byte) ‖ bit `i` of the typed code (1 byte) ‖ `n`), with `n` 32 fresh random bytes and `h` the handshake hash of this session. |
 | `pair.bit` | `round`, `bit` | Server to client: bit `round` of the code on its screen, sent only after that round's commitment. |
@@ -178,15 +178,19 @@ the life of the connection.
 | `audio.subscribe` | `tid` | Start audio for a target (independent of video). Fails with `no_audio` when the target object's `audio` is false. |
 | `audio.unsubscribe` | `tid` | Stop audio. Answered with `audio.end`. |
 | `video.ack` | `stream`, `seq` | Sent for every frame as it is received. The server measures how far behind the client is from these, and adapts bitrate and frame rate to it. |
+| `view.quality` | `tid`, `width`?, `height`?, `bitrate`?, `fixedSize`? | How good a picture this client wants. Only for servers with the feature `view.quality`. See [Picture quality](#picture-quality). |
+| `display.mode` | `tid`, `display`?, `mode`? (`width`, `height`, `hidpi`?) | Set a display of the target to one of its `modes`, or without `mode` back to its own. Only for servers with the feature `display.mode`. See [Display resolution](#display-resolution). |
 | `ping` | `id`, `ts` | Answered with `pong`. |
+| `access.check` | `tid`, `x`?, `y`? | May I type (without `x` and `y`), or click at that pointer position, now? Answered with `access.state`. If a person has to agree, asking this is what asks them. Only for servers with the feature `app.rules`. See [App rules](#app-rules). |
+| `layout.set` | `tid`, `layout`? | The keyboard layout the target's system is set to: one of `welcome.layouts`, or none to go back to the server's configuration. Refused with `error` `layout` for a target that reads its own. Only for servers with the feature `layout.set`. |
 
 ### Server to client
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `welcome` | `v`, `server`, `clientId`, `tenant`, `targets` | Sent once after a valid `hello`. A target whose video source the server is still opening is listed without `video`; a `target` message follows when it is known. |
+| `welcome` | `v`, `server`, `clientId`, `tenant`, `targets`, `features`?, `layouts`? | Sent once after a valid `hello`. `features` names the optional messages and events this server takes (`view.rate`, `input.keychar`, `app.rules`, `layout.set`, `view.quality`, `display.mode`); a client sends them to no other. `layouts` are the names `layout.set` accepts. A target whose video source the server is still opening is listed without `video`; a `target` message follows when it is known. |
 | `target` | a target object | A target changed (signal, HID state, a power cycle's progress, recording). Sent to every client that can see the target. |
-| `stream` | `tid`, `stream`, `codec`, `width`, `height`, `fps`, `display`? | Video for `tid` follows on the video channel with this stream number. `display` is the `id` of the display it shows. |
+| `stream` | `tid`, `stream`, `codec`, `width`, `height`, `fps`, `display`?, `reduced`? | Video for `tid` follows on the video channel with this stream number. `display` is the `id` of the display it shows. `reduced`: the picture is smaller than the client wants, because its path is slow. |
 | `stream.end` | `tid` | No more video for `tid`. |
 | `audio` | `tid`, `stream`, `codec` (`opus`), `sampleRate` (48000), `channels` (2) | Audio for `tid` follows on the audio channel with this stream number. |
 | `audio.end` | `tid` | No more audio for `tid`. |
@@ -194,8 +198,9 @@ the life of the connection.
 | `paste.result` | `tid`, `typed`, `unmappable`, `dryRun`, `cancelled` | Outcome of a paste. |
 | `leds` | `tid`, `leds` | Target keyboard LEDs: 1 Num Lock, 2 Caps Lock, 4 Scroll Lock. |
 | `clipboard` | `tid`, `text` | Text copied on the target, from the target-side daemon. Sent only to a client that held control of the target continuously from the text's first byte to its end; otherwise (nobody in control, or any change of controller during the text, including release and retake) the whole text is discarded and never sent later. |
+| `access.state` | `tid`, `decision` (`allow`, `ask`, `block`), `app`?, `reason`? | The answer to `access.check`. After `ask` a person has been asked, and another `access.state` follows with their answer. |
 | `pong` | `id`, `ts` (echo), `st` | `st` is the server clock in microseconds, the clock used by video timestamps. |
-| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `rate_limited`, `bad_code`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `no_wake`, `confirm`, `no_display`, `no_recording`, `recording_stopped`, `layout`, `busy`, `too_large`, `server_error`, `unexpected`. |
+| `error` | `code`, `message` | Codes: `unauthorized`, `version`, `expected_hello`, `bad_message`, `rate_limited`, `bad_code`, `no_target`, `no_signal`, `no_codec`, `no_control`, `hid_unavailable`, `no_daemon`, `no_audio`, `no_power`, `no_wake`, `confirm`, `no_display`, `no_recording`, `recording_stopped`, `layout`, `display_mode`, `app_blocked`, `app_approval`, `busy`, `too_large`, `server_error`, `unexpected`. |
 
 A target object: `tid`, `id`, `name`, `video`? (`width`, `height`, `fps`; absent without a signal),
 `hid`, `hidReady`, `controller`? (a `clientId`), `layout`, `daemon` (the clipboard daemon has been heard from), `audio` (the target has sound), `power` (its power and reset buttons can be pressed).
@@ -208,12 +213,14 @@ treat an absent one as "no" (or, for `displays`, as one display described by `vi
 | `wake`? | `power` with `wake` will work: the server knows the target's network address, or the target is the server's own Mac. |
 | `waking`? | The server has just woken the server Mac's own displays (asked to, or because a viewer started watching or the controller used the keyboard or pointer) and is waiting for a picture that has changed since. Absent once there is one, or after 8 s. |
 | `powerStep`? | A power cycle is running: `off` (the button is held), `wait`, or `on` (the button is pressed again). Absent when none is. |
-| `displays`? | The target's displays, in order: each `id`, `name`, `video`? (as above; absent without a signal) and `recording`?. `video` of the target is the first display's. |
+| `displays`? | The target's displays, in order: each `id`, `name`, `video`? (as above; absent without a signal), `recording`? and, where its resolution can be set, `modes`, `mode` and `modeChosen`? (see [Display resolution](#display-resolution)). `video` of the target is the first display's. |
 | `canRecord`? | `record` will work for this client: the server lets clients start and stop recordings, the target is not one it always records, and the client may do more than watch. |
 | `recording`? | At least one display of the target is being recorded. |
+| `layoutSource`? | How the server knows `layout`: `detected` (read from the target's own system; `layout` is then the name shown there), `configured`, `chosen` (with `layout.set`), or `assumed` (nobody has said). |
+| `app`? | The app on the target's screen: `id`? (bundle identifier), `name` and `rule` (`allow`, `ask`, `block`) for this client. Sent where the rules restrict the client. |
 | `viewOnly`? | This client may only watch the target (see [Input events](#input-events)). Absent for a client that may control it. |
 
-`canRecord` and `viewOnly` describe the client the message is sent to, so two clients can be sent
+`app`, `canRecord` and `viewOnly` describe the client the message is sent to, so two clients can be sent
 different target objects for the same target.
 
 Codecs: `hevc422` (HEVC Main 4:2:2 10), `hevc` (HEVC Main 4:2:0), `h264` (H.264 High 4:2:0).
@@ -246,11 +253,14 @@ The server times each frame from sending to its `video.ack`. Delay beyond the pa
 trip means frames are queueing somewhere, and the server responds in steps:
 
 1. It lowers the stream's bitrate to just under the rate the client is actually receiving at, and
-   raises it again in small steps once the delay has stayed low.
+   raises it again once the delay has stayed low: quickly up to nine tenths of the rate that last
+   gave trouble, then in growing steps.
 2. If the picture cannot be compressed that far, it encodes fewer frames per second.
-3. If the path's limit stays very low (under about 2.8 Mbit/s), it sends the picture at half the
-   width and height, announced by a new `stream` message with the new size, and tries the full
-   size again after the path has been clear for a while.
+3. If the path is too slow for the picture's size, it sends the picture smaller: at 3/4, 1/2 or
+   about 1/3 of its width and height. Each change is announced by a new `stream` message with the
+   new size and `reduced`. The size goes up again, a step at a time, when the bitrate the path
+   allows is enough for it; a size that did not hold is tried again later and later, up to two
+   minutes apart.
 4. If the client still falls more than 0.4 s behind, it stops sending to that client until the
    client has caught up, then resumes with a keyframe (flagged as a discontinuity).
 
@@ -259,7 +269,20 @@ a path that keeps up. Clients that never acknowledge are judged by the server's 
 Viewers of one codec share an encoder, so its bitrate follows the slowest of them. A single
 viewer that is far slower than all the others is instead moved to an encoder of its own: it
 receives a new `stream` message for the same target with a new stream number, and must switch to
-it (the first frame is a keyframe). Clients must therefore accept `stream` at any time, with a different size as well.
+it (the first frame is a keyframe). Once its path has kept up for 15 s it goes back to the shared one. Clients must therefore accept `stream` at any time, with a different size as well.
+
+### Picture quality
+
+`view.quality` says how good a picture a client wants of a target: at most `width` and `height`
+pixels (the display's picture is scaled down to fit, never up), at most `bitrate` bits per second,
+and with `fixedSize` no smaller size on a slow path, only fewer frames. Everything absent is
+automatic. It holds for the connection, may be sent before `subscribe`, and while watching is
+answered with a new `stream`. `reduced` in a `stream` message means smaller than this. Sending the
+same quality again has the server forget what it has learnt about the path and try the best at
+once. The frame rate is asked for with `view.rate`.
+
+Viewers wanting the same quality share an encoder. The server keeps a bounded number of encoders
+for qualities other than automatic.
 
 The server accepts control messages up to 1 MiB and input messages up to 64 bytes from clients,
 and nothing on the other channels; `paste` text is limited to 256 kB. Until a client has been
@@ -297,10 +320,17 @@ type u8 | tid u16 | fields
 | 6 | wheel | `dy i16`, `dx i16`: 1/120ths of a detent; positive is up and right |
 | 7 | consumer key | `usage u16` (consumer page), `down u8` |
 | 8 | release all | none |
+| 9 | key down, with its character | `usage u16`, `char u32`, `base u32`, `flags u8` (bit 0: a dead key). Only for servers with the feature `input.keychar`. |
 
-Keys are physical positions, so the client never needs to know the target's layout. Text entry
-that depends on the layout goes through `paste`, which the server maps using the target's
-configured layout.
+Types 1 and 2 are physical positions: what a key gives depends on the target's layout. With type 9
+the client also says what the key stands for on its own keyboard, and the server presses whatever
+gives the same on the target. `char` is the code point with the modifiers held (0 for none) and
+`base` the one without any (0 if not known). A dead key has its accent in `char` and flag bit 0;
+the key after it carries the composed character. The key goes up with type 2 and the usage it went
+down with, which the server matches to the key it pressed. With Ctrl or GUI held the key with the
+same letter is pressed (⌘Z is undo at both ends); where the target's layout is `assumed`, or has no
+such character, the position is used as it is. Modifiers are sent as types 1 and 2. Text of any
+length goes through `paste`, mapped with the same layout.
 
 When control of a target changes hands, the server releases every key and button on it first.
 
@@ -309,6 +339,22 @@ control: `control.request`, `paste`, `clipboard.set`, `power` (every action, `wa
 `record` are answered with `error` `no_control`, and its input is dropped like anyone's who is
 not the controller. The server tells such a client so, with `viewOnly` in each target object it
 is sent (and `canRecord` false), so that it need not offer what would be refused.
+
+## App rules
+
+A server may hold back input depending on the app it would reach (docs/running.md, "App rules").
+It checks the input itself, whatever the client does: typing against the app in front, clicks and
+scrolling against the app under the pointer. Input that is not allowed is dropped, with `error`
+`app_blocked`, or `app_approval` when a person at the server has been asked and has not answered;
+the errors are limited to one every few seconds, not one per event. Pointer movement, modifiers
+by themselves and everything being let go of always pass, so that nothing is left held down.
+`paste` is refused the same way, and stops if an app that is not allowed comes to the front.
+
+A client that acts by itself sends `access.check` first and waits for `allow`.
+
+A client's `kind` decides which rules it is under. It is the client's own claim: the rules guard
+against mistakes, not against a paired client that lies. `agent`, once claimed, stays with the
+client's key until the owner changes it.
 
 ## Displays
 
@@ -319,6 +365,20 @@ somebody watches it (or it is being recorded), so displays nobody looks at cost 
 
 `subscribe` without `display` shows the first, which is all a client that knows nothing of
 displays ever asks for; such a client keeps working unchanged.
+
+### Display resolution
+
+A display that can be set to other resolutions lists them as `modes` (each `width` and `height` in
+points, `hidpi` when a point is drawn with more than one pixel), with the present one as `mode`.
+This is so for a Mac that shares its own screen, and only in what is sent to clients that may
+control it. `display.mode` sets one. It changes the real display, for whoever sits at it too, so
+it is refused with `no_control` while another client is in control, and to clients of kind
+`agent`; `display_mode` says it could not be done. `modeChosen` is present while a client's choice
+is in force. The display goes back to its own resolution when that client has stopped watching it
+for 10 seconds, and when the server ends.
+
+A resolution changed at the Mac itself is picked up within a moment, and announced like any
+other change of size.
 
 An absolute pointer position is relative to the display the controller is subscribed to. What
 the server does with it depends on how the target is driven:

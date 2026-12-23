@@ -1,5 +1,7 @@
 import CoreGraphics
 import Foundation
+import MatrixProtocol
+import MatrixHID
 
 // The viewer's logic that needs no window: how long to wait before reconnecting, what counts as
 // a pairing code, and where the picture sits in its view. Kept free of AppKit and of the app's
@@ -72,6 +74,10 @@ struct VideoGeometry: Equatable {
     var mode = ScalingMode.fit
     /// The picture's size in pixels.
     var videoSize = CGSize(width: 1920, height: 1080)
+    /// The size of the screen the picture is of, in pixels, where it is known. A picture sent smaller
+    /// (a slow connection, or a quality chosen here) still takes the room of the real one at actual
+    /// size, rather than shrinking and growing with the connection.
+    var screenSize: CGSize?
     /// The view's size in points.
     var viewSize = CGSize.zero
     /// Screen pixels per point where the view is.
@@ -80,11 +86,18 @@ struct VideoGeometry: Equatable {
     /// left and from its top.
     var pan = CGPoint.zero
 
+    private var fullSize: CGSize {
+        guard let s = screenSize, s.width > videoSize.width, s.height > 0, videoSize.height > 0,
+              abs(s.width / s.height / (videoSize.width / videoSize.height) - 1) < 0.02 else { return videoSize }
+        return s
+    }
+
     /// The picture's size in points.
     var pictureSize: CGSize {
         switch mode {
         case .actual:
-            return CGSize(width: videoSize.width / max(backingScale, 1), height: videoSize.height / max(backingScale, 1))
+            let full = fullSize
+            return CGSize(width: full.width / max(backingScale, 1), height: full.height / max(backingScale, 1))
         case .fit:
             guard videoSize.width > 0, videoSize.height > 0, viewSize.width > 0, viewSize.height > 0 else { return .zero }
             let scale = min(viewSize.width / videoSize.width, viewSize.height / videoSize.height)
@@ -220,6 +233,8 @@ struct StreamStats: Equatable {
 
     var codec = ""
     var width = 0, height = 0
+    /// Smaller than was asked for, because the connection is slow.
+    var reduced = false
     var fps = 0
     /// Median and 95th-percentile delay from the target's screen to this one, in milliseconds.
     /// They keep their last values while the picture stands still (no frames, nothing to measure).
@@ -537,5 +552,117 @@ enum FrameRatePolicy {
         case (false, false), (true, true): return 30
         case (false, true): return 15
         }
+    }
+
+    /// The same with the most the person wants for this Mac (`PictureQuality.fps`).
+    static func wanted(inFront: Bool, lowPower: Bool, atMost: Int?) -> Double? {
+        [wanted(inFront: inFront, lowPower: lowPower), atMost.map(Double.init)].compactMap { $0 }.min()
+    }
+}
+
+/// How good a picture to ask a Mac for (see `ViewQuality`), as chosen here and kept with it.
+/// Nothing set is automatic: full size, less while the connection is slow.
+struct PictureQuality: Codable, Hashable {
+    /// The most lines, for a smaller picture than the screen's own.
+    var height: Int?
+    /// The most bits a second.
+    var bitrate: Int?
+    /// The most frames a second.
+    var fps: Int?
+    /// Keep the size when the connection is slow, and drop frames instead.
+    var keepsSize: Bool?
+
+    static let automatic = PictureQuality()
+    /// The simple choices. What each gives up is said where it is chosen.
+    static let presets: [(name: String, detail: String, quality: PictureQuality)] = [
+        ("Automatic", "Full size, reduced while the connection is slow.", automatic),
+        ("Sharpest", "Always full size. A slow connection drops frames instead.", PictureQuality(keepsSize: true)),
+        ("Smoothest", "Up to 720 lines, so that movement keeps up.", PictureQuality(height: 720)),
+        ("Low Data", "Up to 720 lines, 30 frames and 4 Mbit a second.", PictureQuality(height: 720, bitrate: 4_000_000, fps: 30)),
+    ]
+    var preset: (name: String, detail: String, quality: PictureQuality)? { Self.presets.first { $0.quality == self } }
+
+    static let bitrates = [20, 10, 5, 2].map { $0 * 1_000_000 }
+    static let frameRates = [60, 30, 15]
+
+    /// The heights worth offering for a screen: smaller than its own, and the one chosen in any case.
+    static func heights(below screen: Int?, chosen: Int?) -> [Int] {
+        var out = [2160, 1440, 1080, 720, 540].filter { $0 < (screen ?? .max) }
+        if let chosen, !out.contains(chosen) { out.append(chosen); out.sort(by: >) }
+        return out
+    }
+
+    /// "1280 × 720", as a screen of `size` comes out at `height` lines; "720 lines" if its size is not known.
+    static func sizeName(height: Int, of size: (width: Int, height: Int)?) -> String {
+        guard let size, size.height > 0 else { return "\(height) lines" }
+        let share = min(1, Double(height) / Double(size.height))
+        return "\(Int((Double(size.width) * share).rounded()) & ~1) × \(Int((Double(size.height) * share).rounded()) & ~1)"
+    }
+
+    /// What the server is asked for. The frame rate goes separately (see `FrameRatePolicy`).
+    func request(tid: Int) -> ViewQuality { ViewQuality(tid: tid, height: height, bitrate: bitrate, fixedSize: keepsSize) }
+}
+
+/// The resolution wanted of a shared Mac's own display while it is viewed here.
+enum DisplayWish: Equatable {
+    /// Whichever is nearest to the size of the window the picture is in.
+    case matchWindow
+    case mode(DisplayMode)
+
+    /// The resolution whose size and shape are nearest to a view of `size` points: a display of
+    /// 1440 × 900 points then looks the size it would if this Mac had it.
+    static func nearest(to size: CGSize, in modes: [DisplayMode]) -> DisplayMode? {
+        guard size.width >= 1, size.height >= 1 else { return nil }
+        func distance(_ m: DisplayMode) -> Double { abs(log(Double(m.width) / size.width)) + abs(log(Double(m.height) / size.height)) }
+        return modes.filter { $0.width > 0 && $0.height > 0 }.min { distance($0) < distance($1) }
+    }
+}
+
+/// Keyboard layouts as people know them; the server's names are short.
+enum LayoutName {
+    private static let known = ["us": "US", "uk": "British", "uk-windows": "British (Windows)", "de": "German", "fr": "French (Windows)", "fr-linux": "French (Linux)"]
+    static func title(_ name: String) -> String {
+        if let t = known[name] { return t }
+        if name.hasPrefix(MacLayout.prefix) {
+            // "Swedish-Pro", "SwissFrench" and "Spanish-ISO", with the words apart.
+            let short = name.dropFirst(MacLayout.prefix.count).replacingOccurrences(of: "-", with: " ")
+            return short.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression) + " (Mac)"
+        }
+        return (name as NSString).lastPathComponent
+    }
+}
+
+/// How this Mac's keyboard and a target's go together, and what to say about it.
+enum KeyboardMatch: Equatable {
+    /// Every key gives the same at both ends, or it cannot matter.
+    case same
+    /// They differ, and what is typed here is found on the target's keyboard.
+    case translated
+    /// They differ, and keys go by position because that was asked for (or the server cannot do better).
+    case positions
+    /// This keyboard is not a US one, and nobody has said what the target's is.
+    case unknown
+
+    /// - Parameters:
+    ///   - host: this Mac's layout; nil if macOS did not say.
+    ///   - target: the name the server gives the target's layout, and how it knows it.
+    ///   - translates: the server takes characters, and the person has not asked for positions.
+    static func state(host: KeyboardLayout?, target: String, source: String?, translates: Bool) -> KeyboardMatch {
+        guard let host else { return .same }
+        let differs: Bool
+        switch source {
+        // The target's own system named it, as this one does.
+        case "detected": differs = host.name != target && !(Layouts.all[target].map { sameKeys(host, $0) } ?? false)
+        case "configured", "chosen": differs = !(Layouts.all[target].map { sameKeys(host, $0) } ?? (target == MacLayout.prefix + host.name))
+        // Most machines are set to US, and most people with another keyboard know it when they are not.
+        default: return sameKeys(host, Layouts.us) ? .same : .unknown
+        }
+        return !differs ? .same : translates ? .translated : .positions
+    }
+
+    /// Letters, digits and the punctuation of plain text are on the same keys. (What Option or
+    /// AltGr give is left out: PCs and Macs always differ there.)
+    static func sameKeys(_ a: KeyboardLayout, _ b: KeyboardLayout) -> Bool {
+        "abcdefghijklmnopqrstuvwxyz0123456789.,-/;'\"?!:_()".allSatisfy { a.chords(for: $0) == b.chords(for: $0) }
     }
 }

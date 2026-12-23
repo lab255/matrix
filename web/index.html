@@ -18,7 +18,7 @@
   <button id="paste" hidden title="Type the clipboard's text on the target">Type clipboard</button>
   <button id="clip" hidden title="Put your clipboard's text on the target's clipboard. Needs the Matrix daemon running on the target.">Send clipboard</button>
   <details id="keys" hidden>
-    <summary>Send keys</summary>
+    <summary>Keyboard</summary>
     <menu>
       <li><button data-keys="ctrl,alt,del">Ctrl+Alt+Delete</button></li>
       <li><button data-keys="alt,tab">Alt+Tab</button></li>
@@ -29,16 +29,37 @@
       <li><button data-keys="ctrl,shift,esc">Ctrl+Shift+Esc</button></li>
       <li><button data-keys="esc">Escape</button></li>
       <li><button data-keys="printScreen">Print Screen</button></li>
-      <li class="power" hidden><hr></li>
+      <li><hr></li>
+      <li id="layoutRow" hidden><label>Target’s keyboard layout <select id="layout"></select></label></li>
+      <li id="positionsRow" hidden><label title="For games, and anything else that goes by where a key is. Otherwise you get the characters marked on your own keyboard."><input type="checkbox" id="positions"> Press the key in the same place</label></li>
+    </menu>
+  </details>
+  <details id="picture" hidden>
+    <summary>Picture</summary>
+    <menu>
+      <li id="reduced" hidden><p></p><button id="retry">Try full quality now</button></li>
+      <li><label>Quality <select id="preset"></select></label></li>
+      <li><p id="presetNote"></p></li>
+      <li><hr></li>
+      <li><label>Resolution <select id="height"></select></label></li>
+      <li><label>Data rate <select id="bitrate"></select></label></li>
+      <li><label>Frame rate <select id="fps"></select></label></li>
+      <li><label title="A slow connection drops frames instead."><input type="checkbox" id="keepSize"> Keep resolution on a slow connection</label></li>
+      <li class="mode" hidden><hr></li>
+      <li class="mode" hidden><label title="Changes the target's own screen while you watch it. It goes back when you leave.">Display <select id="mode"></select></label></li>
+    </menu>
+  </details>
+  <details id="machine" hidden>
+    <summary>Machine</summary>
+    <menu>
+      <li class="wake" hidden><button data-power="wake">Wake</button></li>
+      <li class="record" hidden><button id="record">Start recording</button></li>
+      <li class="power divide" hidden><hr></li>
       <li class="power" hidden><button data-power="press">Press power button</button></li>
       <li class="power" hidden><button data-power="hold">Hold power button (force off)…</button></li>
       <li class="power" hidden><button data-power="reset">Press reset button…</button></li>
       <li class="power" hidden><button data-power="cycle">Power cycle (off, then on)…</button></li>
       <li class="cycling" hidden><button data-power="cancel">Cancel power cycle</button></li>
-      <li class="wake" hidden><hr></li>
-      <li class="wake" hidden><button data-power="wake">Wake</button></li>
-      <li class="record" hidden><hr></li>
-      <li class="record" hidden><button id="record">Start recording</button></li>
     </menu>
   </details>
   <button id="audio" hidden title="Play the target's sound">Sound</button>

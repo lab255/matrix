@@ -21,7 +21,7 @@ let package = Package(
         .testTarget(name: "MatrixUpdateTests", dependencies: ["MatrixUpdate"]),
         .executableTarget(name: "MatrixViewer", dependencies: ["MatrixUpdate", "MatrixServerMain", "MatrixServerCore", "MatrixClient", "MatrixMedia", "MatrixHID", "MatrixProtocol", "MatrixCrypto", "MatrixTransport"]),
         .testTarget(name: "MatrixViewerTests", dependencies: ["MatrixViewer"]),
-        .target(name: "MatrixAgent", dependencies: ["MatrixClient", "MatrixMedia", "MatrixProtocol", "MatrixCrypto", "MatrixTransport"]),
+        .target(name: "MatrixAgent", dependencies: ["MatrixHID", "MatrixClient", "MatrixMedia", "MatrixProtocol", "MatrixCrypto", "MatrixTransport"]),
         .executableTarget(name: "matrix-mcp", dependencies: ["MatrixAgent"]),
         .testTarget(name: "MatrixAgentTests", dependencies: ["MatrixAgent", "MatrixServerCore", "MatrixClient", "MatrixMedia", "MatrixHID", "MatrixProtocol"]),
         .executableTarget(name: "matrix-vectors", dependencies: ["MatrixHID", "MatrixProtocol"]),

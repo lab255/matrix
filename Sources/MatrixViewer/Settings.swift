@@ -25,6 +25,14 @@ struct ViewerSettings: Codable, Equatable {
     /// While a target has the keyboard, the shortcuts macOS keeps for itself (⌘Tab, ⌘Space,
     /// Mission Control, screenshots) go to the target too (see `SystemShortcuts`).
     var systemShortcuts = true
+    /// What a key means to a target whose keyboard layout differs from this Mac's.
+    enum Keys: String, Codable {
+        /// The character it types here.
+        case characters
+        /// The key in the same place, whatever that types there.
+        case positions
+    }
+    var keys = Keys.characters
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -36,6 +44,7 @@ struct ViewerSettings: Codable, Equatable {
         confirmQuit = (try? c.decodeIfPresent(Bool.self, forKey: .confirmQuit)) ?? true
         screenshotFolder = try? c.decodeIfPresent(String.self, forKey: .screenshotFolder)
         systemShortcuts = (try? c.decodeIfPresent(Bool.self, forKey: .systemShortcuts)) ?? true
+        keys = (try? c.decodeIfPresent(Keys.self, forKey: .keys)) ?? .characters
     }
 
     static let changed = Notification.Name("ViewerSettingsChanged")
@@ -67,52 +76,72 @@ final class SettingsWindow: NSObject {
     private let screenshotsPopup = NSPopUpButton()
     private let systemShortcuts = NSButton(checkboxWithTitle: "Send ⌘Tab, ⌘Space and other macOS shortcuts to the target", target: nil, action: nil)
 
-    func show() {
+    private var keysButtons = [NSButton]()
+    private let thisKeyboard = NSTextField(labelWithString: "")
+    private let tabs = NSTabViewController()
+
+    /// - Parameter pane: 0 General, 1 Keyboard, 2 Updates; nil for the one last open.
+    func show(pane: Int? = nil) {
         refresh()
+        if let pane { tabs.selectedTabViewItemIndex = pane }
         if !window.isVisible { window.center() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 560), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        w.title = "Settings"
-        w.isReleasedWhenClosed = false
-
         let sidebar = NSButton(radioButtonWithTitle: "In one window, listed in its sidebar", target: self, action: #selector(layoutChanged(_:)))
         let windows = NSButton(radioButtonWithTitle: "Each in a window of its own", target: self, action: #selector(layoutChanged(_:)))
         sidebar.tag = 0; windows.tag = 1
         layoutButtons = [sidebar, windows]
-        let layoutHint = hint("Either way, ⌘` moves to the next open Mac.")
-        let layoutColumn = NSStackView(views: [sidebar, windows, layoutHint])
-        layoutColumn.orientation = .vertical; layoutColumn.alignment = .leading; layoutColumn.spacing = 6
 
         tabsPopup.removeAllItems()
         tabsPopup.addItems(withTitles: ["Tabs along the top", "Tabs along the bottom", "No tabs"])
         tabsPopup.target = self; tabsPopup.action = #selector(tabsChanged)
-        let tabsHint = hint("The sidebar hides in full screen; these tabs switch between Home and the open Macs.")
-        let tabsColumn = NSStackView(views: [tabsPopup, tabsHint])
-        tabsColumn.orientation = .vertical; tabsColumn.alignment = .leading; tabsColumn.spacing = 6
 
         reopen.target = self; reopen.action = #selector(reopenChanged)
         confirmQuit.target = self; confirmQuit.action = #selector(confirmQuitChanged)
         systemShortcuts.target = self; systemShortcuts.action = #selector(systemShortcutsChanged)
-        let shortcutsHint = hint("While you control a target. Press and release ⌃⌥⌘ to have them back on this Mac.")
-        let shortcutsColumn = NSStackView(views: [systemShortcuts, shortcutsHint])
-        shortcutsColumn.orientation = .vertical; shortcutsColumn.alignment = .leading; shortcutsColumn.spacing = 6
-
         screenshotsPopup.target = self; screenshotsPopup.action = #selector(screenshotsChanged)
         screenshotsPopup.setAccessibilityLabel("Save screenshots to")
 
-        let grid = NSGridView(views: [
-            [label("Open Macs:"), layoutColumn],
-            [label("In full screen:"), tabsColumn],
-            [label("Keyboard:"), shortcutsColumn],
+        let characters = NSButton(radioButtonWithTitle: "Type what this Mac’s keyboard types", target: self, action: #selector(keysChanged(_:)))
+        let positions = NSButton(radioButtonWithTitle: "Press the key in the same place", target: self, action: #selector(keysChanged(_:)))
+        characters.tag = 0; positions.tag = 1
+        keysButtons = [characters, positions]
+
+        tabs.tabStyle = .toolbar
+        add("General", "gearshape", [
+            [label("Open Macs:"), column([sidebar, windows, hint("Either way, ⌘` moves to the next open Mac.")])],
+            [label("In full screen:"), column([tabsPopup, hint("The sidebar hides in full screen; these tabs switch between Home and the open Macs.")])],
             [label("At launch:"), reopen],
             [label("When quitting:"), confirmQuit],
             [label("Save screenshots to:"), screenshotsPopup],
-            [label("Updates:"), MainActor.assumeIsolated { UpdateController.shared.settingsColumn() }],
         ])
+        add("Keyboard", "keyboard", [
+            [label("This Mac’s keyboard:"), thisKeyboard],
+            [label("Where layouts differ:"), column([
+                characters, hint("Letters, symbols and shortcuts come out as they are marked on your keyboard, whatever the target’s layout. Choose a target’s layout under Target > Keyboard Layout if Matrix cannot tell it."),
+                positions, hint("For games, and anything else that goes by where a key is.")])],
+            [label("Shortcuts:"), column([systemShortcuts, hint("While you control a target. Press and release ⌃⌥⌘ to have them back on this Mac.")])],
+        ])
+        add("Updates", "arrow.down.circle", [[label("Updates:"), MainActor.assumeIsolated { UpdateController.shared.settingsColumn() }]])
+
+        let w = NSWindow(contentViewController: tabs)
+        w.styleMask = [.titled, .closable]
+        w.toolbarStyle = .preference
+        w.isReleasedWhenClosed = false
+        // The menu bar can change a setting while this is open (Control > Send System Shortcuts).
+        for name in [ViewerSettings.changed, ThisKeyboard.changed] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if self?.window.isVisible == true { self?.refresh() }
+            }
+        }
+        return w
+    }
+
+    private func add(_ title: String, _ symbol: String, _ rows: [[NSView]]) {
+        let grid = NSGridView(views: rows)
         grid.rowSpacing = 18; grid.columnSpacing = 12
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
@@ -123,17 +152,24 @@ final class SettingsWindow: NSObject {
             grid.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
             grid.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
             grid.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -24),
-            grid.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -24),
-            layoutHint.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
-            tabsHint.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
-            shortcutsHint.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
+            grid.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24),
+            content.widthAnchor.constraint(equalToConstant: 540),
         ])
-        w.contentView = content
-        // The menu bar can change a setting while this is open (Control > Send System Shortcuts).
-        NotificationCenter.default.addObserver(forName: ViewerSettings.changed, object: nil, queue: .main) { [weak self] _ in
-            if self?.window.isVisible == true { self?.refresh() }
+        let pane = NSViewController(); pane.view = content; pane.title = title
+        content.layoutSubtreeIfNeeded()
+        pane.preferredContentSize = content.fittingSize
+        let item = NSTabViewItem(viewController: pane)
+        item.label = title; item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        tabs.addTabViewItem(item)
+    }
+
+    private func column(_ views: [NSView]) -> NSView {
+        let s = NSStackView(views: views); s.orientation = .vertical; s.alignment = .leading; s.spacing = 6
+        for v in views where (v as? NSTextField)?.maximumNumberOfLines == 0 {
+            v.widthAnchor.constraint(lessThanOrEqualToConstant: 330).isActive = true
+            (v as? NSTextField)?.preferredMaxLayoutWidth = 330
         }
-        return w
+        return s
     }
 
     private func label(_ text: String) -> NSTextField { NSTextField(labelWithString: text) }
@@ -151,6 +187,8 @@ final class SettingsWindow: NSObject {
         reopen.state = s.reopenAtLaunch ? .on : .off
         confirmQuit.state = s.confirmQuit ? .on : .off
         systemShortcuts.state = s.systemShortcuts ? .on : .off
+        for b in keysButtons { b.state = (b.tag == 0) == (s.keys == .characters) ? .on : .off }
+        thisKeyboard.stringValue = ThisKeyboard.layout?.name ?? "Not known"
         // The folder in use, the Desktop if that is another, and a way to choose.
         screenshotsPopup.removeAllItems()
         let folder = Screenshot.folder
@@ -186,6 +224,10 @@ final class SettingsWindow: NSObject {
 
     @objc private func layoutChanged(_ sender: NSButton) {
         ViewerSettings.current.layout = sender.tag == 0 ? .sidebar : .windows
+        refresh()
+    }
+    @objc private func keysChanged(_ sender: NSButton) {
+        ViewerSettings.current.keys = sender.tag == 0 ? .characters : .positions
         refresh()
     }
     @objc private func tabsChanged() {

@@ -56,6 +56,10 @@ struct SavedServer: Codable, Equatable {
     var favorite: Bool?
     /// How its picture was last scaled (View menu); nil for fitted to the window.
     var scaling: ScalingMode?
+    /// How good a picture to ask it for; nil for automatic.
+    var quality: PictureQuality?
+    /// Set its display to the size of the window here while it is viewed.
+    var matchesWindow: Bool?
 
     var hosts: [String] { [host] + (otherHosts ?? []).filter { $0 != host } }
     /// Saved under a generation-1 (X25519) key: it has to be paired again.
@@ -88,6 +92,8 @@ func rememberServer(_ server: SavedServer) {
         if server.name == nil { server.name = old.name }
         if server.favorite == nil { server.favorite = old.favorite }
         if server.scaling == nil { server.scaling = old.scaling }
+        if server.quality == nil { server.quality = old.quality }
+        if server.matchesWindow == nil { server.matchesWindow = old.matchesWindow }
     }
     // A Mac paired again after the post-quantum update replaces its old entry (matched by address).
     let mine = Set(server.hosts.map { $0.lowercased() })
@@ -131,6 +137,16 @@ func restoreServer(_ server: SavedServer) {
 /// Remember how a saved Mac's picture is scaled.
 func saveScaling(key: String, _ mode: ScalingMode) {
     saveServers(loadSavedServers().map { var s = $0; if s.serverKey == key { s.scaling = mode == .fit ? nil : mode }; return s })
+}
+
+/// Remember how good a picture to ask a saved Mac for.
+func saveQuality(key: String, _ quality: PictureQuality) {
+    saveServers(loadSavedServers().map { var s = $0; if s.serverKey == key { s.quality = quality == .automatic ? nil : quality }; return s })
+}
+
+/// Remember whether a saved Mac's display follows the window here.
+func saveMatchesWindow(key: String, _ on: Bool) {
+    saveServers(loadSavedServers().map { var s = $0; if s.serverKey == key { s.matchesWindow = on ? true : nil }; return s })
 }
 
 extension SavedServer {
@@ -254,12 +270,18 @@ final class VideoView: NSView {
         get { geometry.videoSize }
         set { if newValue != geometry.videoSize { geometry.videoSize = newValue; needsLayout = true; onGeometryChanged?() } }
     }
+    var screenSize: CGSize? {
+        get { geometry.screenSize }
+        set { if newValue != geometry.screenSize { geometry.screenSize = newValue; needsLayout = true } }
+    }
     /// Fitted to the view, or at actual size (and then panned where it is larger than the view).
     var scaling: ScalingMode {
         get { geometry.mode }
         set { if newValue != geometry.mode { geometry.mode = newValue; geometry.pan = .zero; needsLayout = true } }
     }
     var onGeometryChanged: (() -> Void)?
+    /// The view itself has another size (its window was resized, say).
+    var onResized: (() -> Void)?
     var onKey: ((UInt16, Bool) -> Void)?
     var onPointer: ((UInt16, UInt16) -> Void)?
     var onButtons: ((UInt8) -> Void)?
@@ -320,7 +342,7 @@ final class VideoView: NSView {
 
     override func layout() {
         super.layout()
-        geometry.viewSize = bounds.size
+        if geometry.viewSize != bounds.size { geometry.viewSize = bounds.size; onResized?() }
         geometry.backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         geometry.pan = geometry.clampedPan
         CATransaction.begin(); CATransaction.setDisableActions(true)
@@ -361,13 +383,20 @@ final class VideoView: NSView {
     override func mouseEntered(with e: NSEvent) { track(e) }
     override func mouseExited(with e: NSEvent) { track(nil) }
 
-    // Keyboard: physical keys, never characters.
+    /// The event for a key that says which character it stands for, where the server can use that
+    /// (see `KeyTranslator`); nil to send the position alone.
+    var keyEvent: ((NSEvent) -> InputEvent?)?
+    var onKeyEvent: ((InputEvent) -> Void)?
+
+    // Keyboard: physical keys, with what they type here added to them.
     override func keyDown(with e: NSEvent) {
         // Esc on its own is offered to the viewer first (it stops a paste being typed).
         if e.keyCode == 0x35, !e.isARepeat, e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
            onCancelKey?() == true { return }
         if !e.modifierFlags.intersection(VideoView.escapeChord).isEmpty { escapeArmed = false; escapeSpoilt = true }
-        if !e.isARepeat, let u = KeyMaps.macVirtualKey[e.keyCode] { heldKeys.insert(u); onKey?(u, true) }
+        guard !e.isARepeat, let u = KeyMaps.macVirtualKey[e.keyCode] else { return }
+        heldKeys.insert(u)
+        if let event = keyEvent?(e) { onKeyEvent?(event) } else { onKey?(u, true) }
     }
     override func keyUp(with e: NSEvent) {
         if let u = KeyMaps.macVirtualKey[e.keyCode], heldKeys.remove(u) != nil { onKey?(u, false) }
@@ -498,7 +527,7 @@ final class VideoView: NSView {
 }
 
 /// The app: the main window (Home and the Macs open in it), any windows of their own for Macs
-/// (see Settings), Status, Share This Mac, the menu bar icon, the main menu, and the open
+/// (see Settings), Sharing, Share This Mac, the menu bar icon, the main menu, and the open
 /// connections, one `ViewerSession` per Mac.
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     /// Open connections, in the order they were opened (including ones not let in yet).
@@ -512,7 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// Every window showing Macs: the main one, and one per Mac opened in a window of its own.
     private(set) var workspaces = [Workspace]()
     let setup = SetupWizard()
-    let status = StatusWindow()
+    let sharing = SharingWindow()
     let settings = SettingsWindow()
     let tray = TrayController()
     /// Started at login for the menu bar icon only (`--tray`); windows open when asked for.
@@ -542,13 +571,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // Updates: the new version reports in to the relaunch helper; checks are not made in test runs.
         UpdateController.shared.start(app: self, automatic: opt("exit-after") == nil && opt("snapshot") == nil)
         home.onChoose = { [weak self] choice in self?.choose(choice) }
-        home.onShareThisMac = { [weak self] in self?.status.show() }
         home.onCode = { [weak self] typed in self?.pickerSession?.submitCode(typed) }
         home.onCancel = { [weak self] in self?.cancelPending() }
         home.onChange = { [weak self] in self?.workspaces.forEach { $0.savedChanged() } }
-        status.onShowSetup = { [weak self] in self?.setup.show() }
-        status.onConnectElsewhere = { [weak self] in self?.showPicker() }
-        tray.onStatus = { [weak self] in self?.bringForward(); self?.status.show() }
+        sharing.onShowSetup = { [weak self] in self?.setup.show() }
+        ThisKeyboard.watch()
+        tray.onStatus = { [weak self] in self?.bringForward(); self?.sharing.show() }
         tray.onSetup = { [weak self] in self?.bringForward(); self?.setup.show() }
         tray.onPicker = { [weak self] in self?.bringForward(); self?.showPicker() }
         tray.onConnect = { [weak self] saved in self?.bringForward(); self?.choose(.saved(saved)) }
@@ -596,7 +624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if args.contains("--setup") {
             setup.show()                                 // opened by the installer: only the permissions window
         } else if args.contains("--status") {
-            status.show()
+            sharing.show()
         } else if let link = opt("link") {
             guard let o = MatrixClient.Options(link: link, name: clientName, kind: "native", identity: identity) else {
                 fatal("The pairing link is not valid.", "Use the complete link printed by matrix-server.")
@@ -619,12 +647,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Test hook (`--snapshot <png> [--snapshot-after <seconds>]`): the main window as it is drawn,
     /// written to a file, and then quit. For looking at a layout without a screen recording.
+    private var previewWindow: NSWindow?
     private func snapshot(to path: String) {
         let delay = opt("snapshot-after").flatMap(Double.init) ?? 2
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in
             // `--snapshot window`: print the window's number for `screencapture -l`, which also draws the sidebar's glass.
-            if path == "window" { print("window: \(main.window.windowNumber)"); return }
-            guard let view = main.window.contentView?.superview ?? main.window.contentView,
+            if path == "window" { print("window: \((previewWindow ?? main.window).windowNumber)"); return }
+            // A popover is a window of its own: with one open, it is what is being looked at.
+            let popover = main.window.childWindows?.first { $0.isVisible && $0.className.contains("Popover") }
+            let window = previewWindow ?? popover ?? main.window
+            guard let view = window.contentView?.superview ?? window.contentView,
                   let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
             view.cacheDisplay(in: view.bounds, to: rep)
             let ok = (try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))) != nil
@@ -635,8 +667,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// Test hook (`--preview progress|code|pairing|error|security|favourite`): Home's banner in one
     /// of its states, which otherwise take a second Mac and a failed pairing to see, or the page
     /// of the first favourite.
+    /// `sharing-overview|sharing-devices|sharing-rules|sharing-agents` and `settings-general|settings-keyboard|settings-updates`
+    /// show that window, and `--snapshot` is then of it.
     private func preview(_ state: String) {
         let name = "Studio Mac"
+        if let i = ["overview", "devices", "rules", "agents"].firstIndex(where: { state == "sharing-\($0)" }) {
+            sharing.show(SharingWindow.Pane(rawValue: i)); previewWindow = sharing.window; return
+        }
+        if let i = ["general", "keyboard", "updates"].firstIndex(where: { state == "settings-\($0)" }) {
+            settings.show(pane: i); previewWindow = settings.window; return
+        }
         switch state {
         case "favourite": if let f = home.favorites.first { main.select(.favorite(f.serverKey), focus: false) }
         case "progress": home.showProgress("Connecting to \(name)…")
@@ -662,12 +702,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     /// Test hooks that act on the first open Mac once it shows a picture, to look at (or check) what
-    /// otherwise takes a hand on the mouse: `--preview live-quality|live-control|live-record|live-display|live-cycle|
+    /// otherwise takes a hand on the mouse: `--preview live-quality|live-advanced|live-menus|live-control|live-record|live-display|live-cycle|
     /// live-force-off|live-press|live-select|live-screenshot|live-ocr`. The last two print what they did.
     private func previewLive(_ state: String, _ s: ViewerSession) {
         switch state {
         case "tabs": s.workspace?.savedChanged()
         case "live-quality": s.workspace?.showQuality(nil)
+        case "live-advanced": s.setQuality(PictureQuality(height: 720, bitrate: 10_000_000)); s.workspace?.showQuality(nil)
+        case "live-menus":
+            // The menus that are filled in as they open, as text.
+            func show(_ menu: NSMenu, _ indent: String) {
+                for i in menu.items where !i.isSeparatorItem { print("menu: \(indent)\(i.state == .on ? "✓" : "-") \(i.title)\(i.isEnabled ? "" : " (off)")"); if let sub = i.submenu { show(sub, indent + "  ") } }
+            }
+            let quality = NSMenu(), display = NSMenu()
+            ViewerMenus.quality(into: quality, of: s); ViewerMenus.displayResolution(into: display, of: s)
+            show(quality, ""); show(display, "display ")
         case "live-control": s.takeControl(); s.setAudio(true)
         case "live-record": s.toggleRecording()
         case "live-display": if s.displays.count > 1 { s.showDisplay(s.displays[1].id) }
@@ -701,7 +750,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// What a launch without arguments shows: the main window, with the Macs already open (or, at
     /// launch, the ones open when Matrix last quit) and otherwise Home. A Mac that shares its screen
-    /// and has never viewed another gets its Status too.
+    /// and has never viewed another gets its Sharing window too.
     func openMain() {
         bringForward()
         main.window.makeKeyAndOrderFront(nil)
@@ -709,7 +758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if !sessions.isEmpty { return }
         if !reopenLast() {
             home.clearBanner()
-            if SharingService.installed && home.saved.isEmpty { status.show() }
+            if SharingService.installed && home.saved.isEmpty { sharing.show() }
         }
     }
 
@@ -771,7 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func dropToMenuBarIfIdle() {
         guard tray.isInstalled else { return }
-        let open = workspaces.contains { $0.window.isVisible } || [setup.window, status.window, settings.window].contains { $0?.isVisible == true }
+        let open = workspaces.contains { $0.window.isVisible } || [setup.window, sharing.window, settings.window].contains { $0?.isVisible == true }
         if !open { NSApp.setActivationPolicy(.accessory) }
     }
 
@@ -834,7 +883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             // Typed by hand, for a server Bonjour cannot see (across a VPN). Its key is learnt in the
             // handshake and pinned once the code shown on that Mac is accepted. Servers usually have TLS
             // for browsers, so that is tried first and plain WebSocket after it.
-            guard let a = parseAddress(address) else { home.showNote("Enter a pairing link, or an address such as eliots-mac-mini, 100.76.99.111 or host:7341."); return }
+            guard let a = parseAddress(address) else { home.showNote("Enter a pairing link, or an address such as mac-mini.local, 192.168.1.20 or host:7341."); return }
             o = .init(host: a.host, port: a.port, name: clientName, kind: "native", identity: identity, tls: true)
             o.pairRequest = true
             var plain = o; plain.tls = false
@@ -1010,7 +1059,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc func showSetup() { setup.show() }
-    @objc func showStatus() { status.show() }
+    @objc func showSharing() { SharingService.installed ? sharing.show() : sharing.show(.overview) }
     @objc func showSettings() { settings.show() }
     /// Connect to a Mac… (⌘K): Home, with the address field ready.
     @objc func showPicker() { sessionsChanged(); showHome(); home.focusAddress() }
@@ -1088,8 +1137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         app.submenu!.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         app.submenu!.addItem(.separator())
         app.submenu!.addItem(withTitle: "Connect to a Mac…", action: #selector(showPicker), keyEquivalent: "k")
-        app.submenu!.addItem(withTitle: "Status", action: #selector(showStatus), keyEquivalent: "i")
-        app.submenu!.addItem(withTitle: "Share This Mac…", action: #selector(showSetup), keyEquivalent: "")
+        app.submenu!.addItem(withTitle: "Sharing…", action: #selector(showSharing), keyEquivalent: "i")
         app.submenu!.addItem(.separator())
         app.submenu!.addItem(withTitle: "Quit Matrix", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         // Edit, for the text fields on Home (a pairing code or link is usually pasted). While a
@@ -1147,6 +1195,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         vm.addItem(withTitle: "Actual Size", action: #selector(ViewerSession.scaleActualSize), keyEquivalent: "")
         vm.addItem(withTitle: "Resize Window to Fit", action: #selector(ViewerSession.resizeWindowToFit), keyEquivalent: "")
         vm.addItem(.separator())
+        qualityMenu = NSMenu(title: "Picture Quality")
+        vm.addItem(withTitle: "Picture Quality", action: nil, keyEquivalent: "").submenu = qualityMenu
+        qualityMenu?.delegate = self            // filled in as it opens, for the Mac in front
+        vm.addItem(.separator())
         ViewerMenus.capture(into: vm, target: nil, shortcuts: true)
         vm.addItem(.separator())
         let quality = vm.addItem(withTitle: "Connection Quality", action: #selector(Workspace.showQuality(_:)), keyEquivalent: "i")
@@ -1181,6 +1233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private var targetMenu: NSMenu?
+    private var qualityMenu: NSMenu?
 
     /// ⌘` and ⇧⌘`: the next (or previous) open Mac, across every window, in sidebar order.
     @objc func nextSession() { stepSession(1) }
@@ -1215,12 +1268,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return
         }
         ViewerMenus.targets(into: menu, of: s)
-        guard s.displays.count > 1 else { return }
+        if s.displays.count > 1 {
+            menu.addItem(.separator())
+            menu.addItem(.sectionHeader(title: "Displays"))
+            ViewerMenus.displays(into: menu, of: s, shortcuts: true)
+        }
         menu.addItem(.separator())
-        menu.addItem(.sectionHeader(title: "Displays"))
-        ViewerMenus.displays(into: menu, of: s, shortcuts: true)
+        let keyboard = menu.addItem(withTitle: "Keyboard Layout", action: nil, keyEquivalent: "")
+        keyboard.submenu = NSMenu(title: "Keyboard Layout")
+        ViewerMenus.keyboard(into: keyboard.submenu!, of: s)
+        let resolution = menu.addItem(withTitle: "Display Resolution", action: nil, keyEquivalent: "")
+        resolution.submenu = NSMenu(title: "Display Resolution")
+        ViewerMenus.displayResolution(into: resolution.submenu!, of: s)
     }
-    func menuNeedsUpdate(_ menu: NSMenu) { if menu === targetMenu { rebuildTargetMenu() } }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === targetMenu { rebuildTargetMenu() }
+        if menu === qualityMenu {
+            menu.removeAllItems()
+            guard let s = keySession, s.isIn else { menu.addItem(withTitle: "No Mac in Front", action: nil, keyEquivalent: "").isEnabled = false; return }
+            ViewerMenus.quality(into: menu, of: s)
+        }
+    }
 }
 
 // After an install at quit, the update helper runs the new version this way once (see

@@ -128,8 +128,12 @@ public struct TargetConfig: Codable, Equatable, Sendable {
     /// Serial device of the HID bridge, "sim" for the built-in simulator, "local" for this Mac's own
     /// keyboard and pointer (with a "screen" source), or nil for view-only.
     public var serial: String?
-    /// Keyboard layout the target is configured with, for paste-by-typing.
+    /// Keyboard layout the target's system is set to: a built-in one, "mac:<name>", or a JSON file.
+    /// Without one, US is assumed for typing text and keys go by position. The server's own Mac
+    /// (`serial` "local") says what its layout is, whatever is written here.
     public var layout: String
+    /// `layout` was given, not assumed.
+    public var layoutKnown: Bool
     /// Audio to offer alongside the video; nil for none.
     public var audio: AudioConfig?
     /// The HID bridge's power and reset lines are wired to this target's front-panel header.
@@ -141,16 +145,16 @@ public struct TargetConfig: Codable, Equatable, Sendable {
     /// Record every display of this target for as long as the server runs.
     public var record: Bool
 
-    public init(id: String, name: String, tenant: String = ServerConfig.defaultTenant, source: SourceConfig, serial: String? = nil, layout: String = "us",
+    public init(id: String, name: String, tenant: String = ServerConfig.defaultTenant, source: SourceConfig, serial: String? = nil, layout: String? = nil,
                 audio: AudioConfig? = nil, power: Bool = false, wakeMAC: MACAddress? = nil, wakeBroadcast: String? = nil, record: Bool = false) {
         self.init(id: id, name: name, tenant: tenant, sources: [source], serial: serial, layout: layout, audio: audio, power: power,
                   wakeMAC: wakeMAC, wakeBroadcast: wakeBroadcast, record: record)
     }
     /// - Parameter sources: must not be empty.
-    public init(id: String, name: String, tenant: String = ServerConfig.defaultTenant, sources: [SourceConfig], serial: String? = nil, layout: String = "us",
+    public init(id: String, name: String, tenant: String = ServerConfig.defaultTenant, sources: [SourceConfig], serial: String? = nil, layout: String? = nil,
                 audio: AudioConfig? = nil, power: Bool = false, wakeMAC: MACAddress? = nil, wakeBroadcast: String? = nil, record: Bool = false) {
         precondition(!sources.isEmpty, "a target needs at least one source")
-        self.id = id; self.name = name; self.tenant = tenant; self.sources = sources; self.serial = serial; self.layout = layout; self.audio = audio; self.power = power
+        self.id = id; self.name = name; self.tenant = tenant; self.sources = sources; self.serial = serial; self.layout = layout ?? "us"; layoutKnown = layout != nil; self.audio = audio; self.power = power
         self.wakeMAC = wakeMAC; self.wakeBroadcast = wakeBroadcast; self.record = record
     }
 
@@ -174,6 +178,7 @@ public struct TargetConfig: Codable, Equatable, Sendable {
         }
         serial = try c.decodeIfPresent(String.self, forKey: .serial)
         layout = try c.decodeIfPresent(String.self, forKey: .layout) ?? "us"
+        layoutKnown = c.contains(.layout)
         audio = try c.decodeIfPresent(AudioConfig.self, forKey: .audio)
         power = try c.decodeIfPresent(Bool.self, forKey: .power) ?? false
         wakeMAC = try c.decodeIfPresent(MACAddress.self, forKey: .wakeMAC)
@@ -193,7 +198,7 @@ public struct TargetConfig: Codable, Equatable, Sendable {
         try c.encode(id, forKey: .id); try c.encode(name, forKey: .name); try c.encode(tenant, forKey: .tenant)
         // One display is written the way it always was, so that an older server reads the file too.
         if sources.count == 1 { try c.encode(sources[0], forKey: .source) } else { try c.encode(sources, forKey: .sources) }
-        try c.encodeIfPresent(serial, forKey: .serial); try c.encode(layout, forKey: .layout)
+        try c.encodeIfPresent(serial, forKey: .serial); if layoutKnown { try c.encode(layout, forKey: .layout) }
         try c.encodeIfPresent(audio, forKey: .audio); try c.encode(power, forKey: .power)
         try c.encodeIfPresent(wakeMAC, forKey: .wakeMAC); try c.encodeIfPresent(wakeBroadcast, forKey: .wakeBroadcast)
         if record { try c.encode(record, forKey: .record) }
@@ -320,8 +325,11 @@ public struct ClientRecord: Codable, Equatable, Sendable {
     /// What the client may do with the targets of its tenant. Absent means `control`, which is what
     /// pairing grants; `"access": "view"` in clients.json makes a client watch only.
     public var access: Access?
-    public init(key: String, name: String, tenant: String, pairedAt: Date, access: Access? = nil) {
-        self.key = key; self.name = name; self.tenant = tenant; self.pairedAt = pairedAt; self.access = access
+    /// What it is: "native", "web" or "agent", as it said when it first connected. "agent" stays,
+    /// whatever it says later, and puts it under the app rules for agents; the owner can set it.
+    public var kind: String?
+    public init(key: String, name: String, tenant: String, pairedAt: Date, access: Access? = nil, kind: String? = nil) {
+        self.key = key; self.name = name; self.tenant = tenant; self.pairedAt = pairedAt; self.access = access; self.kind = kind
     }
 }
 
@@ -388,15 +396,42 @@ public final class ServerStore {
     public var allClients: [ClientRecord] { lock.lock(); defer { lock.unlock() }; return clients.values.sorted { $0.pairedAt < $1.pairedAt } }
 
     @discardableResult
-    public func pair(key: Data, name: String, tenant: String) throws -> ClientRecord {
-        let record = ClientRecord(key: key.hex, name: name, tenant: tenant, pairedAt: Date())
+    public func pair(key: Data, name: String, tenant: String, kind: String? = nil) throws -> ClientRecord {
+        // Pairing again does not shake off being known as an agent.
+        let agent = client(forKey: key)?.kind == "agent"
+        let record = ClientRecord(key: key.hex, name: name, tenant: tenant, pairedAt: Date(), kind: agent ? "agent" : kind)
+        try save(record)
+        return record
+    }
+
+    /// Change what a paired client may do or is known as. Nothing happens if it is not paired.
+    public func update(key: String, _ change: (inout ClientRecord) -> Void) throws {
+        lock.lock(); let known = clients[key]; lock.unlock()
+        guard var record = known else { return }
+        change(&record)
+        if record != known { try save(record) }
+    }
+
+    private func save(_ record: ClientRecord) throws {
         lock.lock(); var all = clients; lock.unlock()
         all[record.key] = record
         // Save first: a pairing that exists only in memory would vanish on restart.
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try PrivateFile.write(try enc.encode(all.values.sorted { $0.pairedAt < $1.pairedAt }), to: clientsURL)
         lock.lock(); clients[record.key] = record; lock.unlock()
-        return record
+    }
+
+    // MARK: keyboard layouts chosen by clients, by target
+
+    private var layoutsURL: URL { directory.appendingPathComponent("layouts.json") }
+    public func chosenLayouts() -> [String: String] {
+        (try? Data(contentsOf: layoutsURL)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+    }
+    public func chooseLayout(_ layout: String?, target: String) throws {
+        var all = chosenLayouts()
+        all[target] = layout
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try PrivateFile.write(try enc.encode(all), to: layoutsURL)
     }
 
     public func unpair(key: String) throws {

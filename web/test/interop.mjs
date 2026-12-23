@@ -64,6 +64,7 @@ await step('pairs with the one-time token and receives welcome', async () => {
   welcome = await session.connect();
   assert.equal(welcome.v, 1);
   assert.ok(welcome.targets.length >= 1);
+  for (const f of ['input.keychar', 'layout.set', 'app.rules', 'view.quality', 'display.mode']) assert.ok(welcome.features.includes(f), f);
   assert.equal(hex(session.remoteKeyID), serverKey);
 });
 const tid = welcome.targets[0].tid;
@@ -98,6 +99,21 @@ await step('targets list their displays, and a display can be asked for by id', 
   await until(() => control.filter((m) => m.t === 'stream.end').length > ended, 'stream.end');
 });
 
+await step('a smaller picture can be asked for, before and while watching', async () => {
+  const streams = () => control.filter((m) => m.t === 'stream'), before = streams().length, video = welcome.targets[0].video;
+  session.sendControl({ t: 'view.quality', tid, height: 540 });
+  session.sendControl({ t: 'subscribe', tid, codecs: ['hevc', 'h264'] });
+  const small = await until(() => streams()[before], 'a stream');
+  assert.equal(small.height, 540);
+  assert.ok(!small.reduced, 'a size asked for is not a reduced one');
+  session.sendControl({ t: 'view.quality', tid });
+  const full = await until(() => streams().slice(before + 1).at(-1), 'a stream at full size');
+  assert.deepEqual([full.width, full.height], [video.width, video.height]);
+  const ended = control.filter((m) => m.t === 'stream.end').length;
+  session.sendControl({ t: 'unsubscribe', tid });
+  await until(() => control.filter((m) => m.t === 'stream.end').length > ended, 'stream.end');
+});
+
 await step('receives Opus audio packets when subscribed', async () => {
   const packets = [];
   session.onAudio = (p) => packets.push(p);
@@ -121,7 +137,7 @@ await step('takes control, sends input, pastes text', async () => {
   session.sendControl({ t: 'control.request', tid, force: true });
   await until(() => control.find((m) => m.t === 'control' && m.you), 'control grant');
   for (const e of [Input.keyDown(tid, 0x04), Input.keyUp(tid, 0x04), Input.mouseAbs(tid, 16000, 16000), Input.mouseButtons(tid, 1),
-    Input.mouseButtons(tid, 0), Input.wheel(tid, -120, 0), Input.mouseRel(tid, -3, 4), Input.consumer(tid, 0xe9, true), Input.releaseAll(tid)]) session.sendInput(e);
+    Input.mouseButtons(tid, 0), Input.wheel(tid, -120, 0), Input.mouseRel(tid, -3, 4), Input.consumer(tid, 0xe9, true), Input.keyChar(tid, 0x1c, 0x7a, 0x7a, false), Input.keyUp(tid, 0x1c), Input.releaseAll(tid)]) session.sendInput(e);
   session.sendControl({ t: 'paste', tid, text: 'naïve café 😀', dryRun: true });
   const dry = await until(() => control.find((m) => m.t === 'paste.result' && m.dryRun), 'dry-run result');
   assert.deepEqual(dry.unmappable, ['ï', 'é', '😀']);                          // US layout has no dead keys
