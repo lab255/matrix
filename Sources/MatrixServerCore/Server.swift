@@ -258,6 +258,22 @@ public struct ServerStatus: Codable, Equatable, Sendable {
     public var appRulesProblem: String?
     /// The release of Matrix this server is, for the app to tell whether it is the same one.
     public var version: String?, build: String?
+
+    /// How often the file is written again while nothing changes, to show the server is alive.
+    public static let rewriteEvery: TimeInterval = 3
+    /// From what age it says the server is down. Well over `rewriteEvery`: the server looks once a
+    /// second, so a write can come a second late, and `updatedAt` loses up to another in the file,
+    /// which keeps whole seconds. At 4 s a healthy server seemed to stop and start all the time.
+    public static let staleAfter: TimeInterval = 8
+    public func isFresh(now: Date = Date()) -> Bool { now.timeIntervalSince(updatedAt) < ServerStatus.staleAfter }
+
+    /// The same for two statuses that differ only in when they were taken. The keys are sorted:
+    /// without that their order can differ each time, and the same status looks like a new one.
+    public var fingerprint: Data {
+        var s = self; s.updatedAt = .distantPast
+        let enc = JSONEncoder(); enc.outputFormatting = .sortedKeys
+        return (try? enc.encode(s)) ?? Data()
+    }
 }
 
 public struct ServerStats: Sendable {

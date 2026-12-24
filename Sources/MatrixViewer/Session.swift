@@ -1439,7 +1439,7 @@ final class ViewerSession: NSObject, NSMenuItemValidation {
         case .viewOnly:
             // After a reconnect this is the first thing said, so it carries that news too.
             let text = justReconnected ? "Reconnected to \(serverName)" : takenByOther ? "Another viewer took control" : "View only"
-            flash(HUDMessage(symbol: justReconnected ? "checkmark.circle" : "eye", text: text, detail: "Click the picture to take control."))
+            flash(HUDMessage(symbol: justReconnected ? "checkmark.circle" : "eye", text: text, detail: t.viewOnly == true ? "This Mac may only watch \(t.name)." : "Click the picture to take control."))
             justReconnected = false
         case .keyboardHere:
             flash(HUDMessage(symbol: "keyboard", text: "Keyboard and pointer are on this Mac", detail: "Click the picture to use them on \(t.name)."))
