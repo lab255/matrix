@@ -196,7 +196,7 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         printLinks()
         // For the app's status window and menu bar icon: what the server is doing, looked at every
         // second. The file is written only when that changed, and otherwise every few seconds to
-        // show the server is alive (readers take a status older than four seconds as a server that
+        // show the server is alive (readers take an old one, `ServerStatus.staleAfter`, as a server that
         // is down): a disk write every second, all day, is not free.
         let statusURL = stateDir.appendingPathComponent("status.json")
         let statusTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "matrix.status"))
@@ -204,12 +204,8 @@ public func runMatrixServer(arguments: [String] = CommandLine.arguments) -> Neve
         var lastStatus: Data?, lastWritten = Date.distantPast
         statusTimer.setEventHandler {
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-            var status = server.status()
-            let now = status.updatedAt
-            status.updatedAt = status.startedAt              // compared without the time it was taken
-            guard let same = try? enc.encode(status) else { return }
-            guard same != lastStatus || now.timeIntervalSince(lastWritten) >= 3 else { return }
-            status.updatedAt = now
+            let status = server.status(), now = status.updatedAt, same = status.fingerprint
+            guard same != lastStatus || now.timeIntervalSince(lastWritten) >= ServerStatus.rewriteEvery else { return }
             if let data = try? enc.encode(status), (try? PrivateFile.write(data, to: statusURL)) != nil { lastStatus = same; lastWritten = now }
         }
         statusTimer.resume()

@@ -79,7 +79,7 @@ enum SharingService {
     static func status() -> ServerStatus? {
         guard let data = try? Data(contentsOf: serverDir.appendingPathComponent("status.json")) else { return nil }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        guard let s = try? dec.decode(ServerStatus.self, from: data), Date().timeIntervalSince(s.updatedAt) < 4 else { return nil }
+        guard let s = try? dec.decode(ServerStatus.self, from: data), s.isFresh() else { return nil }
         return s
     }
 

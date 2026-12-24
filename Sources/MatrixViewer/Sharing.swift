@@ -234,7 +234,7 @@ private final class OverviewPane: SharingPane {
 
     override func signature(_ status: ServerStatus?) -> String {
         var s = "\(SharingService.installed)|\(permissions.sorted { $0.key < $1.key })|\(Int(Date().timeIntervalSince1970 / 60))|"
-        if var t = status { t.updatedAt = .distantPast; s += String(decoding: (try? JSONEncoder().encode(t)) ?? Data(), as: UTF8.self) } else { s += "down" }
+        if let status { s += String(decoding: status.fingerprint, as: UTF8.self) } else { s += "down" }
         return s
     }
 
@@ -394,7 +394,8 @@ private final class RulesPane: SharingPane {
     override func signature(_ status: ServerStatus?) -> String {
         let (p, problem) = AppPolicy.load(from: SharingService.serverDir)
         let events = (status?.appEvents ?? []).map { "\($0.at)\($0.outcome)" }.joined()
-        return String(decoding: (try? JSONEncoder().encode(p)) ?? Data(), as: UTF8.self) + "\(p.rules.map(\.app))\(problem ?? "")\(events)\(SharingService.installed)"
+        let enc = JSONEncoder(); enc.outputFormatting = .sortedKeys      // or the same rules can read differently each time
+        return String(decoding: (try? enc.encode(p)) ?? Data(), as: UTF8.self) + "\(p.rules.map(\.app))\(problem ?? "")\(events)\(SharingService.installed)"
     }
 
     override func draw(_ status: ServerStatus?) {
