@@ -2,27 +2,6 @@ import Foundation
 import AVFoundation
 import MatrixTransport
 
-/// Audio is carried as Opus: 48 kHz stereo, one 20 ms packet per message.
-public enum AudioFormats {
-    public static let sampleRate = 48_000.0
-    public static let channels: AVAudioChannelCount = 2
-    /// Samples per channel in one packet (20 ms).
-    public static let frameSize: AVAudioFrameCount = 960
-    /// Uncompressed working format: 32-bit float, one buffer per channel.
-    public static let pcm = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: channels, interleaved: false)!
-    public static let opus: AVAudioFormat = {
-        var d = AudioStreamBasicDescription(mSampleRate: sampleRate, mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0,
-                                            mFramesPerPacket: frameSize, mBytesPerFrame: 0, mChannelsPerFrame: channels, mBitsPerChannel: 0, mReserved: 0)
-        return AVAudioFormat(streamDescription: &d)!
-    }()
-
-    public static func buffer(frames: AVAudioFrameCount = frameSize) -> AVAudioPCMBuffer {
-        let b = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: frames)!
-        b.frameLength = frames
-        return b
-    }
-}
-
 public final class OpusEncoder {
     private let converter: AVAudioConverter
 
@@ -47,34 +26,6 @@ public final class OpusEncoder {
         return (0..<Int(out.packetCount)).map { i in
             Data(bytes: out.data + Int(descriptions[i].mStartOffset), count: Int(descriptions[i].mDataByteSize))
         }
-    }
-}
-
-public final class OpusDecoder {
-    private let converter: AVAudioConverter
-
-    public init() throws {
-        guard let c = AVAudioConverter(from: AudioFormats.opus, to: AudioFormats.pcm) else { throw MediaError.source("no Opus decoder available") }
-        converter = c
-    }
-
-    /// Decode one packet into 20 ms of audio (fewer samples for the first packets, while the decoder primes).
-    public func decode(_ packet: Data) throws -> AVAudioPCMBuffer {
-        guard !packet.isEmpty, packet.count <= 4000 else { throw MediaError.source("implausible Opus packet of \(packet.count) bytes") }
-        let input = AVAudioCompressedBuffer(format: AudioFormats.opus, packetCapacity: 1, maximumPacketSize: packet.count)
-        packet.copyBytes(to: input.data.assumingMemoryBound(to: UInt8.self), count: packet.count)
-        input.byteLength = UInt32(packet.count); input.packetCount = 1
-        input.packetDescriptions?[0] = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(packet.count))
-        let out = AVAudioPCMBuffer(pcmFormat: AudioFormats.pcm, frameCapacity: AudioFormats.frameSize * 4)!
-        var fed = false
-        var error: NSError?
-        converter.convert(to: out, error: &error) { _, status in
-            if fed { status.pointee = .noDataNow; return nil }
-            fed = true; status.pointee = .haveData
-            return input
-        }
-        if let error { throw MediaError.source("Opus decode failed: \(error.localizedDescription)") }
-        return out
     }
 }
 

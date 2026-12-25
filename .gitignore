@@ -30,3 +30,5 @@ firmware/avr/obj/
 *.pfx
 *.p8
 *.pem
+ios/Matrix.xcodeproj/
+ios/Matrix/Info.plist

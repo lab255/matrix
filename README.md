@@ -79,6 +79,7 @@ wiring the HID bridge.
 | `Sources/MatrixHID` | Serial protocol, HID reports, keyboard layouts, typing engine, controller, simulator |
 | `Sources/MatrixServerCore`, `Sources/matrix-server` | The server |
 | `Sources/MatrixClient`, `Sources/MatrixViewer`, `Sources/matrix-probe` | Client library, macOS viewer, headless test client |
+| `Sources/MatrixRemote`, `Sources/MatrixPlayback`, `ios/` | iPhone and iPad app: sessions, touch and typing; showing video and playing sound (shared with the Mac viewer); the app itself ([docs/ios.md](docs/ios.md)) |
 | `Sources/MatrixAgent`, `Sources/matrix-mcp` | MCP server that lets an AI agent pair with servers and use their targets' screens, keyboards and pointers |
 | `web/` | Browser client (plain ES modules, no build step) |
 | `firmware/` | HID bridge firmware: portable core, AVR shell, conformance vectors |
@@ -103,6 +104,7 @@ scripts/browsercheck   # the web page in headless Chromium (needs `npm install` 
 scripts/relaycheck     # relay path with the local relay; `scripts/relaycheck worker` uses the real Worker locally
 scripts/slowcheck      # congestion control over a throttled path; RECOVER=12 lifts the limit after 12 s
 scripts/vectors        # regenerate serial-protocol vectors and replay them against the C firmware core
+scripts/ios test       # the iPhone and iPad app in the simulator (needs Xcode and xcodegen)
 firmware/avr/syntax-check.sh && python3 firmware/avr/check_descriptors.py   # AVR shell, without an AVR compiler
 (cd daemon && cargo test)
 ```
