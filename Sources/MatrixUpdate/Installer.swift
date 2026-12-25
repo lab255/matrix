@@ -36,9 +36,6 @@ public enum RelaunchMode: String, Codable, Sendable {
 /// volume, created exclusively, mode 0700), checked there, and then exchanged with the installed
 /// one in a single `renamex_np(RENAME_SWAP)`: at every moment the app's path holds a complete app.
 public enum Installer {
-    public static let serverLabel = "dev.matrix.server"
-    public static let trayLabel = "dev.matrix.tray"
-
     /// Refuse places where replacing the bundle cannot work without a privileged helper (which
     /// this version does not have): a translocated copy, a read-only volume, a folder we cannot write.
     public static func checkLocation(_ app: URL) throws {

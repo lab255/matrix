@@ -80,7 +80,7 @@ server picks both up once granted. Until then viewers see no signal and input is
 Media keys are not sent to the local Mac.
 
 `install-host` also starts Matrix in the menu bar at login (`Matrix --tray`, LaunchAgent
-`dev.matrix.tray`; `MATRIX_NO_TRAY=1` skips it). The icon shows whether sharing is on, watched or
+`online.able.matrix.mac.tray`; `MATRIX_NO_TRAY=1` skips it). The icon shows whether sharing is on, watched or
 controlled, or needs attention; its menu lists who is connected, copies this Mac's addresses or a
 fresh pairing link, connects to saved servers, and opens **Sharing…** (Matrix > Sharing…, ⌘I, or the
 button at the foot of the window's sidebar). Sharing is about this Mac as others reach it, in four tabs:

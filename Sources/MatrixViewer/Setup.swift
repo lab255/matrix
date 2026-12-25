@@ -11,8 +11,8 @@ import MatrixUpdate
 /// same app with --serve). The viewer and the server are one signed app, so permissions granted here
 /// are the server's too.
 enum SharingService {
-    static let label = "dev.matrix.server"
-    static var agentPlist: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
+    static var label: String { MatrixJob.server.current }
+    static var agentPlist: URL { MatrixJob.server.agent }
     /// Test hook: `--sharing-dir` shows what is in another directory, as if it were this Mac's service.
     private static let testDir = opt("sharing-dir").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
     static var stateDir: URL { testDir ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".matrix") }
@@ -98,10 +98,9 @@ enum SharingService {
         }
     }
 
-    static let trayAgent = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(Installer.trayLabel).plist")
-
     /// Keep the service on the same copy of Matrix as this process (see `ServiceCopy`). Someone
     /// watching this Mac is not cut off for it: it is tried again each minute until nobody is.
+    /// A service set up by 0.1.4 or before gets its new label on the way (see `MatrixJob`).
     /// - Parameter changed: called on the main queue when the service moved to this copy.
     static func followThisApp(changed: @escaping () -> Void) {
         guard testDir == nil, installed, let mine = AppCopy(at: Bundle.main.bundleURL), mine.installed else { return }
@@ -110,17 +109,34 @@ enum SharingService {
             let s = status()
             let running = s.flatMap { s in s.version.map { ($0, s.build ?? "0") } }
             let action = ServiceCopy.action(mine: mine, service: (path, AppCopy(at: URL(fileURLWithPath: path))), running: running, alive: s != nil)
-            guard action == .takeOver || action == .restart else { return }
+            let relabel = MatrixJob.server.isOld && (action == .takeOver || path == mine.path)
+            guard action == .takeOver || action == .restart || relabel else { return }
             guard s?.viewers.allSatisfy(\.viewing.isEmpty) ?? true else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 60) { followThisApp(changed: changed) }
                 return
             }
-            if action == .restart { restart(); return }
             do {
-                try ServiceCopy.point(agent: agentPlist, at: mine)
-                let ok = ServiceCopy.reload(label, agent: agentPlist)
+                if action == .takeOver { try ServiceCopy.point(agent: agentPlist, at: mine) }
+                var ok = true
+                if relabel {
+                    ok = try MatrixJob.server.move(launchctl: MatrixJob.launchctl)
+                    print("the sharing service is \(label)\(ok ? " now" : " still: its new name could not be started")")
+                    let tray = MatrixJob.tray
+                    if ok, tray.isOld, ServiceCopy.app(ofAgent: tray.agent) == mine.path { try tray.move(launchctl: tray.isThisProcess ? nil : MatrixJob.launchctl) }
+                }
+                if action != .takeOver {
+                    if !relabel { restart() }
+                    // Another identifier: macOS may ask for its permissions again.
+                    else { DispatchQueue.main.async(execute: changed) }
+                    return
+                }
+                if !relabel { ok = ServiceCopy.reload(label, agent: agentPlist) }
                 print("sharing now runs \(mine.path)\(ok ? "" : ", but could not be started")")
-                if ServiceCopy.app(ofAgent: trayAgent) != nil { try ServiceCopy.point(agent: trayAgent, at: mine); ServiceCopy.reload(Installer.trayLabel, agent: trayAgent) }
+                let tray = MatrixJob.tray
+                if ServiceCopy.app(ofAgent: tray.agent) != nil {
+                    try ServiceCopy.point(agent: tray.agent, at: mine)
+                    if tray.isOld { try tray.move(launchctl: tray.isThisProcess ? nil : MatrixJob.launchctl) } else { ServiceCopy.reload(tray.label, agent: tray.agent) }
+                }
                 // The copy left behind would be found by Spotlight, and opened by mistake. It can be had back from the Trash.
                 let old = URL(fileURLWithPath: path)
                 if AppCopy(at: old)?.installed == true { try? FileManager.default.trashItem(at: old, resultingItemURL: nil) }

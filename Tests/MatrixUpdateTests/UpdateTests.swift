@@ -221,7 +221,7 @@ final class TempDir: @unchecked Sendable {
     @Test func persistsPrivately() throws {
         let tmp = TempDir(), store = UpdateStore(paths: UpdatePaths(root: tmp.sub("Updates")))
         let pending = PendingInstall(version: "1.2.5", build: 9, from: "1.2.3", fromBuild: "8", appPath: "/Applications/Matrix.app",
-                                     at: Date(timeIntervalSince1970: 1_800_000_100), requirement: #"identifier "dev.matrix""#, relaunch: true)
+                                     at: Date(timeIntervalSince1970: 1_800_000_100), requirement: #"identifier "online.able.matrix.mac""#, relaunch: true)
         let saved = try store.update { s -> UpdateState in
             s.accept(sequence: 1797000000, feed: "https://a/update-macos.json")
             s.lastCheck = Date(timeIntervalSince1970: 1_800_000_000)
@@ -317,7 +317,7 @@ final class TempDir: @unchecked Sendable {
 
 /// Fake app bundles: an Info.plist and a shell script (or a copy of /usr/bin/true, signed ad hoc).
 enum FakeApp {
-    static func make(at app: URL, version: String, build: String = "1", identifier: String = "dev.matrix", script: String = "#!/bin/sh\nexit 0\n") throws {
+    static func make(at app: URL, version: String, build: String = "1", identifier: String = "online.able.matrix.mac", script: String = "#!/bin/sh\nexit 0\n") throws {
         let fm = FileManager.default
         try fm.createDirectory(at: app.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         let info: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundleShortVersionString": version, "CFBundleVersion": build,
@@ -328,13 +328,13 @@ enum FakeApp {
         try Data(script.utf8).write(to: exe)
         chmod(exe.path, 0o755)
     }
-    /// A real (ad hoc) code signature with identifier `dev.matrix`.
+    /// A real (ad hoc) code signature with identifier `online.able.matrix.mac`.
     static func signed(at app: URL, version: String, build: String = "1") throws {
         try make(at: app, version: version, build: build)
         let exe = app.appendingPathComponent("Contents/MacOS/Matrix")
         try FileManager.default.removeItem(at: exe)
         try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: exe)
-        try Installer.run("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", "dev.matrix", app.path])
+        try Installer.run("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", "online.able.matrix.mac", app.path])
     }
     static func version(_ app: URL) -> String? {
         (NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist")) as? [String: Any])?["CFBundleShortVersionString"] as? String
@@ -345,7 +345,7 @@ enum FakeApp {
         return (UInt64(d.count), Data(SHA384.hash(data: d)).hexString)
     }
     static func versionOnly(_ v: String, _ b: String? = nil) -> (URL) throws -> Void {
-        { try CodeCheck.checkBundle(app: $0, identifier: "dev.matrix", version: v, build: b) }
+        { try CodeCheck.checkBundle(app: $0, identifier: "online.able.matrix.mac", version: v, build: b) }
     }
 }
 
@@ -510,7 +510,7 @@ enum HandZip {
     }
 
     private func run(_ s: Setup, _ mode: RelaunchMode, timeout: Double, verify: @escaping (URL, PendingInstall) throws -> Void = { app, p in
-        try CodeCheck.checkBundle(app: app, identifier: "dev.matrix", version: p.from, build: p.fromBuild)
+        try CodeCheck.checkBundle(app: app, identifier: "online.able.matrix.mac", version: p.from, build: p.fromBuild)
     }) throws -> UpdateHelper.Outcome {
         // The "old process": quits a moment after the helper starts.
         let old = Process(); old.executableURL = URL(fileURLWithPath: "/bin/sleep"); old.arguments = ["0.3"]
@@ -589,8 +589,8 @@ enum HandZip {
 
         func job() throws -> InstallJob {
             InstallJob(config: UpdateConfig(feedURL: feed, publicKey: signer.pub, keyKind: .development),
-                       requirement: try CodeCheck.requirement(#"identifier "dev.matrix""#), store: UpdateStore(paths: paths), appURL: app,
-                       bundleIdentifier: "dev.matrix", version: "1.0.0", build: "1", fetcher: Fetcher())
+                       requirement: try CodeCheck.requirement(#"identifier "online.able.matrix.mac""#), store: UpdateStore(paths: paths), appURL: app,
+                       bundleIdentifier: "online.able.matrix.mac", version: "1.0.0", build: "1", fetcher: Fetcher())
         }
         var prepared: PreparedUpdate { PreparedUpdate(release: release, rollback: false, manual: false, archive: tmp.sub("Updates/download/Matrix-2.0.0-macos.zip")) }
 
@@ -610,7 +610,7 @@ enum HandZip {
         #expect(FakeApp.version(w.app) == "2.0.0")
         #expect(FakeApp.version(w.paths.previousApp) == "1.0.0")
         let s = try UpdateStore(paths: w.paths).read()
-        #expect(s.pending?.version == "2.0.0" && s.pending?.requirement == #"identifier "dev.matrix""# && s.lastSequence[w.feed.absoluteString] == 100)
+        #expect(s.pending?.version == "2.0.0" && s.pending?.requirement == #"identifier "online.able.matrix.mac""# && s.lastSequence[w.feed.absoluteString] == 100)
     }
 
     @Test func dropsAHaltedWithdrawnOrExpiredUpdate() throws {
@@ -663,22 +663,22 @@ enum HandZip {
         let tmp = TempDir()
         let app = tmp.sub("Signed.app")
         try FakeApp.signed(at: app, version: "1.0.0")
-        try CodeCheck.validate(app: app, requirement: try CodeCheck.requirement(#"identifier "dev.matrix""#))
+        try CodeCheck.validate(app: app, requirement: try CodeCheck.requirement(#"identifier "online.able.matrix.mac""#))
         #expect(throws: CodeCheckError.self) { try CodeCheck.validate(app: app, requirement: try CodeCheck.requirement(#"identifier "dev.other""#)) }
         #expect(throws: CodeCheckError.self) {
-            try CodeCheck.validate(app: app, requirement: try CodeCheck.requirement(#"identifier "dev.matrix" and anchor apple generic"#))
+            try CodeCheck.validate(app: app, requirement: try CodeCheck.requirement(#"identifier "online.able.matrix.mac" and anchor apple generic"#))
         }
         try Data("changed".utf8).write(to: app.appendingPathComponent("Contents/Resources-added"))
-        #expect(throws: CodeCheckError.self) { try CodeCheck.validate(app: app, requirement: try CodeCheck.requirement(#"identifier "dev.matrix""#)) }
+        #expect(throws: CodeCheckError.self) { try CodeCheck.validate(app: app, requirement: try CodeCheck.requirement(#"identifier "online.able.matrix.mac""#)) }
     }
 
     @Test func bundleIdentityMustMatch() throws {
         let tmp = TempDir()
         let app = tmp.sub("A.app")
         try FakeApp.make(at: app, version: "1.2.3", build: "45")
-        try CodeCheck.checkBundle(app: app, identifier: "dev.matrix", version: "1.2.3", build: "45")
-        #expect(throws: CodeCheckError.self) { try CodeCheck.checkBundle(app: app, identifier: "dev.matrix", version: "1.2.4", build: "45") }
-        #expect(throws: CodeCheckError.self) { try CodeCheck.checkBundle(app: app, identifier: "dev.matrix", version: "1.2.3", build: "46") }
+        try CodeCheck.checkBundle(app: app, identifier: "online.able.matrix.mac", version: "1.2.3", build: "45")
+        #expect(throws: CodeCheckError.self) { try CodeCheck.checkBundle(app: app, identifier: "online.able.matrix.mac", version: "1.2.4", build: "45") }
+        #expect(throws: CodeCheckError.self) { try CodeCheck.checkBundle(app: app, identifier: "online.able.matrix.mac", version: "1.2.3", build: "46") }
         #expect(throws: CodeCheckError.self) { try CodeCheck.checkBundle(app: app, identifier: "dev.other", version: "1.2.3", build: "45") }
     }
 }
@@ -744,5 +744,65 @@ enum HandZip {
         let after = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: f), format: nil) as? [String: Any])
         #expect(after["ProgramArguments"] as? [String] == [Self.main + "/Contents/MacOS/Matrix", "--serve", "--host", "a.local"])
         #expect(after["KeepAlive"] as? Bool == true && after["Label"] as? String == "x")
+    }
+}
+
+/// Moving from `dev.matrix` (0.1.4 and before).
+@Suite struct EarlierIdentifierTests {
+    private func folder() throws -> URL {
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("jobs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true); return d
+    }
+    private func set(_ d: [String: Any], _ f: URL) throws { try PropertyListSerialization.data(fromPropertyList: d, format: .xml, options: 0).write(to: f) }
+    private func get(_ f: URL) throws -> [String: Any]? { try PropertyListSerialization.propertyList(from: Data(contentsOf: f), format: nil) as? [String: Any] }
+
+    @Test func bothAreMatrixAndNothingElseIs() throws {
+        let dir = try folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        for (id, known) in [("dev.matrix", true), ("online.able.matrix.mac", true), ("online.able.matrix", false), ("dev.matrix.spike", false)] {
+            let app = dir.appendingPathComponent(id + ".app"); try FakeApp.make(at: app, version: "0.1.4", identifier: id)
+            #expect((AppCopy(at: app) != nil) == known, "\(id)")
+        }
+    }
+
+    @Test func aJobMovesToItsNewLabel() throws {
+        let dir = try folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let job = MatrixJob("server", folder: dir), old = dir.appendingPathComponent("dev.matrix.server.plist")
+        #expect(!job.isOld && job.current == "online.able.matrix.mac.server")                  // not set up at all
+        try set(["Label": "dev.matrix.server", "KeepAlive": true, "ProgramArguments": ["/a", "--serve"]], old)
+        #expect(job.isOld && job.current == "dev.matrix.server" && job.agent.lastPathComponent == old.lastPathComponent)
+        var ran = [[String]]()
+        #expect(try job.move { ran.append($0); return true })
+        #expect(ran.map { $0[0] } == ["bootout", "bootstrap"] && ran[0][1].hasSuffix("/dev.matrix.server") && ran[1][2].hasSuffix("/online.able.matrix.mac.server.plist"))
+        #expect(!job.isOld && !FileManager.default.fileExists(atPath: old.path))
+        let now = try #require(try get(job.agent))
+        #expect(now["Label"] as? String == job.label && now["KeepAlive"] as? Bool == true && now["ProgramArguments"] as? [String] == ["/a", "--serve"])
+        #expect(try job.move { _ in Issue.record("moved twice"); return false })
+    }
+
+    @Test func aJobThatCannotStartUnderItsNewLabelIsPutBack() throws {
+        let dir = try folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let job = MatrixJob("server", folder: dir), old = dir.appendingPathComponent("dev.matrix.server.plist")
+        try set(["Label": "dev.matrix.server", "ProgramArguments": ["/a"]], old)
+        var last = [String]()
+        #expect(try !job.move { last = $0; return $0[0] == "bootstrap" && $0[2].hasSuffix("dev.matrix.server.plist") })
+        #expect(last[2].hasSuffix("/dev.matrix.server.plist") && job.isOld)
+        #expect(try get(old)?["Label"] as? String == "dev.matrix.server")
+    }
+
+    @Test func theMenuBarJobRenamesItselfWithoutBeingStopped() throws {
+        let dir = try folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let job = MatrixJob("tray", folder: dir)
+        try set(["Label": "dev.matrix.tray", "ProgramArguments": ["/a", "--tray"]], dir.appendingPathComponent("dev.matrix.tray.plist"))
+        #expect(try job.move(launchctl: nil) && !job.isOld && job.agent.lastPathComponent == "online.able.matrix.mac.tray.plist")
+    }
+
+    @Test func settingsComeAlongOnce() {
+        let name = "matrix-adopt-\(UUID().uuidString)", d = UserDefaults(suiteName: name)!; defer { d.removePersistentDomain(forName: name) }
+        d.set("mine", forKey: "Kept")
+        MatrixID.adoptPreferences(into: d, from: ["Frame": "1 2 3 4", "Kept": "old"])
+        #expect(d.string(forKey: "Frame") == "1 2 3 4" && d.string(forKey: "Kept") == "mine")
+        d.removeObject(forKey: "Frame")
+        MatrixID.adoptPreferences(into: d, from: ["Frame": "again"])
+        #expect(d.string(forKey: "Frame") == nil)
     }
 }

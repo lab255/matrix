@@ -561,7 +561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // One Matrix per user: a second launch (from a terminal, say) hands over to the running one.
         // The sharing service does not count, whatever kind of app macOS has it down as.
         if opt("exit-after") == nil, !args.contains("--setup"),
-           let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "dev.matrix")
+           let other = MatrixID.all.flatMap({ NSRunningApplication.runningApplications(withBundleIdentifier: $0) })
             .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated && !MatrixProcess.windowless($0.processIdentifier) }), Bundle.main.bundleIdentifier != nil {
             // Unless that one is out of date: Matrix was replaced, or a newer copy opened, while it ran.
             guard let url = other.bundleURL, let mine = AppCopy(at: Bundle.main.bundleURL), mine.installed, isOutdated(other, at: url, mine: mine) else {
@@ -1345,6 +1345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 // After an install at quit, the update helper runs the new version this way once (see
 // `runUpdateSelfTestAndExit`). Here, once every global above has its value.
 if args.contains(UpdateHelper.selfTestFlag) { MainActor.assumeIsolated { runUpdateSelfTestAndExit() } }
+if Bundle.main.bundleIdentifier == MatrixID.app { MatrixID.adoptPreferences() }
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let delegate = AppDelegate()

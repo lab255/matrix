@@ -145,7 +145,7 @@ struct InstallJob: @unchecked Sendable {
         do {
             let helper = paths.previousApp.appendingPathComponent("Contents/MacOS/Matrix")
             try verify(paths.previousApp, version: version, build: build)
-            let server = Installer.job(Installer.serverLabel, runs: appURL) ? Installer.serverLabel : nil
+            let server = MatrixJob.server.loaded(running: appURL)
             let status = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".matrix/server/status.json").path
             let o = UpdateHelper.Options(pid: getpid(), app: appURL.path, version: r.version, stateRoot: paths.root.path, relaunch: mode,
                                          serverLabel: server, serverStatus: status, arguments: arguments)
@@ -195,7 +195,7 @@ struct InstallJob: @unchecked Sendable {
     public init(bundle: Bundle = .main, paths: UpdatePaths? = nil, defaults: UserDefaults = .standard) {
         let info = bundle.infoDictionary ?? [:]
         appURL = bundle.bundleURL
-        bundleIdentifier = bundle.bundleIdentifier ?? "dev.matrix"
+        bundleIdentifier = bundle.bundleIdentifier ?? MatrixID.app
         version = info["CFBundleShortVersionString"] as? String ?? "0"
         build = info["CFBundleVersion"] as? String ?? "0"
         let loaded = UpdateConfig.load(info: info, defaults: defaults)
@@ -348,7 +348,7 @@ struct InstallJob: @unchecked Sendable {
     /// Install the prepared update now and have it relaunched; the caller quits next.
     public func install(trayMode: Bool = false, arguments: [String] = []) async throws {
         guard case .ready(let p) = phase, let job else { throw InstallError.failed("no update is ready") }
-        let mode: RelaunchMode = trayMode && Installer.job(Installer.trayLabel, runs: appURL) ? .tray : .open
+        let mode: RelaunchMode = trayMode && MatrixJob.tray.loaded(running: appURL) != nil ? .tray : .open
         let fetcher = self.fetcher
         do {
             let note = try await Task.detached { try job.install(p, mode: mode, arguments: arguments) { try fetcher.fetchBlocking($0) } }.value

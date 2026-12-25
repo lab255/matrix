@@ -72,7 +72,7 @@ public enum UpdateHelper {
     static func productionVerify(_ app: URL, _ pending: PendingInstall) throws {
         try CodeCheck.validate(app: app, requirement: try CodeCheck.requirement(pending.requirement))
         try CodeCheck.validate(app: app, requirement: try CodeCheck.runningRequirement())
-        try CodeCheck.checkBundle(app: app, identifier: Bundle.main.bundleIdentifier ?? "dev.matrix", version: pending.from, build: pending.fromBuild)
+        try CodeCheck.checkBundle(app: app, identifier: Bundle.main.bundleIdentifier ?? MatrixID.app, version: pending.from, build: pending.fromBuild)
     }
 
     static func log(_ o: Options, _ text: String) {
@@ -188,7 +188,7 @@ public enum UpdateHelper {
         case .open:
             _ = Installer.capture("/usr/bin/open", [app.path] + (o.arguments.isEmpty ? [] : ["--args"] + o.arguments))
         case .tray:
-            _ = Installer.capture("/bin/launchctl", ["kickstart", "gui/\(getuid())/\(Installer.trayLabel)"])
+            _ = MatrixJob.launchctl(["kickstart", "gui/\(getuid())/\(MatrixJob.tray.loaded(running: app) ?? MatrixJob.tray.current)"])
         case .exec, .selftest:
             let args = o.relaunch == .selftest ? [selfTestFlag, marker.path] + o.arguments : o.arguments
             var pid: pid_t = 0
