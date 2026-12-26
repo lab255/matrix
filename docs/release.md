@@ -288,6 +288,23 @@ is off). Before installing, the downloaded zip must match the manifest's `size` 
 app inside must satisfy the running app's designated requirement (same Developer ID team and bundle
 identifier).
 
+#### The first release as `online.able.matrix.mac`
+
+Up to 0.1.4 the Mac app was `dev.matrix`. Those installations refuse an update with another
+identifier, so the first release with the new one is installed by hand on each Mac:
+
+1. Before tagging, set `INITIAL_ROLLOUT` to `0`: otherwise every 0.1.4 downloads the update and
+   refuses it. (Somebody who checks by hand still gets it offered, and refused.)
+2. On each Mac, drag Matrix from the disk image to Applications, replacing the old one, and open it.
+   It moves the sharing service and the menu bar icon to their new names, once nobody is watching.
+3. Allow Screen & System Audio Recording and Accessibility again, at that Mac or over something
+   other than Matrix: until then it shares no picture and takes no input. The entries of the old
+   app can be removed there.
+4. When all are moved, widen the rollout to `100` and set `INITIAL_ROLLOUT` back.
+
+Paired devices, saved Macs, app rules and settings stay: they are in `~/.matrix`, and what is not is
+copied over at the first start.
+
 ### Windows
 
 `matrix-updater.exe apply` runs daily as SYSTEM from the scheduled task "Matrix Update" (random delay

@@ -3,7 +3,7 @@ import MatrixServerCore
 
 /// The menu bar icon: sharing state at a glance, who is connected, and shortcuts to everything else.
 /// Lives in whichever Matrix process is running; at login that is `Matrix --tray`, started by the
-/// LaunchAgent `dev.matrix.tray` that `install-host` sets up.
+/// LaunchAgent `online.able.matrix.mac.tray` that `install-host` sets up.
 final class TrayController: NSObject, NSMenuDelegate {
     private var item: NSStatusItem?
     private var timer: Timer?

@@ -27,8 +27,8 @@ import MatrixHID
     }
 
     @Test func agentsNeverUseMatrixItselfOrItsQuestions() {
-        let open = AppPolicy(rules: [.init(app: "dev.matrix", agents: .allow)])
-        for id in ["dev.matrix", "com.apple.UserNotificationCenter"] {
+        let open = AppPolicy(rules: [.init(app: "dev.matrix", agents: .allow), .init(app: "online.able.*", agents: .allow)])
+        for id in ["dev.matrix", "online.able.matrix.mac", "Online.Able.Matrix", "com.apple.UserNotificationCenter"] {
             #expect(open.decision(for: ScreenApp(id: id, name: "x"), .agents) == .block)
             #expect(open.decision(for: ScreenApp(id: id, name: "x"), .people) == .allow)
         }

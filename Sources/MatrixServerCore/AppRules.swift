@@ -101,7 +101,8 @@ public struct AppPolicy: Codable, Equatable, Sendable {
     /// approval): an agent that could press these would be approving itself. Not configurable.
     static func isOwn(_ app: ScreenApp) -> Bool {
         guard let id = app.id?.lowercased() else { return false }
-        return id == "dev.matrix" || id.hasPrefix("dev.matrix.") || id == "com.apple.usernotificationcenter"
+        // Under its earlier identifier too: that one may still be installed.
+        return ["online.able.matrix", "dev.matrix"].contains { id == $0 || id.hasPrefix($0 + ".") } || id == "com.apple.usernotificationcenter"
     }
 
     /// - Parameter app: nil when it is not known what is on the screen.

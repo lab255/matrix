@@ -9,10 +9,10 @@ public struct AppCopy: Equatable, Sendable {
     public init(path: String, version: Version, build: UInt64) { self.path = path; self.version = version; self.build = build }
 
     /// What is on the disk now; nil if there is no such app, or it is not Matrix.
-    public init?(at app: URL, identifier: String = "dev.matrix") {
+    public init?(at app: URL) {
         guard let data = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
               let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              info["CFBundleIdentifier"] as? String == identifier,
+              let id = info["CFBundleIdentifier"] as? String, MatrixID.all.contains(id),
               let v = (info["CFBundleShortVersionString"] as? String).flatMap(Version.init) else { return nil }
         self.init(path: app.standardizedFileURL.path, version: v, build: (info["CFBundleVersion"] as? String).flatMap(UInt64.init) ?? 0)
     }
@@ -91,7 +91,7 @@ public enum ServiceCopy {
 /// Matrix's processes all look like the same app to macOS. What each one is for is in its arguments.
 public enum MatrixProcess {
     /// Posted by a Matrix that was opened while another runs, for that one to show its window.
-    public static let open = Notification.Name("dev.matrix.open")
+    public static let open = Notification.Name("\(MatrixID.app).open")
 
     /// The sharing service or an update helper: it has no windows. Not judged by its activation
     /// policy: macOS makes a menu bar app of the service whenever somebody opens Matrix.

@@ -15,7 +15,8 @@
 # The first start asks for two permissions on this Mac's screen: Screen & System Audio Recording, and
 # Accessibility (to control it). The server keeps running and picks them up once they are granted.
 set -e
-label=dev.matrix.server
+label=online.able.matrix.mac.server
+old_label=dev.matrix.server              # up to 0.1.4
 # One copy only: the app in /Applications, if there is one (dragged there from the disk image), and
 # otherwise ~/Applications. A second would be another app to macOS, with permissions of its own.
 app_dest="$HOME/Applications/Matrix.app"
@@ -23,8 +24,11 @@ app_dest="$HOME/Applications/Matrix.app"
 exe="$app_dest/Contents/MacOS/Matrix"
 state="$HOME/.matrix"
 agent="$HOME/Library/LaunchAgents/$label.plist"
-tray_label=dev.matrix.tray
+tray_label=online.able.matrix.mac.tray
+old_tray_label=dev.matrix.tray
 tray_agent="$HOME/Library/LaunchAgents/$tray_label.plist"
+old_agent="$HOME/Library/LaunchAgents/$old_label.plist"
+old_tray_agent="$HOME/Library/LaunchAgents/$old_tray_label.plist"
 log="$state/server.log"
 links_file="$state/server/pairing-links"   # the service writes its pairing links here, not to the log
 domain="gui/$(id -u)"
@@ -46,14 +50,13 @@ links() {   # wait for the server to start after the given log line count, then 
 case "${1:-}" in
   pair)
     before=$(stat -f %m:%i "$links_file" 2>/dev/null || true)
-    launchctl kill SIGUSR1 "$domain/$label"
+    launchctl kill SIGUSR1 "$domain/$label" 2>/dev/null || launchctl kill SIGUSR1 "$domain/$old_label"
     for i in {1..20}; do [[ "$(stat -f %m:%i "$links_file" 2>/dev/null)" != "$before" ]] && break; sleep 0.25; done
     grep -E '^(pair:|web:)' "$links_file"
     exit 0 ;;
   uninstall)
-    launchctl bootout "$domain/$label" 2>/dev/null || true
-    launchctl bootout "$domain/$tray_label" 2>/dev/null || true
-    rm -f "$agent" "$tray_agent"; rm -rf "$app_dest"
+    for l in $label $old_label $tray_label $old_tray_label; do launchctl bootout "$domain/$l" 2>/dev/null || true; done
+    rm -f "$agent" "$tray_agent" "$old_agent" "$old_tray_agent"; rm -rf "$app_dest"
     echo "removed; state left in $state"
     exit 0 ;;
 esac
@@ -72,8 +75,11 @@ chmod 700 "$state"
 
 # Stop running copies before replacing their files.
 launchctl bootout "$domain/$label" 2>/dev/null || true
+launchctl bootout "$domain/$old_label" 2>/dev/null || true
+rm -f "$old_agent" "$old_tray_agent"
 if [[ -z "$MATRIX_FROM_APP" ]]; then     # run by the app itself (Turn On Sharing): leave it running
   launchctl bootout "$domain/$tray_label" 2>/dev/null || true
+  launchctl bootout "$domain/$old_tray_label" 2>/dev/null || true
   pkill -f "$app_dest/Contents/MacOS/Matrix --(tray|setup|status)" 2>/dev/null || true
 fi
 if [[ "$(cd "$src" && pwd -P)" != "$(cd "$app_dest" 2>/dev/null && pwd -P)" ]]; then
