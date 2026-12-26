@@ -21,10 +21,18 @@ public enum MatrixID {
 public struct MatrixJob: Sendable {
     public let label: String, before: String
     let folder: URL
+    /// Where its file is while the job is turned off. Not among the LaunchAgents: launchd would
+    /// start it at login.
+    let parked: URL
+    /// Microseconds between looks at what launchd is doing.
+    let pause: UInt32
 
     public static let server = MatrixJob("server"), tray = MatrixJob("tray")
 
-    init(_ name: String, folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")) {
+    init(_ name: String, folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents"),
+         state: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".matrix"), pause: UInt32 = 250_000) {
+        self.pause = pause
+        parked = state.appendingPathComponent("\(name)-off.plist")
         label = "\(MatrixID.app).\(name)"; before = "\(MatrixID.before).\(name)"; self.folder = folder
     }
 
@@ -55,20 +63,65 @@ public struct MatrixJob: Sendable {
         d["Label"] = label
         try PropertyListSerialization.data(fromPropertyList: d, format: .xml, options: 0).write(to: to, options: .atomic)
         if let launchctl {
-            let domain = "gui/\(getuid())"
-            func start(_ f: URL) -> Bool {
-                // launchd takes a moment to let go of the job that was stopped.
-                for i in 0..<20 { if i > 0 { usleep(250_000) }; if launchctl(["bootstrap", domain, f.path]) { return true } }
-                return false
-            }
-            _ = launchctl(["bootout", "\(domain)/\(before)"])
-            guard start(to) else {
+            _ = launchctl(["bootout", "\(Self.domain)/\(before)"])
+            guard start(to, launchctl) else {
                 try? FileManager.default.removeItem(at: to)
-                _ = start(from)
+                _ = start(from, launchctl)
                 return false
             }
         }
         try FileManager.default.removeItem(at: from)
+        return true
+    }
+
+    private static var domain: String { "gui/\(getuid())" }
+    private func start(_ f: URL, _ launchctl: ([String]) -> Bool) -> Bool {
+        // launchd takes a moment to let go of a job that was stopped.
+        for i in 0..<20 { if i > 0 { usleep(pause) }; if launchctl(["bootstrap", Self.domain, f.path]) { return true } }
+        return false
+    }
+
+    /// Turned off with `turnOff`: it is set up, and does not run, at login either, until `turnOn`.
+    public var isOff: Bool { !exists(label) && !exists(before) && FileManager.default.fileExists(atPath: parked.path) }
+
+    /// Stop the job, and keep it stopped. Quitting its process is not enough: launchd starts it again.
+    /// - Returns: false if it could not be stopped; then it is still set up, as it was.
+    @discardableResult
+    public func turnOff(launchctl: ([String]) -> Bool = MatrixJob.launchctl) throws -> Bool {
+        guard !isOff else { return true }
+        let from = agent, fm = FileManager.default
+        try fm.createDirectory(at: parked.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.removeItem(at: parked)                      // left by a job that was set up anew since
+        try fm.moveItem(at: from, to: parked)
+        // Of an earlier move that was cut short: launchd would start that one at login.
+        if exists(before) { try fm.removeItem(at: file(before)) }
+        // Its file may have a newer label than the job that is running (see `move`).
+        for l in [label, before] {
+            for i in 0..<40 where launchctl(["print", "\(Self.domain)/\(l)"]) {
+                if i % 10 == 0 { _ = launchctl(["bootout", "\(Self.domain)/\(l)"]) } else { usleep(pause) }
+            }
+            guard launchctl(["print", "\(Self.domain)/\(l)"]) else { continue }
+            try fm.moveItem(at: parked, to: from)
+            return false
+        }
+        return true
+    }
+
+    /// Set the job up again as it was, and start it.
+    /// - Parameter copy: the Matrix it is to run from now on; nil for the one it ran.
+    /// - Returns: false if it could not be started; then it is still off.
+    @discardableResult
+    public func turnOn(running copy: AppCopy?, launchctl: ([String]) -> Bool = MatrixJob.launchctl) throws -> Bool {
+        guard isOff else { return true }
+        guard var d = try PropertyListSerialization.propertyList(from: Data(contentsOf: parked), format: nil) as? [String: Any],
+              var args = d["ProgramArguments"] as? [String], !args.isEmpty else { throw InstallError.failed("\(parked.path) is not a LaunchAgent") }
+        if let copy { args[0] = copy.executable }
+        d["Label"] = label; d["ProgramArguments"] = args
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let to = file(label)
+        try PropertyListSerialization.data(fromPropertyList: d, format: .xml, options: 0).write(to: to, options: .atomic)
+        guard start(to, launchctl) else { try? FileManager.default.removeItem(at: to); return false }
+        try? FileManager.default.removeItem(at: parked)
         return true
     }
 

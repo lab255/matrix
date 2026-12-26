@@ -766,7 +766,7 @@ enum HandZip {
 
     @Test func aJobMovesToItsNewLabel() throws {
         let dir = try folder(); defer { try? FileManager.default.removeItem(at: dir) }
-        let job = MatrixJob("server", folder: dir), old = dir.appendingPathComponent("dev.matrix.server.plist")
+        let job = MatrixJob("server", folder: dir, pause: 100), old = dir.appendingPathComponent("dev.matrix.server.plist")
         #expect(!job.isOld && job.current == "online.able.matrix.mac.server")                  // not set up at all
         try set(["Label": "dev.matrix.server", "KeepAlive": true, "ProgramArguments": ["/a", "--serve"]], old)
         #expect(job.isOld && job.current == "dev.matrix.server" && job.agent.lastPathComponent == old.lastPathComponent)
@@ -781,7 +781,7 @@ enum HandZip {
 
     @Test func aJobThatCannotStartUnderItsNewLabelIsPutBack() throws {
         let dir = try folder(); defer { try? FileManager.default.removeItem(at: dir) }
-        let job = MatrixJob("server", folder: dir), old = dir.appendingPathComponent("dev.matrix.server.plist")
+        let job = MatrixJob("server", folder: dir, pause: 100), old = dir.appendingPathComponent("dev.matrix.server.plist")
         try set(["Label": "dev.matrix.server", "ProgramArguments": ["/a"]], old)
         var last = [String]()
         #expect(try !job.move { last = $0; return $0[0] == "bootstrap" && $0[2].hasSuffix("dev.matrix.server.plist") })
@@ -794,6 +794,43 @@ enum HandZip {
         let job = MatrixJob("tray", folder: dir)
         try set(["Label": "dev.matrix.tray", "ProgramArguments": ["/a", "--tray"]], dir.appendingPathComponent("dev.matrix.tray.plist"))
         #expect(try job.move(launchctl: nil) && !job.isOld && job.agent.lastPathComponent == "online.able.matrix.mac.tray.plist")
+    }
+
+    @Test func turnedOffItStaysOffUntilTurnedOn() throws {
+        let dir = try folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let agents = dir.appendingPathComponent("agents"); try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
+        for label in ["online.able.matrix.mac.server", "dev.matrix.server"] {
+            let job = MatrixJob("server", folder: agents, state: dir, pause: 100)
+            try set(["Label": label, "KeepAlive": true, "ProgramArguments": ["/old/Matrix.app/Contents/MacOS/Matrix", "--serve", "--host", "a b"]], agents.appendingPathComponent(label + ".plist"))
+            var loaded: Set = [label]               // the second time with the file of the first still there
+            func launchctl(_ a: [String]) -> Bool {
+                switch a[0] {
+                case "bootout": return loaded.remove(String(a[1].split(separator: "/").last!)) != nil
+                case "print": return loaded.contains(String(a[1].split(separator: "/").last!))
+                default: loaded.insert(URL(fileURLWithPath: a[2]).deletingPathExtension().lastPathComponent); return true
+                }
+            }
+            #expect(!job.isOff)
+            #expect(try job.turnOff(launchctl: launchctl) && job.isOff && loaded.isEmpty)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: agents.path).isEmpty)          // nothing for launchd at login
+            #expect(ServiceCopy.app(ofAgent: job.agent) == nil && !job.isOld)                           // nor for a Matrix that is opened
+            #expect(try job.turnOff { _ in Issue.record("turned off twice"); return false })
+            #expect(try job.turnOn(running: AppCopy(path: "/Applications/Matrix.app", version: Version("1.0")!, build: 1), launchctl: launchctl))
+            #expect(!job.isOff && loaded == ["online.able.matrix.mac.server"] && !FileManager.default.fileExists(atPath: job.parked.path))
+            let now = try #require(try get(job.agent))
+            #expect(now["ProgramArguments"] as? [String] == ["/Applications/Matrix.app/Contents/MacOS/Matrix", "--serve", "--host", "a b"])
+            #expect(now["Label"] as? String == job.label && now["KeepAlive"] as? Bool == true)
+        }
+    }
+
+    @Test func whatCannotBeSwitchedIsLeftAsItWas() throws {
+        let dir = try folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let agents = dir.appendingPathComponent("agents"); try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
+        let job = MatrixJob("server", folder: agents, state: dir, pause: 100)
+        try set(["Label": job.label, "ProgramArguments": ["/a"]], job.agent)
+        #expect(try !job.turnOff { $0[0] == "print" } && !job.isOff && FileManager.default.fileExists(atPath: job.agent.path))
+        #expect(try job.turnOff { _ in false } && job.isOff)                                              // it was not running
+        #expect(try !job.turnOn(running: nil) { _ in false } && job.isOff)
     }
 
     @Test func settingsComeAlongOnce() {
