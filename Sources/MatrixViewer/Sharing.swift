@@ -297,6 +297,8 @@ struct DeviceKind {
         case "agent": (name, symbol) = ("Agent", "sparkles")
         case "web": (name, symbol) = ("Browser", "globe")
         case "native": (name, symbol) = ("Mac", "laptopcomputer")
+        case "iphone": (name, symbol) = ("iPhone", "iphone")
+        case "ipad": (name, symbol) = ("iPad", "ipad")
         case nil, "": (name, symbol) = ("Not seen since the last update", "questionmark.circle")
         default: (name, symbol) = (kind!.capitalized, "questionmark.circle")
         }

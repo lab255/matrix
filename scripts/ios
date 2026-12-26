@@ -1,0 +1,51 @@
+#!/bin/zsh
+# The iPhone and iPad app. Needs Xcode and xcodegen (brew install xcodegen).
+#   scripts/ios generate                  make ios/Matrix.xcodeproj from ios/project.yml
+#   scripts/ios build                     build for the simulator
+#   scripts/ios test ["iPhone 17" ...]    build, and use the app on each simulator against a test server;
+#                                         screenshots go to .build/ios/screenshots
+set -e
+root="$(cd "$(dirname "$0")/.." && pwd)"; cd "$root/ios"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+command -v xcodegen > /dev/null || { echo "xcodegen is needed: brew install xcodegen" >&2; exit 1; }
+out="$root/.build/ios"
+build() {   # signed for this Mac only: without any signature the simulator has no keychain
+  xcodegen generate --quiet
+  xcodebuild -project Matrix.xcodeproj -scheme Matrix -destination 'generic/platform=iOS Simulator' -derivedDataPath "$out" -quiet CODE_SIGN_IDENTITY=- ARCHS=arm64 build-for-testing
+}
+use() {   # use <simulator> <folder its server uses>
+  local dir="$2" shots="$out/screenshots/$1" rc=0
+  for i in {1..150}; do [[ -s "$dir/address" ]] && break; sleep 0.2; done
+  [[ -s "$dir/address" ]] || { echo "$1: the test server did not start; see $dir/../host.log"; return 1; }
+  TEST_RUNNER_MATRIX_HOST="$dir" xcodebuild -project Matrix.xcodeproj -scheme Matrix -destination "platform=iOS Simulator,name=$1" -derivedDataPath "$out" \
+    -resultBundlePath "$dir/result.xcresult" -test-timeouts-enabled YES -maximum-test-execution-time-allowance 240 test-without-building > "$dir/test.log" 2>&1 || rc=$?
+  touch "$dir/stop"
+  grep -E "error:|Test Case.*(passed|failed|skipped)" "$dir/test.log" | sed "s/^/$1: /" || true
+  [[ $rc -eq 0 ]] || echo "$1: failed; see $dir/test.log"
+  rm -rf "$shots"; mkdir -p "$shots"
+  xcrun xcresulttool export attachments --path "$dir/result.xcresult" --output-path "$dir/shots" > /dev/null 2>&1 || true
+  python3 -I - "$dir/shots" "$shots" <<'P'
+import json, os, shutil, sys
+src, dst = sys.argv[1:]
+for test in json.load(open(src + "/manifest.json")) if os.path.exists(src + "/manifest.json") else []:
+    for a in test["attachments"]:
+        if a["exportedFileName"].endswith(".png"): shutil.copy(src + "/" + a["exportedFileName"], dst + "/" + a["suggestedHumanReadableName"].split("_")[0] + ".png")
+P
+  return $rc
+}
+case "${1:-build}" in
+  generate) xcodegen generate --quiet ;;
+  build) build ;;
+  test) shift; [[ $# -gt 0 ]] || set -- "iPhone 18 Pro" "iPad Pro 11-inch (M5)"
+    build; "$root/scripts/spm" build --build-tests > /dev/null
+    work="$(mktemp -d)"; for i in {1..$#}; do mkdir "$work/$i"; done
+    MATRIX_UI_HOST="$work" "$root/scripts/spm" test --skip-build --filter InterfaceHost > "$work/host.log" 2>&1 &
+    host=$! jobs=() n=0 fail=0
+    # Stopped early: take the server and the simulators' tests down too.
+    trap 'trap - EXIT; for p in $host $jobs; do pkill -P $p 2>/dev/null; kill $p 2>/dev/null; done; exit 1' INT TERM HUP ALRM
+    for d in "$@"; do n=$((n + 1)); use "$d" "$work/$n" & jobs+=($!); done
+    for j in $jobs; do wait $j || fail=1; done
+    for i in {1..$#}; do touch "$work/$i/stop"; done; wait $host || fail=1
+    exit $fail ;;
+  *) echo "usage: scripts/ios [generate | build | test [simulator ...]]" >&2; exit 2 ;;
+esac

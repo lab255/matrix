@@ -195,64 +195,6 @@ func parseAddress(_ text: String) -> (host: String, port: UInt16)? {
     return (t, 7341)                    // a name, an IPv4 address, or an IPv6 address without a port
 }
 
-/// Plays the target's audio with as little buffering as stays glitch-free. `play` is called from
-/// the network queue and completion callbacks arrive on audio threads, so the counters are locked.
-final class AudioPlayer {
-    private let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
-    private let decoder = try? OpusDecoder()
-    private let lock = NSLock()
-    private var queued = 0                       // buffers scheduled and not yet played
-    private var _packets = 0, _played = 0, _dropped = 0
-    var stats: (packets: Int, played: Int, dropped: Int) { lock.lock(); defer { lock.unlock() }; return (_packets, _played, _dropped) }
-    var volume: Float = 1 { didSet { engine.mainMixerNode.outputVolume = volume } }
-
-    init() {
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: AudioFormats.pcm)
-    }
-
-    private var observer: NSObjectProtocol?
-    private var catchingUp = false
-
-    func start() throws {
-        engine.mainMixerNode.outputVolume = volume
-        try engine.start()
-        node.play()
-        // The engine stops itself when the output device changes (headphones plugged in, AirPods connecting).
-        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            guard let self else { return }
-            self.lock.lock(); self.queued = 0; self.catchingUp = false; self.lock.unlock()
-            self.engine.connect(self.node, to: self.engine.mainMixerNode, format: AudioFormats.pcm)
-            if (try? self.engine.start()) != nil { self.node.play() }
-        }
-    }
-
-    func stop() {
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
-        node.stop(); engine.stop(); lock.lock(); queued = 0; lock.unlock()
-    }
-
-    func play(_ packet: Data) {
-        lock.lock(); _packets += 1; lock.unlock()
-        guard engine.isRunning, let buffer = try? decoder?.decode(packet), buffer.frameLength > 0 else { return }
-        lock.lock()
-        // More than about 120 ms waiting means we have fallen behind. Skip packets until only the
-        // usual cushion is left, so sound returns to being in step with the picture instead of
-        // staying late by the size of the backlog.
-        if queued > 6 { catchingUp = true }
-        if catchingUp && queued <= 2 { catchingUp = false }
-        if catchingUp { _dropped += 1; lock.unlock(); return }
-        queued += 1
-        lock.unlock()
-        node.scheduleBuffer(buffer) { [weak self] in
-            guard let self else { return }
-            self.lock.lock(); self.queued = max(0, self.queued - 1); self._played += 1; self.lock.unlock()
-        }
-    }
-}
-
 /// The few Command shortcuts the viewer keeps for itself while a target has the keyboard.
 func isViewerShortcut(_ e: NSEvent) -> Bool {
     guard e.modifierFlags.contains(.command) else { return false }

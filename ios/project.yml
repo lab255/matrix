@@ -1,0 +1,53 @@
+# The Xcode project is generated: `scripts/ios generate` (needs xcodegen).
+name: Matrix
+options:
+  bundleIdPrefix: online.able.matrix
+  deploymentTarget: { iOS: "26.0" }
+  createIntermediateGroups: true
+packages:
+  MatrixPackage: { path: .. }
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    DEVELOPMENT_TEAM: CPSYSMAZTA
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Matrix:
+    type: application
+    platform: iOS
+    sources: [Matrix]
+    dependencies:
+      - { package: MatrixPackage, product: MatrixRemote }
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: online.able.matrix
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    info:
+      path: Matrix/Info.plist
+      properties:
+        CFBundleDisplayName: Matrix
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        # Trackpads and mice arrive as what they are, not as touches.
+        UIApplicationSupportsIndirectInputEvents: true
+        UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false }
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSLocalNetworkUsageDescription: Matrix looks for the Macs you share on this network, and connects to them.
+        NSBonjourServices: [_matrix._tcp]
+        CFBundleURLTypes: [{ CFBundleURLName: online.able.matrix.pair, CFBundleURLSchemes: [matrix] }]
+  MatrixUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [{ target: Matrix }]
+    settings: { base: { GENERATE_INFOPLIST_FILE: YES } }
+schemes:
+  Matrix:
+    build: { targets: { Matrix: all, MatrixUITests: [test] } }
+    test: { targets: [MatrixUITests] }
