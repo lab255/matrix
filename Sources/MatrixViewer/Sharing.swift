@@ -233,16 +233,17 @@ private final class OverviewPane: SharingPane {
     }
 
     override func signature(_ status: ServerStatus?) -> String {
-        var s = "\(SharingService.installed)|\(permissions.sorted { $0.key < $1.key })|\(Int(Date().timeIntervalSince1970 / 60))|"
+        var s = "\(SharingService.installed)|\(SharingService.isOff)|\(SharingService.switching)|\(permissions.sorted { $0.key < $1.key })|\(Int(Date().timeIntervalSince1970 / 60))|"
         if let status { s += String(decoding: status.fingerprint, as: UTF8.self) } else { s += "down" }
         return s
     }
 
     override func draw(_ status: ServerStatus?) {
-        let installed = SharingService.installed
+        let installed = SharingService.installed, off = SharingService.isOff
         let missing = [("screen", "Screen Recording"), ("accessibility", "Accessibility")].filter { permissions[$0.0] == false }.map(\.1)
         let (symbol, color, title, detail): (String, NSColor, String, String) = {
             if !installed { return ("circle.dashed", .tertiaryLabelColor, "This Mac is not shared", "Other Macs, browsers and agents cannot see or control it. You can still use Matrix to connect to other Macs.") }
+            if off { return ("circle.dashed", .tertiaryLabelColor, "Sharing is off", "Nobody can see or control this Mac. It stays off, after a restart too, until you turn it on.") }
             guard let s = status else { return ("exclamationmark.circle.fill", .systemOrange, "Sharing is not running", "It is set up, but has not reported in. It may be starting.") }
             if !missing.isEmpty { return ("exclamationmark.circle.fill", .systemOrange, "Sharing needs permission", "It is missing \(missing.joined(separator: " and ")).") }
             return ("checkmark.circle.fill", .systemGreen, "Sharing is on", "“\(s.name)” can be used from the devices you have paired.")
@@ -252,8 +253,19 @@ private final class OverviewPane: SharingPane {
         let t = NSTextField(labelWithString: title); t.font = .boldSystemFont(ofSize: 17)
         let text = NSStackView(views: [t, label(detail, secondary: true)]); text.orientation = .vertical; text.alignment = .leading; text.spacing = 2
         let head = hstack([icon, text]); head.spacing = 12
+        if installed {
+            let onOff = NSSwitch(); onOff.state = off ? .off : .on; onOff.isEnabled = !SharingService.switching
+            onOff.target = self; onOff.action = #selector(turn(_:))
+            onOff.setAccessibilityLabel("Share this Mac")
+            let gap = NSView(); gap.setContentHuggingPriority(.init(1), for: .horizontal)       // the switch stays at the edge
+            head.distribution = .fill; head.addArrangedSubview(gap)
+            onOff.setContentHuggingPriority(.required, for: .horizontal); onOff.setContentCompressionResistancePriority(.required, for: .horizontal)
+            head.addArrangedSubview(onOff)
+        }
         add(head, spacing: 12)
+        if installed { head.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true }
         if !installed { add(button("Share This Mac…", #selector(setup))); return }
+        if off { add(button("Open Log", #selector(openLog))); return }
         add(hstack((missing.isEmpty ? [] : [button("Fix Permissions…", #selector(setup))]) + [button("Restart Sharing", #selector(restart)), button("Open Log", #selector(openLog))]))
         guard let s = status else { return }
 
@@ -285,6 +297,10 @@ private final class OverviewPane: SharingPane {
     }
 
     @objc private func setup() { onShowSetup?() }
+    @objc private func turn(_ sender: NSSwitch) {
+        SharingService.askToTurn(on: sender.state == .on) { [weak self] in self?.redraw() }
+        redraw()
+    }
     @objc private func restart() { SharingService.restart(); redraw() }
     @objc private func openLog() { NSWorkspace.shared.open(SharingService.stateDir.appendingPathComponent("server.log")) }
 }
@@ -312,7 +328,7 @@ private final class DevicesPane: SharingPane {
     private var link: String?
 
     override func signature(_ status: ServerStatus?) -> String {
-        "\(SharingService.installed)|\(link ?? "")|\(status?.port ?? 0)|\(status?.advertised ?? false)|\(status?.pairingBlockedUntil?.description ?? "")|"
+        "\(SharingService.installed)|\(SharingService.isOff)|\(link ?? "")|\(status?.port ?? 0)|\(status?.advertised ?? false)|\(status?.pairingBlockedUntil?.description ?? "")|"
             + (status?.viewers.map(\.name) ?? []).joined(separator: ",") + "|" + SharingService.clients().map { "\($0.key)\($0.name)\($0.access?.rawValue ?? "")\($0.kind ?? "")" }.joined()
     }
 
@@ -341,6 +357,7 @@ private final class DevicesPane: SharingPane {
             })
         }
 
+        if SharingService.isOff { section("Add a Device", "Sharing is off, so nothing can connect. Turn it on in Overview."); return }
         section("Add a Device", "In Matrix on the other Mac, choose this one from the list or type one of these addresses\(status.map { " (port \($0.port))" } ?? ""). It then asks for a code that this Mac shows.")
         group(SharingService.addresses().map { a in row(a.address, a.label, [button("Copy", #selector(copyText(_:)), id: a.address, small: true)]) })
         if status?.advertised == false { add(label("Not in other Macs’ lists yet (this needs the Local Network permission). The addresses still work.", secondary: true)) }

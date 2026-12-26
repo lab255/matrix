@@ -31,10 +31,11 @@ final class TrayController: NSObject, NSMenuDelegate {
     }
 
     /// The sharing state, as the icon and the menu's first line show it.
-    private enum State { case notShared, down, needsPermission, idle, watched, controlled }
+    private enum State { case notShared, off, down, needsPermission, idle, watched, controlled }
 
     private func state(_ s: ServerStatus?) -> State {
         guard SharingService.installed else { return .notShared }
+        if SharingService.isOff { return .off }
         guard let s else { return .down }
         if s.targets.contains(where: { ($0.problem ?? "").contains("not been allowed") || ($0.input && !$0.inputReady) }) { return .needsPermission }
         if s.viewers.contains(where: { !$0.controlling.isEmpty }) { return .controlled }
@@ -45,7 +46,7 @@ final class TrayController: NSObject, NSMenuDelegate {
     private func updateIcon() {
         let symbol: String
         switch state(SharingService.status()) {
-        case .notShared: symbol = "display"
+        case .notShared, .off: symbol = "display"
         case .down, .needsPermission: symbol = "exclamationmark.triangle"
         case .idle: symbol = "rectangle.on.rectangle"
         case .watched: symbol = "eye"
@@ -66,6 +67,7 @@ final class TrayController: NSObject, NSMenuDelegate {
         let headline: String
         switch state(s) {
         case .notShared: headline = "This Mac is not shared"
+        case .off: headline = "Sharing is off"
         case .down: headline = "Sharing is not running"
         case .needsPermission: headline = "Sharing needs permission"
         case .idle: headline = "Sharing is on: nobody connected"
@@ -77,7 +79,15 @@ final class TrayController: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        let off = SharingService.isOff
         if SharingService.installed {
+            let onOff = action(off ? "Turn Sharing On" : "Turn Sharing Off", #selector(turn(_:)))
+            onOff.representedObject = off
+            if SharingService.switching { onOff.action = nil }
+            menu.addItem(onOff)
+        }
+        if off {
+        } else if SharingService.installed {
             if state(s) == .needsPermission || state(s) == .down { menu.addItem(action("Fix Sharing…", #selector(setup))) }
             let addresses = NSMenuItem(title: "Copy Address", action: nil, keyEquivalent: "")
             let sub = NSMenu()
@@ -119,10 +129,10 @@ final class TrayController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         if SharingService.installed {
             menu.addItem(action("Sharing…", #selector(status)))
-            menu.addItem(action("Restart Sharing", #selector(restart)))
+            if !off { menu.addItem(action("Restart Sharing", #selector(restart))) }
         }
         menu.addItem(.separator())
-        menu.addItem(action(SharingService.installed ? "Quit Matrix (sharing stays on)" : "Quit Matrix", #selector(quit)))
+        menu.addItem(action(SharingService.installed && !off ? "Quit Matrix (sharing stays on)" : "Quit Matrix", #selector(quit)))
     }
 
     private func disabled(_ title: String) -> NSMenuItem { let i = NSMenuItem(title: title, action: nil, keyEquivalent: ""); i.isEnabled = false; return i }
@@ -134,6 +144,9 @@ final class TrayController: NSObject, NSMenuDelegate {
     @objc private func disconnect(_ sender: NSMenuItem) { (sender.representedObject as? ViewerSession)?.disconnect() }
     @objc private func showSession(_ sender: NSMenuItem) { (sender.representedObject as? ViewerSession)?.showWindow() }
     @objc private func restart() { SharingService.restart() }
+    @objc private func turn(_ sender: NSMenuItem) {
+        SharingService.askToTurn(on: sender.representedObject as? Bool == true) { [weak self] in self?.updateIcon() }
+    }
     @objc private func quit() { NSApp.terminate(nil) }
 
     @objc private func connectSaved(_ sender: NSMenuItem) {

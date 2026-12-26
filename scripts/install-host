@@ -30,6 +30,7 @@ tray_agent="$HOME/Library/LaunchAgents/$tray_label.plist"
 old_agent="$HOME/Library/LaunchAgents/$old_label.plist"
 old_tray_agent="$HOME/Library/LaunchAgents/$old_tray_label.plist"
 log="$state/server.log"
+parked="$state/server-off.plist"           # the agent, while sharing is turned off in the app
 links_file="$state/server/pairing-links"   # the service writes its pairing links here, not to the log
 domain="gui/$(id -u)"
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -56,7 +57,7 @@ case "${1:-}" in
     exit 0 ;;
   uninstall)
     for l in $label $old_label $tray_label $old_tray_label; do launchctl bootout "$domain/$l" 2>/dev/null || true; done
-    rm -f "$agent" "$tray_agent" "$old_agent" "$old_tray_agent"; rm -rf "$app_dest"
+    rm -f "$agent" "$tray_agent" "$old_agent" "$old_tray_agent" "$parked"; rm -rf "$app_dest"
     echo "removed; state left in $state"
     exit 0 ;;
 esac
@@ -76,7 +77,7 @@ chmod 700 "$state"
 # Stop running copies before replacing their files.
 launchctl bootout "$domain/$label" 2>/dev/null || true
 launchctl bootout "$domain/$old_label" 2>/dev/null || true
-rm -f "$old_agent" "$old_tray_agent"
+rm -f "$old_agent" "$old_tray_agent" "$parked"
 if [[ -z "$MATRIX_FROM_APP" ]]; then     # run by the app itself (Turn On Sharing): leave it running
   launchctl bootout "$domain/$tray_label" 2>/dev/null || true
   launchctl bootout "$domain/$old_tray_label" 2>/dev/null || true

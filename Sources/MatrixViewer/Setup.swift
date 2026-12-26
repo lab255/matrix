@@ -18,7 +18,53 @@ enum SharingService {
     static var stateDir: URL { testDir ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".matrix") }
     /// The server's own directory in it: its key, who is paired, the app rules.
     static var serverDir: URL { stateDir.appendingPathComponent("server") }
-    static var installed: Bool { testDir != nil || FileManager.default.fileExists(atPath: agentPlist.path) }
+    /// It is set up on this Mac, whether on or off.
+    static var installed: Bool { testDir != nil || isOff || FileManager.default.fileExists(atPath: agentPlist.path) }
+    /// The person turned it off. It stays off, whatever is opened, updated or restarted, until they turn it on.
+    static var isOff: Bool {
+        if let testDir { return FileManager.default.fileExists(atPath: testDir.appendingPathComponent("server-off.plist").path) }
+        return MatrixJob.server.isOff
+    }
+    /// It is being turned on or off now.
+    private(set) static var switching = false
+
+    /// Turn sharing on or off. On the main queue; so is the answer, which says what went wrong.
+    static func turn(on: Bool, completion: @escaping (String?) -> Void) {
+        guard testDir == nil, !switching else { return }
+        switching = true
+        let mine = AppCopy(at: Bundle.main.bundleURL).flatMap { $0.installed ? $0 : nil }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var problem: String?
+            do {
+                if on {
+                    if try !MatrixJob.server.turnOn(running: mine) { problem = "macOS did not start the sharing service. Try again, or restart this Mac first." }
+                } else if try !MatrixJob.server.turnOff() { problem = "macOS did not stop the sharing service. Sharing is still on." }
+            } catch { problem = "\(error)" }
+            print("sharing turned \(on ? "on" : "off")\(problem.map { ": failed: \($0)" } ?? "")")
+            DispatchQueue.main.async { switching = false; completion(problem) }
+        }
+    }
+
+    /// The same from a button or a menu: asks first if somebody is connected, who may be the very
+    /// person at the button, using this Mac from another one.
+    static func askToTurn(on: Bool, done: @escaping () -> Void) {
+        let viewers = on ? [] : status()?.viewers ?? []
+        if !viewers.isEmpty {
+            let a = NSAlert()
+            a.messageText = "Turn sharing off while \(viewers.count == 1 ? "“\(viewers[0].name)” is" : "\(viewers.count) devices are") connected?"
+            a.informativeText = "They are disconnected, and nobody can connect until sharing is turned on again on this Mac. If you are using it through Matrix now, you cannot turn it on again from there."
+            a.addButton(withTitle: "Turn Off"); a.addButton(withTitle: "Cancel")
+            a.buttons[0].hasDestructiveAction = true; a.buttons[0].keyEquivalent = ""; a.buttons[1].keyEquivalent = "\r"
+            NSApp.activate(ignoringOtherApps: true)
+            guard a.runModal() == .alertFirstButtonReturn else { done(); return }
+        }
+        turn(on: on) { problem in
+            done()
+            guard let problem else { return }
+            let a = NSAlert(); a.messageText = "Sharing could not be turned \(on ? "on" : "off")"; a.informativeText = problem
+            NSApp.activate(ignoringOtherApps: true); a.runModal()
+        }
+    }
 
     /// Who is paired with this Mac, newest first.
     static func clients() -> [ClientRecord] {
@@ -77,6 +123,7 @@ enum SharingService {
 
     /// The status the running server writes every second; nil when it is not running.
     static func status() -> ServerStatus? {
+        guard !isOff else { return nil }        // what it last wrote looks fresh for some seconds
         guard let data = try? Data(contentsOf: serverDir.appendingPathComponent("status.json")) else { return nil }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         guard let s = try? dec.decode(ServerStatus.self, from: data), s.isFresh() else { return nil }
@@ -263,9 +310,9 @@ final class SetupWizard: NSObject {
         window.orderOut(nil)
     }
 
-    /// True when everything the installed service needs is in place (or nothing is installed).
+    /// True when the installed service lacks a permission (and is not turned off).
     static func needsAttention() -> Bool {
-        guard SharingService.installed else { return false }
+        guard SharingService.installed, !SharingService.isOff else { return false }
         let p = childCheck()
         return p["screen"] != true || p["accessibility"] != true
     }
@@ -316,6 +363,8 @@ final class SetupWizard: NSObject {
             set("service", nil, "Installing…", [])
         } else if !installed {
             set("service", false, "Not set up on this Mac yet. Matrix will start sharing at login.", [button("Turn On Sharing", #selector(install))])
+        } else if SharingService.isOff {
+            set("service", false, "Turned off.", [button("Turn On Sharing", #selector(turnOn))])
         } else if running {
             set("service", true, "Running on port \(SharingService.port).", [])
         } else {
@@ -369,6 +418,8 @@ final class SetupWizard: NSObject {
     @objc private func openAccessibilitySettings() { openSettings("Privacy_Accessibility") }
     @objc private func openNetworkSettings() { openSettings("Privacy_LocalNetwork") }
     @objc private func restartService() { SharingService.restart(); refresh() }
+
+    @objc private func turnOn() { SharingService.askToTurn(on: true) { [weak self] in self?.refresh() } }
 
     @objc private func install() {
         installing = true; refresh()

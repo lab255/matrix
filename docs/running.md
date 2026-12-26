@@ -85,11 +85,16 @@ controlled, or needs attention; its menu lists who is connected, copies this Mac
 fresh pairing link, connects to saved servers, and opens **Sharing…** (Matrix > Sharing…, ⌘I, or the
 button at the foot of the window's sidebar). Sharing is about this Mac as others reach it, in four tabs:
 
-- **Overview**: whether sharing is on, who is connected, what is shared and on which keyboard layout.
+- **Overview**: a switch that turns sharing on and off, who is connected, what is shared and on which keyboard layout.
 - **Devices**: who is paired, whether each may control or only watch, Remove; this Mac's addresses,
   and pairing links.
 - **App Rules**: which apps may be used from elsewhere (see [App rules](#app-rules)).
 - **Agents**: how to connect an AI agent (see [Agents](#agents-mcp)).
+
+Turned off (there, or with **Turn Sharing Off** in the menu bar menu), sharing stays off after a
+restart, an update or opening Matrix, until it is turned on again; pairings and settings are kept.
+Quitting the service by hand does not do that: launchd starts it again. Without the app, and until
+the next login: `launchctl bootout gui/$(id -u)/online.able.matrix.mac.server`.
 
 The permissions checklist (**Share This Mac…**) opens from Overview, and by itself while something
 is missing. The server writes what the Sharing window shows to `~/.matrix/server/status.json` every second.
